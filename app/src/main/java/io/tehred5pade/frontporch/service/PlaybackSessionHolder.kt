@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.core.content.ContextCompat
 import androidx.media3.exoplayer.ExoPlayer
 import io.tehred5pade.frontporch.ui.player.BackgroundWebView
+import io.tehred5pade.frontporch.ui.player.WebViewPool
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -192,12 +193,7 @@ object PlaybackSessionHolder {
     private fun releaseWebViewOnly() {
         activeWebView?.let { wv ->
             wv.keepAliveInBackground = false
-            runCatching {
-                (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-                wv.stopLoading()
-                wv.loadUrl("about:blank")
-                wv.destroy()
-            }
+            WebViewPool.recycle(wv)
         }
         activeWebView = null
     }

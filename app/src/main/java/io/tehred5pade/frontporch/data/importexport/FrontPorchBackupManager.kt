@@ -9,6 +9,7 @@ import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.datastore.preferences.core.stringSetPreferencesKey
+import io.tehred5pade.frontporch.data.db.PodcastSubscriptionEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.local.AffinityScoreEntity
@@ -17,6 +18,8 @@ import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.local.TagAffinityEntity
+import io.tehred5pade.frontporch.data.playlist.Playlist
+import io.tehred5pade.frontporch.data.playlist.PlaylistEntry
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.data.prefs.UserSettingsDataStore
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
@@ -25,9 +28,11 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.util.UUID
 
 data class ImportSummary(
     val channelsImported: Int,
+    val podcastsImported: Int,
     val playlistsImported: Int,
     val algorithmEntriesImported: Int,
     val settingsRestored: Boolean
@@ -42,7 +47,7 @@ object FrontPorchBackupManager {
         playlistStore: PlaylistStore
     ): String = withContext(Dispatchers.IO) {
         val root = JSONObject()
-        root.put("version", 2)
+        root.put("version", 3)
         root.put("timestamp", System.currentTimeMillis())
 
         // 1. Settings (DataStore & SharedPreferences with typed values)
@@ -106,7 +111,7 @@ object FrontPorchBackupManager {
         settingsObj.put("shared_preferences", spObj)
         root.put("settings", settingsObj)
 
-        // 2. Channels (Subscriptions)
+        // 2. Channels (YouTube Subscriptions)
         val subscriptions = subscriptionDao.getAllOnce()
         val channelsArray = JSONArray()
         subscriptions.forEach { sub ->
@@ -122,6 +127,27 @@ object FrontPorchBackupManager {
             )
         }
         root.put("channels", channelsArray)
+
+        // 2.5. Podcasts (Subscribed Podcasts)
+        val podcastDao = db.podcastDao()
+        val podcasts = podcastDao.getSubscriptionsOnce()
+        val podcastsArray = JSONArray()
+        podcasts.forEach { pod ->
+            podcastsArray.put(
+                JSONObject().apply {
+                    put("podcastId", pod.podcastId)
+                    put("title", pod.title)
+                    put("author", pod.author)
+                    put("artworkUrl", pod.artworkUrl)
+                    put("feedUrl", pod.feedUrl)
+                    put("description", pod.description)
+                    put("mediaType", pod.mediaType)
+                    put("subscribedAt", pod.subscribedAt)
+                    put("lastRefreshedAt", pod.lastRefreshedAt)
+                }
+            )
+        }
+        root.put("podcasts", podcastsArray)
 
         // 3. Playlists
         val playlists = playlistStore.playlists.first()
@@ -150,7 +176,7 @@ object FrontPorchBackupManager {
         }
         root.put("playlists", playlistsArray)
 
-        // 4. YouTube Shorts Algorithm Data
+        // 4. YouTube Shorts Algorithm Data (Likes & Dislikes, Affinities, Seen)
         val recommendationDao = db.recommendationDao()
         val algoObj = JSONObject()
 
@@ -244,7 +270,7 @@ object FrontPorchBackupManager {
         runCatching {
             val root = JSONObject(jsonString)
 
-            // 1. Restore Settings
+            // 1. Restore / Merge Settings
             var settingsRestored = false
             val settingsObj = root.optJSONObject("settings")
             if (settingsObj != null) {
@@ -294,7 +320,6 @@ object FrontPorchBackupManager {
                                     }
                                 }
                             } else {
-                                // Fallback for legacy backups
                                 prefs[stringPreferencesKey(keyName)] = dsMap.optString(keyName)
                             }
                         }
@@ -344,7 +369,7 @@ object FrontPorchBackupManager {
                 settingsRestored = true
             }
 
-            // 2. Restore Channels (Subscriptions)
+            // 2. Merge / Add Channels (YouTube Subscriptions) without overriding existing ones
             var channelsCount = 0
             val channelsArray = root.optJSONArray("channels")
             if (channelsArray != null) {
@@ -367,22 +392,74 @@ object FrontPorchBackupManager {
                     }
                 }
                 if (subList.isNotEmpty()) {
+                    // insertAll uses REPLACE, adding new ones and updating existing ones without clearing the table
                     subscriptionDao.insertAll(subList)
                     channelsCount = subList.size
                 }
             }
 
-            // 3. Restore Playlists
+            // 2.5. Merge / Add Podcasts without overriding existing ones
+            var podcastsCount = 0
+            val podcastsArray = root.optJSONArray("podcasts") ?: root.optJSONArray("podcast_subscriptions")
+            if (podcastsArray != null) {
+                val podcastDao = db.podcastDao()
+                for (i in 0 until podcastsArray.length()) {
+                    val obj = podcastsArray.optJSONObject(i) ?: continue
+                    val podcastId = obj.optString("podcastId").ifBlank { obj.optString("id") }
+                    val title = obj.optString("title").ifBlank { obj.optString("name") }
+                    if (podcastId.isBlank() || title.isBlank()) continue
+                    podcastDao.upsertSubscription(
+                        PodcastSubscriptionEntity(
+                            podcastId = podcastId,
+                            title = title,
+                            author = obj.optString("author", obj.optString("channelName", "")),
+                            artworkUrl = obj.optString("artworkUrl", obj.optString("thumbnailUrl", "")),
+                            feedUrl = obj.optString("feedUrl", obj.optString("url", "")),
+                            description = obj.optString("description", ""),
+                            mediaType = obj.optString("mediaType", "AUDIO"),
+                            subscribedAt = obj.optLong("subscribedAt", System.currentTimeMillis()),
+                            lastRefreshedAt = obj.optLong("lastRefreshedAt", 0L)
+                        )
+                    )
+                    podcastsCount++
+                }
+            }
+
+            // 3. Merge Playlists (match by ID or name, combine entries by videoId)
             var playlistsCount = 0
             val playlistsArray = root.optJSONArray("playlists")
             if (playlistsArray != null) {
-                val playlistPrefs = context.applicationContext.getSharedPreferences("frontporch_playlists", Context.MODE_PRIVATE)
-                playlistPrefs.edit().putString("playlists_json", playlistsArray.toString()).apply()
-                playlistStore.reload()
-                playlistsCount = playlistsArray.length()
+                val imported = buildList {
+                    for (i in 0 until playlistsArray.length()) {
+                        val obj = playlistsArray.optJSONObject(i) ?: continue
+                        val id = obj.optString("id").ifBlank { UUID.randomUUID().toString() }
+                        val name = obj.optString("name")
+                        if (name.isBlank()) continue
+                        val entryArr = obj.optJSONArray("entries") ?: JSONArray()
+                        val entries = buildList {
+                            for (j in 0 until entryArr.length()) {
+                                val entryObj = entryArr.optJSONObject(j) ?: continue
+                                val videoId = entryObj.optString("videoId")
+                                if (videoId.isBlank()) continue
+                                add(
+                                    PlaylistEntry(
+                                        videoId = videoId,
+                                        title = entryObj.optString("title"),
+                                        channelName = entryObj.optString("channelName"),
+                                        localVideoPath = entryObj.optString("localVideoPath").ifBlank { null },
+                                        localThumbnailPath = entryObj.optString("localThumbnailPath").ifBlank { null },
+                                        thumbnailUrl = entryObj.optString("thumbnailUrl").ifBlank { null }
+                                    )
+                                )
+                            }
+                        }
+                        add(Playlist(id, name, entries))
+                    }
+                }
+                playlistsCount = playlistStore.mergeImported(imported)
             }
 
-            // 4. Restore Shorts Algorithm Data
+            // 4. Merge Shorts Algorithm Data (Likes & Dislikes, Affinities, Seen)
             var algoCount = 0
             val recommendationDao = db.recommendationDao()
             val algoObj = root.optJSONObject("shorts_algorithm")
@@ -485,6 +562,7 @@ object FrontPorchBackupManager {
 
             ImportSummary(
                 channelsImported = channelsCount,
+                podcastsImported = podcastsCount,
                 playlistsImported = playlistsCount,
                 algorithmEntriesImported = algoCount,
                 settingsRestored = settingsRestored

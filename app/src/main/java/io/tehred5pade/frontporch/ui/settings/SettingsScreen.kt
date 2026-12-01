@@ -85,6 +85,7 @@ import androidx.compose.foundation.lazy.items
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
+import io.tehred5pade.frontporch.data.importexport.ImportCounts
 import io.tehred5pade.frontporch.data.importexport.SubscriptionExporter
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.local.RecommendationDao
@@ -161,7 +162,8 @@ fun SettingsScreen(
     onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
     onPodcastAutoDownloadChanged: (Boolean) -> Unit = {},
     onNavigateToChannels: () -> Unit = {},
-    onImportUri: suspend (Uri) -> Result<Int> = { Result.success(0) },
+    playlistStore: PlaylistStore,
+    onImportUri: suspend (Uri) -> Result<ImportCounts> = { Result.success(ImportCounts(0, 0)) },
     recommendationDao: RecommendationDao? = null,
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
@@ -284,6 +286,7 @@ fun SettingsScreen(
         item {
             NewPipeImportSettingsSection(
                 subscriptions = subscriptions,
+                highlightColor = highlightColor,
                 onImportUri = onImportUri,
                 onNavigateToChannels = onNavigateToChannels
             )
@@ -293,6 +296,8 @@ fun SettingsScreen(
         item {
             FullBackupSettingsSection(
                 userSettings = userSettings,
+                highlightColor = highlightColor,
+                playlistStore = playlistStore,
                 recommendationDao = recommendationDao,
                 onDeleteShortFeedback = onDeleteShortFeedback,
                 onDeleteShortFeedbacks = onDeleteShortFeedbacks,
@@ -967,50 +972,60 @@ fun ThemeSelectorCard(
 
             HorizontalDivider(color = scheme.outlineVariant)
 
-            SettingsText(
-                text = "Highlight color",
-                style = MaterialTheme.typography.labelMedium
-            )
-            SettingsText(
-                text = "Used for buttons, toggles, and selected controls",
-                style = MaterialTheme.typography.bodySmall
-            )
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                modifier = Modifier.fillMaxWidth()
             ) {
-                AppHighlightColor.entries.forEach { highlight ->
-                    val isSelected = highlight == selectedHighlight
-                    Column(
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier
-                            .width(76.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .clickable { onHighlightSelected(highlight) }
-                            .padding(vertical = 6.dp, horizontal = 2.dp)
-                    ) {
-                        Box(
+                SettingsText(
+                    text = "Highlight color",
+                    style = MaterialTheme.typography.labelMedium,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                SettingsText(
+                    text = "Used for buttons, toggles, and selected controls",
+                    style = MaterialTheme.typography.bodySmall,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                FlowRow(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    AppHighlightColor.entries.forEach { highlight ->
+                        val isSelected = highlight == selectedHighlight
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                             modifier = Modifier
-                                .size(30.dp)
-                                .clip(CircleShape)
-                                .background(if (isSelected) scheme.onSurface else Color.Transparent)
-                                .padding(3.dp)
+                                .width(76.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onHighlightSelected(highlight) }
+                                .padding(vertical = 6.dp, horizontal = 2.dp)
                         ) {
                             Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
+                                    .size(30.dp)
                                     .clip(CircleShape)
-                                    .background(highlight.color)
+                                    .background(if (isSelected) scheme.onSurface else Color.Transparent)
+                                    .padding(3.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .clip(CircleShape)
+                                        .background(highlight.color)
+                                )
+                            }
+                            SettingsText(
+                                text = highlight.label,
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                textAlign = TextAlign.Center
                             )
                         }
-                        SettingsText(
-                            text = highlight.label,
-                            style = MaterialTheme.typography.labelSmall,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis
-                        )
                     }
                 }
             }
@@ -1064,12 +1079,14 @@ fun ThemeSelectorCard(
 @Composable
 fun NewPipeImportSettingsSection(
     subscriptions: List<SubscriptionEntity>,
-    onImportUri: suspend (Uri) -> Result<Int>,
+    highlightColor: AppHighlightColor,
+    onImportUri: suspend (Uri) -> Result<ImportCounts>,
     onNavigateToChannels: () -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var showTakeoutInstructions by remember { mutableStateOf(false) }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -1077,8 +1094,14 @@ fun NewPipeImportSettingsSection(
         if (uri != null) {
             scope.launch {
                 onImportUri(uri)
-                    .onSuccess { count ->
-                        statusMessage = "Imported $count YouTube channels."
+                    .onSuccess { counts ->
+                        statusMessage = when {
+                            counts.channels > 0 && counts.playlists > 0 ->
+                                "Imported ${counts.channels} YouTube channels and ${counts.playlists} playlists."
+                            counts.channels > 0 -> "Imported ${counts.channels} YouTube channels."
+                            counts.playlists > 0 -> "Imported ${counts.playlists} playlists."
+                            else -> "Nothing to import."
+                        }
                     }
                     .onFailure { err ->
                         statusMessage = "Import failed: ${err.message}"
@@ -1112,23 +1135,41 @@ fun NewPipeImportSettingsSection(
         modifier = Modifier.fillMaxWidth()
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
-            SettingsText(
-                text = "Subscriptions",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            SettingsText(
-                text = "${subscriptions.size} channels imported",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
+            Row(
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    SettingsText(
+                        text = "Subscriptions",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SettingsText(
+                        text = "${subscriptions.size} channels imported",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                TextButton(
+                    onClick = { showTakeoutInstructions = true }
+                ) {
+                    SettingsText(
+                        text = "Google Takeout",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
             Spacer(modifier = Modifier.height(12.dp))
 
             Row(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Button(
+                OutlinedButton(
                     onClick = {
                         filePickerLauncher.launch(
                             arrayOf(
@@ -1184,11 +1225,59 @@ fun NewPipeImportSettingsSection(
             }
         }
     }
+
+    if (showTakeoutInstructions) {
+        AlertDialog(
+            onDismissRequest = { showTakeoutInstructions = false },
+            title = { Text("Google Takeout instructions") },
+            text = {
+                Column {
+                    SettingsText(
+                        text = "1. Open the Google Takeout link using the button below.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsText(
+                        text = "2. Click \"All YouTube data included\" to expand the list of data to export.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    SettingsText(
+                        text = "3. Only select \"subscriptions\" and/or \"playlists\". Deselect everything else, then create your export. Both will be imported.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showTakeoutInstructions = false
+                        val intent = Intent(
+                            Intent.ACTION_VIEW,
+                            Uri.parse("https://takeout.google.com/settings/takeout/custom/youtube")
+                        ).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK
+                        }
+                        context.startActivity(intent)
+                    }
+                ) {
+                    Text("Open link")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTakeoutInstructions = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
 }
 
 @Composable
 fun FullBackupSettingsSection(
     userSettings: UserSettings,
+    highlightColor: AppHighlightColor,
+    playlistStore: PlaylistStore,
     recommendationDao: RecommendationDao? = null,
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
@@ -1201,7 +1290,6 @@ fun FullBackupSettingsSection(
     var showClearShortsConfirmation by remember { mutableStateOf(false) }
     val db = FrontPorchDatabase.getDatabase(context)
     val subscriptionDao = db.subscriptionsDao()
-    val playlistStore = remember(context) { PlaylistStore(context) }
 
     val feedbackCount = userSettings.likedShortIds.size + userSettings.dislikedShortIds.size
 
@@ -1239,7 +1327,7 @@ fun FullBackupSettingsSection(
                     } ?: error("Unable to read backup file")
                     FrontPorchBackupManager.importBackup(context, db, subscriptionDao, playlistStore, json).getOrThrow()
                 }.onSuccess { summary ->
-                    statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.playlistsImported} playlists, ${summary.algorithmEntriesImported} shorts algorithm entries."
+                    statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.podcastsImported} podcasts, ${summary.playlistsImported} playlists, ${summary.algorithmEntriesImported} shorts algorithm entries."
                 }.onFailure { err ->
                     statusMessage = "Backup import failed: ${err.message}"
                 }
@@ -1269,7 +1357,7 @@ fun FullBackupSettingsSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Button(
+                OutlinedButton(
                     onClick = { importFullLauncher.launch(arrayOf("application/json", "*/*")) },
                     modifier = Modifier.weight(1f)
                 ) {
@@ -1314,12 +1402,12 @@ fun FullBackupSettingsSection(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
-                Button(
+                OutlinedButton(
                     onClick = { showManageShortsDialog = true },
                     modifier = Modifier.weight(1f)
                 ) {
                     SettingsText(
-                        text = "Manage Likes/Dislikes",
+                        text = "Manage Likes & Dislikes",
                         modifier = Modifier.fillMaxWidth(),
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,

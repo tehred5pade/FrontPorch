@@ -215,10 +215,14 @@ fun DraggableVideoPlayerOverlay(
     // sits below it. A small extra portrait gap keeps the video from touching the
     // status bar; the docked mini player still lands in the same absolute spot
     // because dockedBarTop is measured from this padded height.
-    BoxWithConstraints(modifier = Modifier.fillMaxSize().statusBarsPadding()) {
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .then(if (!isLandscape) Modifier.statusBarsPadding() else Modifier)
+    ) {
         val screenWidth = maxWidth
         val screenHeight = maxHeight
-        val portraitTopGap = if (isLandscape) 0.dp else 10.dp
+        val portraitTopGap = 0.dp
 
         val expandedVideoWidth = screenWidth
         val expandedVideoHeight = screenWidth * (9f / 16f)
@@ -255,7 +259,6 @@ fun DraggableVideoPlayerOverlay(
             if (bottomBarHeightPx > 0) bottomBarHeightPx.toDp() else 80.dp
         }
         val dockedBarTop = (screenHeight - measuredNavHeightDp - miniBarHeight).coerceAtLeast(0.dp)
-        val currentBarTop = if (isLandscape) 0.dp else lerp(portraitTopGap, dockedBarTop, p)
         val travelPx = with(density) {
             (dockedBarTop - portraitTopGap).coerceAtLeast(1.dp).toPx()
         }
@@ -409,7 +412,6 @@ fun DraggableVideoPlayerOverlay(
         //    feed behind the player stays visible around it while the player is
         //    dragged down, rather than the whole screen going black.
         if (!isLandscape && !isMinimized) {
-            val commentsAlpha = (1f - p * 2.5f).coerceIn(0f, 1f)
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -417,8 +419,9 @@ fun DraggableVideoPlayerOverlay(
                     // graphicsLayer must come before background so the fade applies to
                     // the backdrop too, otherwise it stays opaque over the feed.
                     .graphicsLayer {
-                        alpha = commentsAlpha
-                        translationY = p * 180f
+                        val progress = collapseProgress.floatValue.coerceIn(0f, 1f)
+                        alpha = (1f - progress * 2.5f).coerceIn(0f, 1f)
+                        translationY = progress * 180f
                     }
                     .background(MaterialTheme.colorScheme.background)
             ) {
@@ -430,9 +433,11 @@ fun DraggableVideoPlayerOverlay(
         Box(
             modifier = Modifier
                 .offset {
+                    val progress = if (isLandscape) 0f else collapseProgress.floatValue.coerceIn(0f, 1f)
+                    val barTopPx = lerp(portraitTopGap, dockedBarTop, progress).toPx()
                     IntOffset(
                         x = dismissOffset.floatValue.roundToInt(),
-                        y = with(density) { currentBarTop.toPx().roundToInt() }
+                        y = barTopPx.roundToInt()
                     )
                 }
                 .fillMaxWidth()
@@ -462,8 +467,6 @@ fun DraggableVideoPlayerOverlay(
         ) {
             // Mini-player metadata & controls (Musicast layout)
             if (p > 0.35f && !isLandscape) {
-                val contentAlpha = ((p - 0.35f) / 0.65f).coerceIn(0f, 1f)
-
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -471,7 +474,10 @@ fun DraggableVideoPlayerOverlay(
                         // Tap-to-expand is handled by the bar's own gesture handler so a
                         // horizontal dismiss drag can never also register as a tap.
                         .padding(start = miniVideoWidth + 18.dp, end = 6.dp)
-                        .graphicsLayer { alpha = contentAlpha }
+                        .graphicsLayer {
+                            val progress = collapseProgress.floatValue.coerceIn(0f, 1f)
+                            alpha = if (progress > 0.35f) ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f) else 0f
+                        }
                 ) {
                     Column(
                         verticalArrangement = Arrangement.Center,
@@ -531,7 +537,10 @@ fun DraggableVideoPlayerOverlay(
                             .align(Alignment.BottomStart)
                             .padding(start = lerp(0.dp, 12.dp, p))
                             .width(currentVideoWidth)
-                            .graphicsLayer { alpha = contentAlpha }
+                            .graphicsLayer {
+                                val progress = collapseProgress.floatValue.coerceIn(0f, 1f)
+                                alpha = if (progress > 0.35f) ((progress - 0.35f) / 0.65f).coerceIn(0f, 1f) else 0f
+                            }
                     )
                 }
 

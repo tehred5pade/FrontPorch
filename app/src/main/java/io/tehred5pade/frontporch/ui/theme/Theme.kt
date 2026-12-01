@@ -298,14 +298,16 @@ fun FrontPorchTheme(
         colorSchemeFor(effectiveTheme, highlightColor)
     }
 
-    CompositionLocalProvider(
-        LocalEffectiveBackgroundTheme provides effectiveTheme,
-        LocalEffectiveProgressBarTheme provides progressBarTheme
-    ) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            typography = Typography,
-            content = content
-        )
+    AdaptiveDensity {
+        CompositionLocalProvider(
+            LocalEffectiveBackgroundTheme provides effectiveTheme,
+            LocalEffectiveProgressBarTheme provides progressBarTheme
+        ) {
+            MaterialTheme(
+                colorScheme = colorScheme,
+                typography = Typography,
+                content = content
+            )
+        }
     }
 }

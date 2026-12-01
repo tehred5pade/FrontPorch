@@ -45,6 +45,7 @@ class DownloadForegroundService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var foregroundStarted = false
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
 
     private val downloadManager
         get() = (application as FrontPorchApp).downloadManager
@@ -86,6 +87,7 @@ class DownloadForegroundService : Service() {
     }
 
     override fun onDestroy() {
+        releaseWakeLock()
         serviceScope.cancel()
         super.onDestroy()
     }
@@ -168,9 +170,34 @@ class DownloadForegroundService : Service() {
             )
             foregroundStarted = true
         }
+        acquireWakeLock()
+    }
+
+    private fun acquireWakeLock() {
+        if (wakeLock == null) {
+            val pm = getSystemService(Context.POWER_SERVICE) as? android.os.PowerManager
+            wakeLock = pm?.newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "FrontPorch:DownloadWakeLock")?.apply {
+                setReferenceCounted(false)
+            }
+        }
+        wakeLock?.let {
+            if (!it.isHeld) {
+                // 30-minute safety timeout prevents battery drain if downloads stall
+                it.acquire(30 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseWakeLock() {
+        runCatching {
+            wakeLock?.let {
+                if (it.isHeld) it.release()
+            }
+        }
     }
 
     private fun stopForegroundAndSelf() {
+        releaseWakeLock()
         if (foregroundStarted) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             foregroundStarted = false

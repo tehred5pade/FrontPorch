@@ -42,6 +42,11 @@ android {
     buildToolsVersion = "36.0.0"
 }
 
+ksp {
+    arg("incremental", "false")
+    arg("ksp.incremental.symbol.processing", "false")
+}
+
 dependencies {
     implementation(platform(libs.androidx.compose.bom))
     implementation(libs.androidx.activity.compose)

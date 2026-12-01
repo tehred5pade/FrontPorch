@@ -40,6 +40,32 @@ class PlaylistStore(context: Context) {
         _playlists.value = load()
     }
 
+    fun saveAll(newPlaylists: List<Playlist>) {
+        commit(newPlaylists)
+    }
+
+    /**
+     * Merges imported playlists into the current ones, matching by id or by name and
+     * de-duplicating entries by video id. Returns how many imported playlists were applied.
+     */
+    fun mergeImported(imported: List<Playlist>): Int {
+        if (imported.isEmpty()) return 0
+        val merged = _playlists.value.associateBy { it.id }.toMutableMap()
+        imported.forEach { incoming ->
+            val existing = merged[incoming.id]
+                ?: merged.values.find { it.name.equals(incoming.name, ignoreCase = true) }
+            if (existing != null) {
+                merged[existing.id] = existing.copy(
+                    entries = (existing.entries + incoming.entries).distinctBy { it.videoId }
+                )
+            } else {
+                merged[incoming.id] = incoming
+            }
+        }
+        commit(merged.values.toList())
+        return imported.size
+    }
+
     fun create(name: String, initialEntry: PlaylistEntry? = null): Playlist {
         val trimmed = name.trim()
         require(trimmed.isNotBlank()) { "Playlist name cannot be blank" }

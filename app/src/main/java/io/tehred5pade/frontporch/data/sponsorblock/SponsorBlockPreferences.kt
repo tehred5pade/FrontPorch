@@ -72,14 +72,14 @@ enum class SponsorCategory(
         title = "Filler Tangent / Jokes",
         description = "Tangential jokes or scenes added only for filler",
         badgeColor = Color(0xFF7300FF),
-        defaultBehavior = SponsorSkipBehavior.AUTO_SKIP
+        defaultBehavior = SponsorSkipBehavior.NOTHING
     ),
     POI_HIGHLIGHT(
         apiKey = "poi_highlight",
         title = "Highlight",
         description = "Jump directly to the main point of interest in the video",
         badgeColor = Color(0xFFFF1684),
-        defaultBehavior = SponsorSkipBehavior.AUTO_SKIP
+        defaultBehavior = SponsorSkipBehavior.NOTHING
     ),
     EXCLUSIVE_ACCESS(
         apiKey = "exclusive_access",

@@ -441,21 +441,23 @@ class InnerTubeVideoService(
     )
 
     private fun extractMetadata(root: JSONObject): ParsedMeta? {
-        val details = root.optJSONObject("videoDetails") ?: return null
-        val rawViews = details.optString("viewCount", "0").toLongOrNull() ?: 0L
-        val publishDate = root.optJSONObject("microformat")
-            ?.optJSONObject("playerMicroformatRenderer")
-            ?.optString("publishDate")
-            ?.take(10)
-            .orEmpty()
+        return runCatching {
+            val details = root.safeObject("videoDetails") ?: return@runCatching null
+            val rawViews = details.safeString("viewCount").toLongOrNull() ?: 0L
+            val publishDate = root.safeObject("microformat")
+                ?.safeObject("playerMicroformatRenderer")
+                ?.safeString("publishDate")
+                ?.take(10)
+                .orEmpty()
 
-        return ParsedMeta(
-            title = details.optString("title", "YouTube Video"),
-            channelName = details.optString("author", "Channel"),
-            viewCount = formatViewCount(rawViews),
-            publishDate = publishDate,
-            description = details.optString("shortDescription").orEmpty()
-        )
+            ParsedMeta(
+                title = details.safeString("title").ifEmpty { "YouTube Video" },
+                channelName = details.safeString("author").ifEmpty { "Channel" },
+                viewCount = formatViewCount(rawViews),
+                publishDate = publishDate,
+                description = details.safeString("shortDescription")
+            )
+        }.getOrNull()
     }
 
     private fun parseAdaptiveStream(streamingData: JSONObject): ResolvedStream.Adaptive? {

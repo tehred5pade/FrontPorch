@@ -47,8 +47,3 @@ object SlopAndClickbaitFilter {
         return false
     }
 }
-
-object ClickbaitFilter {
-    fun isClickbait(title: String, channelName: String = ""): Boolean =
-        SlopAndClickbaitFilter.isSlopOrClickbait(title, channelName)
-}

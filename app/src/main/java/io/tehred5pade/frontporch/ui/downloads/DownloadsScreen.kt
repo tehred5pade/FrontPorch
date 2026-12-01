@@ -1119,7 +1119,14 @@ fun OfflineVideoPlayer(
     val latestIsScrubbing by rememberUpdatedState(isScrubbing)
     LaunchedEffect(exoPlayer, currentVideo.videoId, activeOfflineSegments, categoryBehaviors, sponsorBlockEnabled) {
         while (true) {
-            delay(if (latestShowControls || latestIsScrubbing) 200L else 500L)
+            val isPlaying = exoPlayer.isPlaying
+            val pollDelay = when {
+                latestIsScrubbing -> 200L
+                !isPlaying -> 1000L
+                latestShowControls -> 250L
+                else -> 500L
+            }
+            delay(pollDelay)
             val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val durMs = exoPlayer.duration.takeIf { it > 0L } ?: (currentVideo.durationSeconds.toLong() * 1000L)
             currentSeconds = posMs / 1000L

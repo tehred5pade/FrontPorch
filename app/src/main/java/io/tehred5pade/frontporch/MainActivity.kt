@@ -108,6 +108,7 @@ import dev.chrisbanes.haze.hazeSource
 import io.tehred5pade.frontporch.data.db.PodcastEpisodeEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
+import io.tehred5pade.frontporch.data.importexport.ImportCounts
 import io.tehred5pade.frontporch.data.importexport.NewPipeSubscriptionImporter
 import io.tehred5pade.frontporch.data.innertube.InnerTubeShortsService
 import io.tehred5pade.frontporch.data.innertube.SubscriptionFeedService
@@ -1039,6 +1040,7 @@ class MainActivity : ComponentActivity() {
                                                 userSettings = userSettings,
                                                 subscriptions = subscriptions,
                                                 onNavigateToChannels = { navController.navigate("channels") },
+                                                playlistStore = playlistStore,
                                                 backgroundTheme = backgroundTheme,
                                                 highlightColor = highlightColor,
                                                 progressBarTheme = progressBarTheme,
@@ -1105,10 +1107,15 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onImportUri = { uri ->
                                                     NewPipeSubscriptionImporter.importFromUri(applicationContext, uri)
-                                                        .onSuccess { channels ->
-                                                            subscriptionDao.insertAll(channels)
+                                                        .onSuccess { result ->
+                                                            if (result.channels.isNotEmpty()) {
+                                                                subscriptionDao.insertAll(result.channels)
+                                                            }
+                                                            if (result.playlists.isNotEmpty()) {
+                                                                playlistStore.mergeImported(result.playlists)
+                                                            }
                                                         }
-                                                        .map { it.size }
+                                                        .map { ImportCounts(it.channels.size, it.playlists.size) }
                                                 },
                                                 recommendationDao = database.recommendationDao(),
                                                 onDeleteShortFeedback = { videoId -> shortsViewModel.deleteShortFeedback(videoId) },

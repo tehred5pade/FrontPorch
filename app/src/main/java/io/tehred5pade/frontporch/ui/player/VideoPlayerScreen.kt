@@ -443,7 +443,7 @@ fun VideoPlayerScreen(
                     saveSnapshotNow()
                 }
             }
-            delay(250)
+            delay(if (!useFallbackPlayer && !exoPlayer.isPlaying) 1000L else 250L)
         }
     }
 
@@ -860,19 +860,16 @@ fun VideoPlayerScreen(
     }
 
     // YouTube's web player can re-enable captions by itself after ads or quality changes.
-    // Keep re-asserting the user's choice while the fallback player is mounted.
-    LaunchedEffect(useFallbackPlayer, webViewRef, captionsEnabled, currentCaption) {
-        if (!useFallbackPlayer) return@LaunchedEffect
-        while (true) {
-            delay(1000L)
-            val track = resolveCaptionTrack(latestActiveCaptions.value, latestCaption.value)
-            applyClosedCaptionsJs(
-                webView = webViewRef,
-                enabled = latestCaptionsEnabled.value,
-                vttText = latestFallbackVttText.value,
-                label = track?.label.orEmpty()
-            )
-        }
+    // Re-assert the user's choice whenever caption settings or track data changes.
+    LaunchedEffect(useFallbackPlayer, webViewRef, captionsEnabled, currentCaption, fallbackVttText) {
+        if (!useFallbackPlayer || webViewRef == null) return@LaunchedEffect
+        val track = resolveCaptionTrack(latestActiveCaptions.value, latestCaption.value)
+        applyClosedCaptionsJs(
+            webView = webViewRef,
+            enabled = latestCaptionsEnabled.value,
+            vttText = latestFallbackVttText.value,
+            label = track?.label.orEmpty()
+        )
     }
 
     // Seamless orientation changes without recreating Activity or WebView
@@ -933,12 +930,7 @@ fun VideoPlayerScreen(
                     DisposableEffect(videoId) {
                         onDispose {
                             webViewRef?.let { wv ->
-                                runCatching {
-                                    (wv.parent as? android.view.ViewGroup)?.removeView(wv)
-                                    wv.stopLoading()
-                                    wv.loadUrl("about:blank")
-                                    wv.destroy()
-                                }
+                                WebViewPool.recycle(wv)
                             }
                             webViewRef = null
                         }
@@ -946,19 +938,7 @@ fun VideoPlayerScreen(
 
                     AndroidView(
                         factory = { ctx ->
-                            BackgroundWebView(ctx).apply {
-                                setLayerType(android.view.View.LAYER_TYPE_HARDWARE, null)
-                                setBackgroundColor(android.graphics.Color.BLACK)
-                                setInitialScale(100)
-                                settings.javaScriptEnabled = true
-                                settings.domStorageEnabled = true
-                                settings.databaseEnabled = true
-                                settings.allowFileAccess = false
-                                settings.allowContentAccess = false
-                                settings.cacheMode = android.webkit.WebSettings.LOAD_DEFAULT
-                                settings.mediaPlaybackRequiresUserGesture = false
-                                settings.useWideViewPort = true
-                                settings.loadWithOverviewMode = true
+                            WebViewPool.obtain(ctx).apply {
                                 settings.userAgentString = settings.userAgentString
                                     .replace("; wv", "")
                                     .replace("Version/4.0 ", "")

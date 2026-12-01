@@ -474,7 +474,7 @@ class VideoDownloadManager(
                     // The MediaExtractor JNI wrapper throws IllegalArgumentException when the
                     // native sample read fails; keep validating the remaining tracks instead of
                     // letting the raw native error abort the whole download.
-                    Log.e("FrontPorchDownload", "MediaExtractor sample read failed: file=${file.absolutePath} track=$i mime=$mime", e)
+                    Log.w("FrontPorchDownload", "MediaExtractor sample read failed (handled): file=${file.absolutePath} track=$i mime=$mime", e)
                 }
                 extractor.unselectTrack(i)
             }
