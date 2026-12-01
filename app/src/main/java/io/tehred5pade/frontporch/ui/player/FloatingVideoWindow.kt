@@ -127,6 +127,8 @@ fun FloatingVideoWindow(
                     fallbackChannel = channelName,
                     embeddedMode = true,
                     showExpandedControls = false,
+                    // The floating mini window has no gesture controls.
+                    playerGesturesEnabled = false,
                     hasPreviousVideo = hasPreviousVideo,
                     hasNextVideo = hasNextVideo,
                     onPreviousVideo = onPreviousVideo,

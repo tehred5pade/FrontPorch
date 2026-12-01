@@ -36,6 +36,13 @@ enum class AppBackgroundTheme(
 /** The actual palette in use after SYSTEM has been resolved. */
 val LocalEffectiveBackgroundTheme = compositionLocalOf { AppBackgroundTheme.SYSTEM }
 
+enum class AppProgressBarTheme(val label: String, val description: String) {
+    WAVY("Animated Wavy", "Smooth animated sine wave progress bar"),
+    WATER("Gyro Water Wave", "Interactive liquid wave progress with device tilt simulation")
+}
+
+val LocalEffectiveProgressBarTheme = compositionLocalOf { AppProgressBarTheme.WAVY }
+
 enum class AppHighlightColor(val label: String, val color: Color) {
     RED("Red", Color(0xFFE53935)),
     DARK_RED("Dark Red", Color(0xFFB71C1C)),
@@ -196,10 +203,12 @@ class ThemePreferences(context: Context) {
     companion object {
         private const val KEY_BACKGROUND = "background_theme"
         private const val KEY_HIGHLIGHT = "highlight_color"
+        private const val KEY_PROGRESS_BAR_THEME = "progress_bar_theme"
         private const val LEGACY_THEME_MODE = "theme_mode"
 
         private val DEFAULT_BACKGROUND = AppBackgroundTheme.DARK
         private val DEFAULT_HIGHLIGHT = AppHighlightColor.RED
+        private val DEFAULT_PROGRESS_BAR_THEME = AppProgressBarTheme.WAVY
     }
 
     fun getBackgroundTheme(): AppBackgroundTheme {
@@ -226,6 +235,19 @@ class ThemePreferences(context: Context) {
 
     fun setHighlightColor(color: AppHighlightColor) {
         prefs.edit().putString(KEY_HIGHLIGHT, color.name).apply()
+    }
+
+    fun getProgressBarTheme(): AppProgressBarTheme {
+        val raw = prefs.getString(KEY_PROGRESS_BAR_THEME, null)
+        if (raw != null) {
+            return runCatching { AppProgressBarTheme.valueOf(raw) }
+                .getOrDefault(DEFAULT_PROGRESS_BAR_THEME)
+        }
+        return DEFAULT_PROGRESS_BAR_THEME
+    }
+
+    fun setProgressBarTheme(theme: AppProgressBarTheme) {
+        prefs.edit().putString(KEY_PROGRESS_BAR_THEME, theme.name).apply()
     }
 
     private fun migrateLegacyBackground(): AppBackgroundTheme {
@@ -265,6 +287,7 @@ fun rememberMusicastGlassStyle(): HazeStyle {
 fun FrontPorchTheme(
     backgroundTheme: AppBackgroundTheme,
     highlightColor: AppHighlightColor,
+    progressBarTheme: AppProgressBarTheme = AppProgressBarTheme.WAVY,
     content: @Composable () -> Unit
 ) {
     val systemIsDark = isSystemInDarkTheme()
@@ -275,7 +298,10 @@ fun FrontPorchTheme(
         colorSchemeFor(effectiveTheme, highlightColor)
     }
 
-    CompositionLocalProvider(LocalEffectiveBackgroundTheme provides effectiveTheme) {
+    CompositionLocalProvider(
+        LocalEffectiveBackgroundTheme provides effectiveTheme,
+        LocalEffectiveProgressBarTheme provides progressBarTheme
+    ) {
         MaterialTheme(
             colorScheme = colorScheme,
             typography = Typography,

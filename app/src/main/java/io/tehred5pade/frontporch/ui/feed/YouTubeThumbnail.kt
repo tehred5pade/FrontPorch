@@ -6,6 +6,10 @@ import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.size
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -13,10 +17,12 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
@@ -24,9 +30,9 @@ import okhttp3.Request
 
 object ThumbnailMemoryCache {
     private val cache = LruCache<String, ImageBitmap>(120)
-    fun get(videoId: String): ImageBitmap? = cache.get(videoId)
-    fun put(videoId: String, bmp: ImageBitmap) {
-        cache.put(videoId, bmp)
+    fun get(key: String): ImageBitmap? = cache.get(key)
+    fun put(key: String, bmp: ImageBitmap) {
+        cache.put(key, bmp)
     }
 }
 
@@ -38,24 +44,34 @@ fun YouTubeThumbnail(
     modifier: Modifier = Modifier,
     thumbnailUrl: String? = null
 ) {
-    val resolvedVideoId = remember(videoId, thumbnailUrl) {
-        val extracted = thumbnailUrl
+    val suppliedUrl = thumbnailUrl?.takeIf { it.isNotBlank() }
+    val cacheKey = remember(videoId, suppliedUrl) { suppliedUrl ?: "id:$videoId" }
+
+    // Use the real URL from the search response first. YouTube's Short artwork is often a
+    // portrait "oar" image that does not exist at the generic hqdefault path.
+    val candidateUrls = remember(videoId, suppliedUrl) {
+        val extractedId = suppliedUrl
             ?.let { url -> Regex("/vi/([^/]+)/").find(url)?.groupValues?.getOrNull(1) }
-        extracted?.takeIf { it.isNotBlank() } ?: videoId
+            ?.takeIf { it.isNotBlank() }
+            ?: videoId
+
+        buildList {
+            suppliedUrl?.let { add(it) }
+            if (extractedId.isNotBlank()) {
+                add("https://i.ytimg.com/vi/$extractedId/hqdefault.jpg")
+                add("https://i.ytimg.com/vi/$extractedId/mqdefault.jpg")
+                add("https://img.youtube.com/vi/$extractedId/0.jpg")
+            }
+        }.distinct()
     }
 
-    var bitmap by remember(resolvedVideoId) { mutableStateOf(ThumbnailMemoryCache.get(resolvedVideoId)) }
+    var bitmap by remember(cacheKey) { mutableStateOf(ThumbnailMemoryCache.get(cacheKey)) }
 
-    LaunchedEffect(resolvedVideoId) {
-        if (bitmap != null) return@LaunchedEffect
+    LaunchedEffect(cacheKey, candidateUrls) {
+        if (bitmap != null || candidateUrls.isEmpty()) return@LaunchedEffect
 
         val loaded = withContext(Dispatchers.IO) {
-            val urls = listOf(
-                "https://i.ytimg.com/vi/$resolvedVideoId/hqdefault.jpg",
-                "https://i.ytimg.com/vi/$resolvedVideoId/mqdefault.jpg",
-                "https://img.youtube.com/vi/$resolvedVideoId/0.jpg"
-            )
-            for (url in urls) {
+            for (url in candidateUrls) {
                 val bytes = runCatching {
                     val req = Request.Builder()
                         .url(url)
@@ -69,21 +85,22 @@ fun YouTubeThumbnail(
 
                 if (bytes != null && bytes.isNotEmpty()) {
                     val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
-                    if (decoded != null) {
-                        return@withContext decoded.asImageBitmap()
-                    }
+                    if (decoded != null) return@withContext decoded.asImageBitmap()
                 }
             }
             null
         }
 
         if (loaded != null) {
-            ThumbnailMemoryCache.put(resolvedVideoId, loaded)
+            ThumbnailMemoryCache.put(cacheKey, loaded)
             bitmap = loaded
         }
     }
 
-    Box(modifier = modifier.background(MaterialTheme.colorScheme.surfaceVariant)) {
+    Box(
+        modifier = modifier.background(MaterialTheme.colorScheme.surfaceVariant),
+        contentAlignment = Alignment.Center
+    ) {
         val currentBitmap = bitmap
         if (currentBitmap != null) {
             Image(
@@ -91,6 +108,13 @@ fun YouTubeThumbnail(
                 contentDescription = contentDescription,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
+            )
+        } else {
+            Icon(
+                imageVector = Icons.Filled.PlayArrow,
+                contentDescription = null,
+                modifier = Modifier.size(28.dp),
+                tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.45f)
             )
         }
     }

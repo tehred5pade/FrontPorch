@@ -51,6 +51,7 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -87,10 +88,10 @@ import io.tehred5pade.frontporch.R
 import io.tehred5pade.frontporch.ResolvedShortStream
 import io.tehred5pade.frontporch.ResolvedStream
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
+import io.tehred5pade.frontporch.data.innertube.resolveShortStreamForPlayback
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
-import io.tehred5pade.frontporch.resolveShortStream
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.applyCaptionTrackSelection
@@ -100,6 +101,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -159,6 +161,45 @@ fun ShortsScreen(
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
 
+    // Keep the request alive until the exact video has painted a frame. Clearing it as soon
+    // as the pager is told to scroll lets a background reload swap in a random Short first.
+    var activeRequest by remember { mutableStateOf<ShortLaunchRequest?>(null) }
+
+    // A Short opened from Search or a Channel page stays pending until this tab is visible.
+    // This effect must run even while the feed is empty: otherwise a cold-start Search tap
+    // leaves the request queued behind the "No Shorts available" early return forever.
+    LaunchedEffect(requestedShort?.token, isPageActive) {
+        val request = requestedShort ?: return@LaunchedEffect
+        if (!isPageActive) return@LaunchedEffect
+        if (activeRequest?.token == request.token) return@LaunchedEffect
+        activeRequest = request
+        android.util.Log.d("FRONTPORCH_SHORTS", "launch request token=${request.token} id=${request.videoId}")
+
+        if (!viewModel.canOpenRequestedShort(request.videoId, request.channelId)) {
+            onRequestedShortHandled(request.token)
+            activeRequest = null
+            return@LaunchedEffect
+        }
+
+        viewModel.openRequestedShort(
+            ShortItem(
+                id = request.videoId,
+                title = request.title,
+                channelTitle = request.channelTitle,
+                channelId = request.channelId,
+                isShortForm = true
+            ),
+            request.searchQuery
+        )
+    }
+
+    LaunchedEffect(reloadTick) {
+        // Tapping the Shorts tab icon always fetches a fresh first batch. Registered above
+        // the empty feed return so an empty tab can still recover on a tap.
+        if (!viewModel.consumeReloadTick(reloadTick)) return@LaunchedEffect
+        viewModel.refreshFromTop()
+    }
+
     if (shorts.isEmpty()) {
         Box(
             modifier = Modifier
@@ -178,7 +219,13 @@ fun ShortsScreen(
                         Button(onClick = onRetry) { Text("Retry") }
                     }
                 }
-                else -> Text(text = "No Shorts available", color = Color.White)
+                else -> {
+                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                        Text(text = "No Shorts available", color = Color.White)
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Button(onClick = onRetry) { Text("Retry") }
+                    }
+                }
             }
         }
         return
@@ -193,67 +240,94 @@ fun ShortsScreen(
         }
     }
 
+    // A Shorts tab-icon tap restarts the feed at the first Short. The handled tick is
+    // remembered so ordinary recompositions (or returning to a restored tab) leave the
+    // user's place alone; only an actual new tap scrolls back to the top.
+    var handledReloadTick by rememberSaveable { mutableStateOf(reloadTick) }
     LaunchedEffect(reloadTick) {
-        // Switching back to the Shorts tab preserves current scroll position while
-        // fetching fresh discovery items in the background.
-        if (!viewModel.consumeReloadTick(reloadTick)) return@LaunchedEffect
-        viewModel.refreshInBackground()
+        if (reloadTick == handledReloadTick) return@LaunchedEffect
+        handledReloadTick = reloadTick
+        pagerState.scrollToPage(0)
     }
 
-    // A Short opened from Search or Channel page stays pending until the Shorts page is
-    // actually visible, so the pager cannot consume it while this tab is still mounted in
-    // the background. One effect owns the whole launch flow so the "not in feed yet → open"
-    // and "in feed → scroll to it" transitions cannot race each other across recompositions.
-    LaunchedEffect(requestedShort?.token, isPageActive, shorts) {
-        val request = requestedShort ?: return@LaunchedEffect
-        if (!isPageActive) return@LaunchedEffect
-
+    // Keep the pager aimed at the requested Short while it loads. The request is only
+    // released after a frame from this exact video has rendered (see the effect below).
+    LaunchedEffect(activeRequest?.token, shorts) {
+        val request = activeRequest ?: return@LaunchedEffect
         val existingIndex = shorts.indexOfFirst { it.id == request.videoId }
-        if (existingIndex >= 0) {
+        if (existingIndex >= 0 && pagerState.currentPage != existingIndex) {
             pagerState.scrollToPage(existingIndex)
-            onRequestedShortHandled(request.token)
-            return@LaunchedEffect
-        }
-
-        if (viewModel.canOpenRequestedShort(request.videoId, request.channelId)) {
-            viewModel.openRequestedShort(
-                ShortItem(
-                    id = request.videoId,
-                    title = request.title,
-                    channelTitle = request.channelTitle,
-                    channelId = request.channelId
-                ),
-                request.searchQuery
-            )
         }
     }
 
     val overscrollY = remember { Animatable(0f) }
     val scope = rememberCoroutineScope()
     val streamCache = remember { mutableStateMapOf<String, ResolvedShortStream>() }
+    val identityEnrichedIds = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+    // A bot-check response means YouTube throttled this session, not that the Short is bad.
+    // Pausing speculative lookups keeps the next real swipe from hitting the same wall.
+    var resolvePausedUntil by remember { mutableStateOf(0L) }
+
+    // The player response exposes the real creator even when the Search result did not.
+    // Write it back once so liking a Search Short grows the liked-channel scope.
+    fun cacheResolvedShort(id: String, resolved: ResolvedShortStream) {
+        streamCache[id] = resolved
+        if (resolved.channelId.isNotBlank() && identityEnrichedIds.add(id)) {
+            viewModel.updateShortIdentity(id, resolved.channelId, resolved.channelTitle)
+        }
+    }
+
+    // A pinned Search Short that cannot play must release its request so the user can retry
+    // or continue through the feed instead of leaving the launch stuck forever.
+    fun failShort(id: String, reason: String) {
+        if (activeRequest?.videoId == id) {
+            activeRequest?.let { onRequestedShortHandled(it.token) }
+            activeRequest = null
+        }
+        if (reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
+            reason.contains("UNPLAYABLE", ignoreCase = true) ||
+            reason.contains("bot", ignoreCase = true)
+        ) {
+            resolvePausedUntil = System.currentTimeMillis() + 30_000L
+        }
+        viewModel.hideBrokenShort(id, reason)
+    }
 
     // Upcoming streams are resolved here, outside the pager's LaunchedEffects. Those effects
     // are canceled on every swipe, so prefetching inside them would abort mid-request and
     // leave the next Short waiting on a fresh 1-10s YouTube player request.
-    val prefetchScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    val prefetchRootJob = remember { SupervisorJob() }
+    val prefetchScope = remember { CoroutineScope(prefetchRootJob + Dispatchers.IO) }
     val prefetchInFlight = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
 
+    // Leave no speculative lookups running once the tab is off-screen. The effects below
+    // start new ones only while active, so a background tab does no network work at all.
+    LaunchedEffect(isPageActive) {
+        if (!isPageActive) {
+            prefetchRootJob.cancelChildren()
+            prefetchInFlight.clear()
+        }
+    }
+
     // Pre-resolve the first Short immediately so opening the tab starts instantly with zero delay.
+    // Prefetch is skipped while the tab is off-screen so background tabs don't keep loading Shorts.
     LaunchedEffect(shorts.firstOrNull()?.id) {
         val firstShort = shorts.firstOrNull() ?: return@LaunchedEffect
+        if (!isPageActive) return@LaunchedEffect
+        if (System.currentTimeMillis() < resolvePausedUntil) return@LaunchedEffect
         if (firstShort.id.isNotBlank() && firstShort.resolvedStream == null && firstShort.id !in streamCache) {
             val shortId = firstShort.id
             if (prefetchInFlight.add(shortId)) {
                 prefetchScope.launch {
                     try {
-                        resolveShortStream(
-                            app.okHttpClient,
+                        resolveShortStreamForPlayback(
+                            app,
                             shortId,
                             app.cachedVisitorData,
                             maxStreamHeight,
                             preferredAudioLanguage,
                             streamTargetFps
-                        ).getOrNull()?.let { streamCache[shortId] = it }
+                        ).getOrNull()?.let { cacheResolvedShort(shortId, it) }
                     } finally {
                         prefetchInFlight.remove(shortId)
                     }
@@ -271,6 +345,10 @@ fun ShortsScreen(
 
     val slotBuffering = remember { mutableStateListOf(false, false) }
     var isResolvingCurrent by remember { mutableStateOf(false) }
+    // Player listeners are created once, so they must read the live tab state rather than
+    // capturing the initial isPageActive value.
+    var pageActiveForPlayer by remember { mutableStateOf(isPageActive) }
+    LaunchedEffect(isPageActive) { pageActiveForPlayer = isPageActive }
 
     // The videoId currently loaded into each player slot. Declared before the player pool so
     // the error listener can map a failing slot back to the Short that caused it.
@@ -279,6 +357,7 @@ fun ShortsScreen(
     // Set once a slot actually paints a frame. A Short that resolves but never reaches this
     // point is the blank-black-screen case the watchdog blocks.
     val renderedFirstFrame = remember { mutableStateListOf(false, false) }
+    val slotReady = remember { mutableStateListOf(false, false) }
 
     val mediaSourceFactory = remember {
         val httpFactory = DefaultHttpDataSource.Factory()
@@ -298,7 +377,7 @@ fun ShortsScreen(
                 .setLoadControl(loadControl)
                 .build()
                 .apply {
-                    repeatMode = Player.REPEAT_MODE_ONE
+                    repeatMode = Player.REPEAT_MODE_OFF
                     trackSelectionParameters = trackSelectionParameters
                         .buildUpon()
                         .apply {
@@ -312,6 +391,15 @@ fun ShortsScreen(
                     addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             slotBuffering[slotIndex] = (playbackState == Player.STATE_BUFFERING)
+                            if (playbackState == Player.STATE_READY) {
+                                slotReady[slotIndex] = true
+                            }
+                            if (playbackState == Player.STATE_ENDED &&
+                                pageActiveForPlayer && slotIndex == pagerState.currentPage % 2
+                            ) {
+                                seekTo(0L)
+                                play()
+                            }
                         }
 
                         override fun onRenderedFirstFrame() {
@@ -324,7 +412,7 @@ fun ShortsScreen(
                             // Only the Short actually on screen is treated as broken; failures in
                             // a preloaded player will surface again when it becomes active.
                             if (slotIndex != pagerState.currentPage % 2) return
-                            preparedVideoIds[slotIndex]?.let { viewModel.hideBrokenShort(it, "player-error") }
+                            preparedVideoIds[slotIndex]?.let { failShort(it, "player-error") }
                         }
                     })
                 }
@@ -348,6 +436,35 @@ fun ShortsScreen(
     val availableShortCaptions = listOf("Off", "On", "Auto")
     LaunchedEffect(currentShortId) {
         currentShortCaption = "Off"
+    }
+
+    // Only release a Search/Channel request once its own frame is on screen. Until then the
+    // parent keeps the request alive and the ViewModel keeps the Short pinned at page 0.
+    LaunchedEffect(activeRequest?.token, currentShortId, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
+        val request = activeRequest ?: return@LaunchedEffect
+        if (currentShortId != request.videoId) return@LaunchedEffect
+        val slot = pagerState.currentPage % 2
+        var waited = 0L
+        fun isRequestedFrameReady(): Boolean =
+            preparedVideoIds[slot] == request.videoId && renderedFirstFrame[slot]
+
+        while (!isRequestedFrameReady()) {
+            if (currentShortId != request.videoId) return@LaunchedEffect
+            if (!isResumed(lifecycle) || slotBuffering[slot]) {
+                delay(SHORT_WATCHDOG_POLL_MS)
+                continue
+            }
+            if (waited >= SHORT_PREPARE_TIMEOUT_MS + SHORT_RENDER_TIMEOUT_MS) break
+            waited += SHORT_WATCHDOG_POLL_MS
+            delay(SHORT_WATCHDOG_POLL_MS)
+        }
+        if (isRequestedFrameReady() && currentShortId == request.videoId) {
+            android.util.Log.d("FRONTPORCH_SHORTS", "requested Short rendered id=${request.videoId}")
+            viewModel.clearRequestedShortPin(request.videoId)
+            onRequestedShortHandled(request.token)
+            activeRequest = null
+        }
     }
 
     var rawShortSegments by remember(currentShortId) { mutableStateOf<List<SponsorSegment>>(emptyList()) }
@@ -446,18 +563,24 @@ fun ShortsScreen(
         }
     }
 
-    // Trigger pagination 10 Shorts before the end for seamless infinite scrolling
-    LaunchedEffect(pagerState.currentPage, shorts.size) {
+    // Trigger pagination 10 Shorts before the end for seamless infinite scrolling.
+    // Never fetch more while the tab is off-screen — that keeps loading in the background.
+    LaunchedEffect(pagerState.currentPage, shorts.size, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
         if (pagerState.currentPage >= shorts.size - 10) {
             onLoadMore()
         }
     }
 
-    // Resolve streams 10 Shorts ahead in background so swipes render without delay.
+    // Resolve only the next couple of Shorts. A 10-Short burst of player requests is what
+    // trips YouTube's bot check and makes every following Short unplayable. Skipped while the
+    // tab is not active so background tabs do not keep loading Shorts.
     LaunchedEffect(shorts, pagerState.currentPage) {
+        if (!isPageActive) return@LaunchedEffect
+        if (System.currentTimeMillis() < resolvePausedUntil) return@LaunchedEffect
         val first = pagerState.currentPage + 1
         if (first > shorts.lastIndex) return@LaunchedEffect
-        val last = (first + 10).coerceAtMost(shorts.lastIndex)
+        val last = (first + 2).coerceAtMost(shorts.lastIndex)
         for (index in first..last) {
             if (prefetchInFlight.size >= 10) break
             val short = shorts.getOrNull(index) ?: continue
@@ -465,14 +588,14 @@ fun ShortsScreen(
             if (!prefetchInFlight.add(short.id)) continue
             prefetchScope.launch {
                 try {
-                    resolveShortStream(
-                        app.okHttpClient,
+                    resolveShortStreamForPlayback(
+                        app,
                         short.id,
                         app.cachedVisitorData,
                         maxStreamHeight,
                         preferredAudioLanguage,
                         streamTargetFps
-                    ).getOrNull()?.let { streamCache[short.id] = it }
+                    ).getOrNull()?.let { cacheResolvedShort(short.id, it) }
                 } finally {
                     prefetchInFlight.remove(short.id)
                 }
@@ -522,6 +645,7 @@ fun ShortsScreen(
             .build()
         preparedVideoIds[playerIndex] = videoId
         renderedFirstFrame[playerIndex] = false
+        slotReady[playerIndex] = false
         player.playWhenReady = autoPlay
         player.prepare()
     }
@@ -530,7 +654,11 @@ fun ShortsScreen(
     var lastActiveStartTime by remember { mutableStateOf(System.currentTimeMillis()) }
 
     // Key ONLY on page index and current videoId so list appends never restart playback
-    LaunchedEffect(pagerState.currentPage, currentShortId) {
+    LaunchedEffect(pagerState.currentPage, currentShortId, isPageActive) {
+        // All stream resolution and player preparation stop when the tab is off-screen.
+        // Without this, background tabs keep resolving Shorts and the watchdog keeps
+        // hiding them, which in turn triggers fresh feed loads in an endless loop.
+        if (!isPageActive) return@LaunchedEffect
         val currentIndex = pagerState.currentPage
         val currentShort = shorts.getOrNull(currentIndex) ?: return@LaunchedEffect
 
@@ -571,10 +699,22 @@ fun ShortsScreen(
         } else {
             activePlayer.stop()
             isResolvingCurrent = true
+            var resolveError: String? = null
             val resolved = currentShort.resolvedStream?.let { ResolvedShortStream(it, currentShort.resolvedCaptions) }
                 ?: streamCache[currentShort.id]
-                ?: resolveShortStream(app.okHttpClient, currentShort.id, app.cachedVisitorData, maxStreamHeight, preferredAudioLanguage, streamTargetFps).getOrNull()?.also {
-                    streamCache[currentShort.id] = it
+                ?: resolveShortStreamForPlayback(
+                    app,
+                    currentShort.id,
+                    app.cachedVisitorData,
+                    maxStreamHeight,
+                    preferredAudioLanguage,
+                    streamTargetFps
+                ).let { result ->
+                    result.getOrNull()?.also { cacheResolvedShort(currentShort.id, it) }
+                        ?: run {
+                            resolveError = result.exceptionOrNull()?.message ?: "unknown error"
+                            null
+                        }
                 }
 
             isResolvingCurrent = false
@@ -582,7 +722,10 @@ fun ShortsScreen(
             if (resolved != null) {
                 prepareStreamOnPlayer(activeSlot, currentShort.id, resolved, autoPlay = isPageActive)
             } else {
-                viewModel.hideBrokenShort(currentShort.id, "resolve-failed")
+                failShort(
+                    currentShort.id,
+                    resolveError?.let { "resolve-failed: $it" } ?: "resolve-failed"
+                )
                 return@LaunchedEffect
             }
         }
@@ -596,8 +739,8 @@ fun ShortsScreen(
             delay(120L)
             val nextResolved = nextShort.resolvedStream?.let { ResolvedShortStream(it, nextShort.resolvedCaptions) }
                 ?: streamCache[nextShort.id]
-                ?: resolveShortStream(app.okHttpClient, nextShort.id, app.cachedVisitorData, maxStreamHeight, preferredAudioLanguage, streamTargetFps).getOrNull()?.also {
-                    streamCache[nextShort.id] = it
+                ?: resolveShortStreamForPlayback(app, nextShort.id, app.cachedVisitorData, maxStreamHeight, preferredAudioLanguage, streamTargetFps).getOrNull()?.also {
+                    cacheResolvedShort(nextShort.id, it)
                 }
 
             if (nextResolved != null) {
@@ -611,7 +754,8 @@ fun ShortsScreen(
     // audio-only selection, decoder stall), which shows up as a permanently black page.
     // If the visible Short never renders, block it so the pager moves on instead of
     // leaving the user staring at a black screen.
-    LaunchedEffect(pagerState.currentPage, currentShortId) {
+    LaunchedEffect(pagerState.currentPage, currentShortId, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
         val index = pagerState.currentPage
         val short = shorts.getOrNull(index) ?: return@LaunchedEffect
         val slot = index % 2
@@ -621,7 +765,7 @@ fun ShortsScreen(
         var waited = 0L
         while (preparedVideoIds[slot] != short.id) {
             if (player.playerError != null) {
-                viewModel.hideBrokenShort(short.id, "prep-player-error")
+                failShort(short.id, "prep-player-error")
                 return@LaunchedEffect
             }
             if (!isResumed(lifecycle)) {
@@ -629,7 +773,7 @@ fun ShortsScreen(
             } else if (slotBuffering[slot]) {
                 waited = 0L
             } else if (waited >= SHORT_PREPARE_TIMEOUT_MS) {
-                viewModel.hideBrokenShort(short.id, "prep-timeout")
+                failShort(short.id, "prep-timeout")
                 return@LaunchedEffect
             } else {
                 waited += SHORT_WATCHDOG_POLL_MS
@@ -642,7 +786,7 @@ fun ShortsScreen(
         waited = 0L
         while (!renderedFirstFrame[slot]) {
             if (player.playerError != null) {
-                viewModel.hideBrokenShort(short.id, "render-player-error")
+                failShort(short.id, "render-player-error")
                 return@LaunchedEffect
             }
             if (!isResumed(lifecycle)) {
@@ -650,7 +794,7 @@ fun ShortsScreen(
             } else if (slotBuffering[slot]) {
                 waited = 0L
             } else if (waited >= SHORT_RENDER_TIMEOUT_MS) {
-                viewModel.hideBrokenShort(short.id, "render-timeout")
+                failShort(short.id, "render-timeout")
                 return@LaunchedEffect
             } else {
                 waited += SHORT_WATCHDOG_POLL_MS
@@ -704,13 +848,13 @@ fun ShortsScreen(
         // Keep the loading indicator visible until the player actually paints a frame so a
         // buffering Short never looks like a dead black screen.
         val showSpinner = isCurrentPage && isPageActive &&
-            (isResolvingCurrent || slotBuffering[activeSlot] || !renderedFirstFrame[activeSlot])
+            (isResolvingCurrent || slotBuffering[activeSlot] || (!renderedFirstFrame[activeSlot] && !slotReady[activeSlot] && slotPlayer.playbackState != Player.STATE_READY))
 
         // ExoPlayer's surface paints black until the first frame arrives, so a poster has to be
         // drawn ABOVE the PlayerView, not behind it, or every buffer shows as a black screen.
         val hasRenderedFrame = pageShort != null &&
             preparedVideoIds.getOrNull(activeSlot) == pageShort.id &&
-            renderedFirstFrame[activeSlot]
+            (renderedFirstFrame[activeSlot] || slotReady[activeSlot] || slotPlayer.playbackState == Player.STATE_READY)
         val showPoster = !isCurrentPage || !isPageActive || !hasRenderedFrame
 
         Box(

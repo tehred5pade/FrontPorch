@@ -752,7 +752,8 @@ private fun SearchVideoRow(
                         videoId = video.id,
                         contentDescription = video.title,
                         okHttpClient = okHttpClient,
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier.fillMaxSize(),
+                        thumbnailUrl = video.thumbnailUrl.ifBlank { null }
                     )
                     if (video.durationText.isNotBlank()) {
                         Surface(

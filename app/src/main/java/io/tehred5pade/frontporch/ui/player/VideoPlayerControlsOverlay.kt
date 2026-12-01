@@ -107,10 +107,7 @@ fun VideoPlayerControlsOverlay(
                 ) {
                     IconButton(
                         onClick = { qualityMenuExpanded = true },
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
+                        modifier = Modifier.size(40.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.HighQuality,
@@ -150,10 +147,7 @@ fun VideoPlayerControlsOverlay(
                 ) {
                     IconButton(
                         onClick = { captionMenuExpanded = true },
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
+                        modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.ClosedCaption,
@@ -205,8 +199,6 @@ fun VideoPlayerControlsOverlay(
                             modifier = Modifier
                                 .size(sideButton)
                                 .offset(x = -farSlot)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.45f))
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.SkipPrevious,
@@ -222,8 +214,6 @@ fun VideoPlayerControlsOverlay(
                         modifier = Modifier
                             .size(sideButton)
                             .offset(x = -nearSlot)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Replay10,
@@ -235,10 +225,7 @@ fun VideoPlayerControlsOverlay(
 
                     IconButton(
                         onClick = onTogglePlayPause,
-                        modifier = Modifier
-                            .size(centerButton)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
+                        modifier = Modifier.size(centerButton)
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -253,8 +240,6 @@ fun VideoPlayerControlsOverlay(
                         modifier = Modifier
                             .size(sideButton)
                             .offset(x = nearSlot)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Forward10,
@@ -270,8 +255,6 @@ fun VideoPlayerControlsOverlay(
                             modifier = Modifier
                                 .size(sideButton)
                                 .offset(x = farSlot)
-                                .clip(CircleShape)
-                                .background(Color.Black.copy(alpha = 0.45f))
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.SkipNext,
@@ -283,7 +266,7 @@ fun VideoPlayerControlsOverlay(
                     }
                 }
 
-                // Bottom scrubbable progress track with a small circular thumb.
+                // Bottom scrubbable progress track; the wavy fill marks the playhead.
                 val displayedSeconds = if (isScrubbing && durationSeconds > 0L) {
                     (scrubFraction * durationSeconds).toLong()
                 } else {

@@ -1,5 +1,6 @@
 package io.tehred5pade.frontporch.data.search
 
+import java.net.URLDecoder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -31,7 +32,8 @@ sealed class YouTubeSearchResult {
         val channelName: String,
         val channelId: String,
         val durationText: String,
-        val metaText: String
+        val metaText: String,
+        val thumbnailUrl: String = ""
     ) : YouTubeSearchResult()
 
     data class Short(
@@ -61,6 +63,48 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
 
     private val webUa =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+    /** Channel pages rarely change; avoid re-browsing the same creator on every feed batch. */
+    private val followedChannelCache = HashMap<String, List<YouTubeSearchResult.Channel>>()
+
+    private val videoIdRegex = Regex("^[A-Za-z0-9_-]{11}$")
+    private val embeddedVideoIdRegex = Regex("\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"")
+    private val thumbnailVideoIdRegex = Regex("/vi/([A-Za-z0-9_-]{11})")
+
+    private fun validVideoId(raw: String?): String? =
+        raw?.trim()?.takeIf { videoIdRegex.matches(it) }
+
+    /**
+     * Search lockups sometimes carry a playlist/series ID in `contentId` (the `PL...` value
+     * from the logcat). Passing that to the player makes every Short fail. Prefer any real
+     * 11-character video ID in the lockup, including nested reel/watch endpoints and artwork.
+     */
+    private fun findVideoId(node: JSONObject): String? {
+        val direct = listOf(
+            node.optString("videoId"),
+            node.optJSONObject("contentId")?.optString("videoId"),
+            node.optString("contentId"),
+            node.optJSONObject("onTap")
+                ?.optJSONObject("innertubeCommand")
+                ?.optJSONObject("reelWatchEndpoint")
+                ?.optString("videoId"),
+            node.optJSONObject("onTap")
+                ?.optJSONObject("innertubeCommand")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId"),
+            node.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("reelWatchEndpoint")
+                ?.optString("videoId"),
+            node.optJSONObject("navigationEndpoint")
+                ?.optJSONObject("watchEndpoint")
+                ?.optString("videoId")
+        ).mapNotNull { validVideoId(it) }.firstOrNull()
+        if (direct != null) return direct
+
+        val json = node.toString()
+        return embeddedVideoIdRegex.find(json)?.groupValues?.getOrNull(1)
+            ?: thumbnailVideoIdRegex.find(json)?.groupValues?.getOrNull(1)
+    }
 
     suspend fun searchFirstPage(
         query: String,
@@ -173,6 +217,150 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         }.getOrNull()
     }
 
+    /**
+     * Reads the "Channels"/"Following" tab of a channel page. Unlike a name-based channel
+     * search this returns the creators the channel actually links to, which is what the Shorts
+     * one-hop source is supposed to be.
+     */
+    suspend fun fetchChannelsFollowedBy(channelId: String): List<YouTubeSearchResult.Channel> =
+        withContext(Dispatchers.IO) {
+            if (!channelId.startsWith("UC")) return@withContext emptyList()
+            val cached = synchronized(followedChannelCache) { followedChannelCache[channelId] }
+            if (cached != null) return@withContext cached
+
+            val initial = browseChannel(channelId, null) ?: return@withContext emptyList()
+            val params = findChannelsTabParams(initial)
+            val root = browseChannel(
+                channelId,
+                params ?: "EgZjaGFubmVscw==" // protobuf field for the channel "channels" tab
+            ) ?: initial
+
+            val found = LinkedHashMap<String, String>()
+            collectBrowseChannels(root, found)
+            if (found.isEmpty() && root !== initial) collectBrowseChannels(initial, found)
+            found.remove(channelId) // a channel's own ID is not something it follows
+
+            val result = found.map { (id, title) ->
+                YouTubeSearchResult.Channel(
+                    id = id,
+                    title = title,
+                    handle = "",
+                    subscriberCountText = "",
+                    avatarUrl = ""
+                )
+            }
+            synchronized(followedChannelCache) { followedChannelCache[channelId] = result }
+            result
+        }
+
+    private fun browseChannel(channelId: String, params: String?): JSONObject? {
+        val payload = JSONObject().apply {
+            put("browseId", channelId)
+            if (!params.isNullOrBlank()) put("params", params)
+            put("context", buildClientContext())
+        }
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("User-Agent", webUa)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .post(payload.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return runCatching {
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) null else JSONObject(resp.body?.string().orEmpty())
+            }
+        }.getOrNull()
+    }
+
+    private fun findChannelsTabParams(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                val renderer = node.optJSONObject("tabRenderer")
+                val title = renderer?.optJSONObject("title")?.let { readText(it) }
+                    ?: node.optJSONObject("title")?.let { readText(it) }.orEmpty()
+                val url = (renderer?.optJSONObject("endpoint") ?: node.optJSONObject("endpoint"))
+                    ?.optJSONObject("commandMetadata")
+                    ?.optJSONObject("webCommandMetadata")
+                    ?.optString("url").orEmpty()
+                if (title.equals("Channels", ignoreCase = true) ||
+                    title.equals("Following", ignoreCase = true) ||
+                    url.contains("/channels", ignoreCase = true) ||
+                    url.contains("/following", ignoreCase = true)
+                ) {
+                    val params = (renderer?.optJSONObject("endpoint") ?: node.optJSONObject("endpoint"))
+                        ?.optJSONObject("browseEndpoint")
+                        ?.optString("params").orEmpty()
+                    if (params.isNotBlank()) return params
+                    val queryParam = url.substringAfter('?', "")
+                        .split('&')
+                        .firstOrNull { it.startsWith("params=", ignoreCase = true) }
+                        ?.substringAfter('=')
+                    if (!queryParam.isNullOrBlank()) {
+                        return runCatching { URLDecoder.decode(queryParam, "UTF-8") }
+                            .getOrDefault(queryParam)
+                    }
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findChannelsTabParams(node.opt(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findChannelsTabParams(node.opt(i))?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun collectBrowseChannels(node: Any?, out: MutableMap<String, String>) {
+        when (node) {
+            is JSONObject -> {
+                val renderer = node.optJSONObject("channelRenderer")
+                    ?: node.optJSONObject("compactChannelRenderer")
+                    ?: node.optJSONObject("gridChannelRenderer")
+                if (renderer != null) {
+                    val id = renderer.optString("channelId")
+                    val title = readText(renderer.optJSONObject("title")).trim()
+                    if (id.startsWith("UC") && title.isNotBlank()) out.putIfAbsent(id, title)
+                }
+                node.optJSONObject("lockupViewModel")?.let { lvm ->
+                    val id = lvm.optString("contentId").takeIf { it.startsWith("UC") }.orEmpty()
+                    val metadata = lvm.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel")
+                    val title = metadata?.optJSONObject("title")?.optString("content")
+                        .takeUnless { it.isNullOrBlank() }
+                        ?: readText(metadata?.optJSONObject("title"))
+                    if (id.isNotBlank() && title.isNotBlank()) {
+                        out.putIfAbsent(id, title.trim())
+                    }
+                }
+                // Current channel pages put "Featured channels" in listItemViewModel rows,
+                // with the channel ID on the tap command rather than in a channelRenderer.
+                node.optJSONObject("listItemViewModel")?.let { item ->
+                    val titleObj = item.optJSONObject("title")
+                    val title = titleObj?.optString("content").orEmpty()
+                        .ifBlank { readText(titleObj) }
+                        .trim()
+                    val command = item.optJSONObject("rendererContext")
+                        ?.optJSONObject("commandContext")
+                        ?.optJSONObject("onTap")
+                        ?.optJSONObject("innertubeCommand")
+                        ?: item.optJSONObject("onTap")?.optJSONObject("innertubeCommand")
+                        ?: item.optJSONObject("navigationEndpoint")
+                    val id = command?.optJSONObject("browseEndpoint")?.optString("browseId").orEmpty()
+                    if (id.startsWith("UC") && title.isNotBlank()) out.putIfAbsent(id, title)
+                }
+                val keys = node.keys()
+                while (keys.hasNext()) collectBrowseChannels(node.opt(keys.next()), out)
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) collectBrowseChannels(node.opt(i), out)
+            }
+        }
+    }
+
     private fun buildClientContext(): JSONObject = JSONObject().put(
         "client",
         JSONObject().apply {
@@ -230,7 +418,9 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                                 id = result.id,
                                 title = result.title,
                                 viewsText = result.metaText,
-                                thumbnailUrl = "https://i.ytimg.com/vi/${result.id}/hqdefault.jpg",
+                                thumbnailUrl = result.thumbnailUrl.ifBlank {
+                                    "https://i.ytimg.com/vi/${result.id}/hqdefault.jpg"
+                                },
                                 channelTitle = result.channelName,
                                 channelId = result.channelId
                             )
@@ -324,11 +514,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
 
     private fun parseLockupViewModel(lvm: JSONObject): YouTubeSearchResult? {
         val lvmStr = lvm.toString()
-        val rawId = lvm.optString("contentId").takeIf { it.isNotBlank() }
-            ?: lvm.optJSONObject("contentId")?.optString("videoId")
-            ?: Regex(""""videoId"\s*:\s*"([^"]+)"""").find(lvmStr)?.groupValues?.getOrNull(1)
-        val contentId = rawId.orEmpty()
-        if (contentId.isBlank()) return null
+        val contentId = findVideoId(lvm) ?: return null
 
         val metadata = lvm.optJSONObject("metadata")?.optJSONObject("lockupMetadataViewModel")
         val title = metadata?.optJSONObject("title")?.optString("content")
@@ -341,12 +527,15 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
             contentId.startsWith("shorts") ||
             title.contains("#shorts", ignoreCase = true)
 
+        val realThumbnail = extractThumbnailUrl(lvm, contentId)
         return if (isShort) {
             YouTubeSearchResult.Short(
                 id = contentId,
                 title = title,
                 viewsText = subtitle,
-                thumbnailUrl = "https://i.ytimg.com/vi/$contentId/hqdefault.jpg"
+                thumbnailUrl = realThumbnail.ifBlank {
+                    "https://i.ytimg.com/vi/$contentId/hqdefault.jpg"
+                }
             )
         } else {
             YouTubeSearchResult.Video(
@@ -355,7 +544,8 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                 channelName = subtitle,
                 channelId = "",
                 durationText = "",
-                metaText = ""
+                metaText = "",
+                thumbnailUrl = realThumbnail
             )
         }
     }
@@ -418,8 +608,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
     }
 
     private fun parseVideo(vr: JSONObject): YouTubeSearchResult? {
-        val videoId = vr.optString("videoId")
-        if (videoId.isBlank()) return null
+        val videoId = findVideoId(vr) ?: return null
 
         val title = readText(vr.optJSONObject("title"))
         val ownerRuns = vr.optJSONObject("ownerText")?.optJSONArray("runs")
@@ -438,12 +627,15 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         val isShort = duration.equals("SHORTS", ignoreCase = true) ||
             vr.optJSONObject("navigationEndpoint")?.optJSONObject("reelWatchEndpoint") != null
 
+        val realThumbnail = extractThumbnailUrl(vr, videoId)
         return if (isShort) {
             YouTubeSearchResult.Short(
                 id = videoId,
                 title = title,
                 viewsText = views,
-                thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+                thumbnailUrl = realThumbnail.ifBlank {
+                    "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                },
                 channelTitle = channelName,
                 channelId = channelId
             )
@@ -454,7 +646,8 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                 channelName = channelName,
                 channelId = channelId,
                 durationText = duration,
-                metaText = meta
+                metaText = meta,
+                thumbnailUrl = realThumbnail
             )
         } else {
             null
@@ -487,37 +680,132 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         if (entry == null) return null
 
         entry.optJSONObject("shortsLockupViewModel")?.let { lockup ->
-            val videoId = lockup.optJSONObject("onTap")
-                ?.optJSONObject("innertubeCommand")
-                ?.optJSONObject("reelWatchEndpoint")
-                ?.optString("videoId").orEmpty()
-            if (videoId.isBlank()) return null
+            val videoId = findVideoId(lockup) ?: return null
             val overlay = lockup.optJSONObject("overlayMetadata")
+            val realThumbnail = extractThumbnailUrl(lockup, videoId)
             return YouTubeSearchResult.Short(
                 id = videoId,
                 title = overlay?.optJSONObject("primaryText")?.optString("content").orEmpty(),
                 viewsText = overlay?.optJSONObject("secondaryText")?.optString("content").orEmpty(),
-                thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                thumbnailUrl = realThumbnail.ifBlank {
+                    "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+                }
             )
         }
 
         val rir = entry.optJSONObject("reelItemRenderer") ?: return null
-        val videoId = rir.optString("videoId")
-        if (videoId.isBlank()) return null
+        val videoId = findVideoId(rir) ?: return null
         val ownerRuns = rir.optJSONObject("ownerText")?.optJSONArray("runs")
         val channelTitle = ownerRuns?.optJSONObject(0)?.optString("text").orEmpty()
         val channelId = ownerRuns?.optJSONObject(0)
             ?.optJSONObject("navigationEndpoint")
             ?.optJSONObject("browseEndpoint")
             ?.optString("browseId").orEmpty()
+        val realThumbnail = extractThumbnailUrl(rir, videoId)
         return YouTubeSearchResult.Short(
             id = videoId,
             title = readText(rir.optJSONObject("headline")),
             viewsText = readText(rir.optJSONObject("viewCountText")),
-            thumbnailUrl = "https://i.ytimg.com/vi/$videoId/hqdefault.jpg",
+            thumbnailUrl = realThumbnail.ifBlank {
+                "https://i.ytimg.com/vi/$videoId/hqdefault.jpg"
+            },
             channelTitle = channelTitle,
             channelId = channelId
         )
+    }
+
+    /**
+     * Search responses expose real Short artwork in several different shapes. Prefer those
+     * URLs over a synthesized hqdefault, which is often a generic/letterboxed placeholder.
+     */
+    private fun extractThumbnailUrl(node: JSONObject?, preferredVideoId: String = ""): String {
+        node ?: return ""
+
+        val fromThumbnail = bestThumbnailUrl(
+            node.optJSONObject("thumbnail")?.optJSONArray("thumbnails"),
+            preferredVideoId
+        ).ifBlank { bestThumbnailUrl(node.optJSONArray("thumbnails"), preferredVideoId) }
+        if (fromThumbnail.isNotBlank()) return fromThumbnail
+
+        val fromViewModel = bestThumbnailUrl(
+            node.optJSONObject("thumbnailViewModel")
+                ?.optJSONObject("image")
+                ?.optJSONArray("sources"),
+            preferredVideoId
+        ).ifBlank {
+            bestThumbnailUrl(
+                node.optJSONObject("thumbnailViewModel")
+                    ?.optJSONObject("image")
+                    ?.optJSONArray("thumbnails"),
+                preferredVideoId
+            )
+        }
+        if (fromViewModel.isNotBlank()) return fromViewModel
+
+        val image = node.optJSONObject("image")
+        val fromImage = bestThumbnailUrl(image?.optJSONArray("sources"), preferredVideoId)
+            .ifBlank { bestThumbnailUrl(image?.optJSONArray("thumbnails"), preferredVideoId) }
+        if (fromImage.isNotBlank()) return fromImage
+
+        return findThumbnailUrlRecursive(node, preferredVideoId, depth = 0)
+    }
+
+    private fun bestThumbnailUrl(thumbnails: JSONArray?, preferredVideoId: String): String {
+        if (thumbnails == null) return ""
+        var bestUrl = ""
+        var bestScore = -1
+        for (i in 0 until thumbnails.length()) {
+            val entry = thumbnails.optJSONObject(i) ?: continue
+            val rawUrl = entry.optString("url")
+            val url = when {
+                rawUrl.startsWith("//") -> "https:$rawUrl"
+                rawUrl.startsWith("https://") || rawUrl.startsWith("http://") -> rawUrl
+                else -> continue
+            }
+            val matchesVideo = preferredVideoId.isNotBlank() &&
+                url.contains("/vi/$preferredVideoId/")
+            val score = (if (matchesVideo) 1_000_000 else 0) +
+                entry.optInt("width", 0) * entry.optInt("height", 0)
+            if (score > bestScore) {
+                bestScore = score
+                bestUrl = url
+            }
+        }
+        return bestUrl
+    }
+
+    private fun findThumbnailUrlRecursive(
+        node: Any?,
+        preferredVideoId: String,
+        depth: Int
+    ): String {
+        if (depth > 5) return ""
+        when (node) {
+            is JSONObject -> {
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val value = node.opt(key) ?: continue
+                    if (key.equals("thumbnails", ignoreCase = true) ||
+                        key.equals("sources", ignoreCase = true)
+                    ) {
+                        (value as? JSONArray)?.let { array ->
+                            val url = bestThumbnailUrl(array, preferredVideoId)
+                            if (url.isNotBlank()) return url
+                        }
+                    }
+                    val found = findThumbnailUrlRecursive(value, preferredVideoId, depth + 1)
+                    if (found.isNotBlank()) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    val found = findThumbnailUrlRecursive(node.opt(i), preferredVideoId, depth + 1)
+                    if (found.isNotBlank()) return found
+                }
+            }
+        }
+        return ""
     }
 
     private fun readText(obj: JSONObject?): String {

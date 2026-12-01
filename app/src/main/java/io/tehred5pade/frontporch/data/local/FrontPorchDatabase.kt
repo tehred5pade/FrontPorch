@@ -12,6 +12,9 @@ import androidx.room.Room
 import androidx.room.RoomDatabase
 import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
+import io.tehred5pade.frontporch.data.db.PodcastDao
+import io.tehred5pade.frontporch.data.db.PodcastEpisodeEntity
+import io.tehred5pade.frontporch.data.db.PodcastSubscriptionEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.shorts.PoolChannelEntity
@@ -94,9 +97,11 @@ interface DownloadsDao {
         SeenShortEntity::class,
         AffinityScoreEntity::class,
         PoolChannelEntity::class,
-        ShortsSeenShortEntity::class
+        ShortsSeenShortEntity::class,
+        PodcastSubscriptionEntity::class,
+        PodcastEpisodeEntity::class
     ],
-    version = 10,
+    version = 12,
     exportSchema = false
 )
 abstract class FrontPorchDatabase : RoomDatabase() {
@@ -107,6 +112,7 @@ abstract class FrontPorchDatabase : RoomDatabase() {
     abstract fun cachedFeedVideoDao(): CachedFeedVideoDao
     abstract fun recommendationDao(): RecommendationDao
     abstract fun twoHopShortsDao(): TwoHopShortsDao
+    abstract fun podcastDao(): PodcastDao
 
     companion object {
         @Volatile
@@ -167,7 +173,7 @@ abstract class FrontPorchDatabase : RoomDatabase() {
         }
 
         /** Adds isWatched column to downloaded_videos. */
-        private val MYNIGRATION_7_8 = object : Migration(7, 8) {
+        private val MIGRATION_7_8 = object : Migration(7, 8) {
             override fun migrate(db: SupportSQLiteDatabase) {
                 db.execSQL(
                     "ALTER TABLE `downloaded_videos` " +
@@ -272,6 +278,65 @@ abstract class FrontPorchDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds Apple Podcasts subscriptions and their cached RSS episodes. */
+        private val MIGRATION_10_11 = object : Migration(10, 11) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `podcast_subscriptions` (
+                        `podcastId` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `author` TEXT NOT NULL,
+                        `artworkUrl` TEXT NOT NULL,
+                        `feedUrl` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `mediaType` TEXT NOT NULL,
+                        `subscribedAt` INTEGER NOT NULL,
+                        `lastRefreshedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`podcastId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `podcast_episodes` (
+                        `episodeId` TEXT NOT NULL,
+                        `podcastId` TEXT NOT NULL,
+                        `podcastTitle` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `description` TEXT NOT NULL,
+                        `publishedAt` INTEGER NOT NULL,
+                        `durationMs` INTEGER NOT NULL,
+                        `mediaUrl` TEXT NOT NULL,
+                        `mimeType` TEXT NOT NULL,
+                        `artworkUrl` TEXT NOT NULL,
+                        PRIMARY KEY(`episodeId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        /** Adds the local cache path for downloaded podcast episodes. */
+        private val MIGRATION_11_12 = object : Migration(11, 12) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                val hasLocalVideoPath = db.query("PRAGMA table_info(`podcast_episodes`)").use { cursor ->
+                    val nameIndex = cursor.getColumnIndex("name")
+                    var found = false
+                    while (cursor.moveToNext()) {
+                        if (cursor.getString(nameIndex) == "localVideoPath") {
+                            found = true
+                            break
+                        }
+                    }
+                    found
+                }
+                if (!hasLocalVideoPath) {
+                    db.execSQL("ALTER TABLE `podcast_episodes` ADD COLUMN `localVideoPath` TEXT")
+                }
+            }
+        }
+
         fun getDatabase(context: Context): FrontPorchDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -279,7 +344,11 @@ abstract class FrontPorchDatabase : RoomDatabase() {
                     FrontPorchDatabase::class.java,
                     "front_porch_database"
                 )
-                .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_8_9, MIGRATION_9_10)
+                .addMigrations(
+                    MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
+                    MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
+                    MIGRATION_11_12
+                )
                 .fallbackToDestructiveMigration()
                 .build()
                 INSTANCE = instance

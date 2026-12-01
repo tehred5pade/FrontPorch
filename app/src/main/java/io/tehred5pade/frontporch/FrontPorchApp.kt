@@ -43,8 +43,10 @@ class FrontPorchApp : Application() {
             maxRequestsPerHost = 24
         })
         .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(30, TimeUnit.SECONDS)
-        .writeTimeout(30, TimeUnit.SECONDS)
+        // Podcast episodes can be long (30+ minutes); keep generous read/write windows so
+        // background downloads of new episodes don't die on the previous short timeouts.
+        .readTimeout(5, TimeUnit.MINUTES)
+        .writeTimeout(60, TimeUnit.SECONDS)
         .build()
     var cachedVisitorData: String? = null
 
@@ -208,6 +210,44 @@ private fun isTrackLanguageMatch(trackNameOrId: String, preferredAudioLanguage: 
  */
 private fun hasMatchingAudioTrack(root: JSONObject, preferredAudioLanguage: String): Boolean = true
 
+@Volatile
+private var cachedPlayerVisitorData: String? = null
+@Volatile
+private var cachedPlayerCookie: String? = null
+
+/**
+ * The plain ANDROID_VR visitor_id token is routinely bot-gated by the player endpoint. The
+ * normal video player uses a browser-equivalent visitorData plus VISITOR_INFO1_LIVE cookie
+ * from sw.js_data; Shorts must use the same session or every player request is rejected.
+ */
+private fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
+    cachedPlayerVisitorData?.let { return it to cachedPlayerCookie }
+    return runCatching {
+        val request = okhttp3.Request.Builder()
+            .url("https://www.youtube.com/sw.js_data")
+            .header(
+                "User-Agent",
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            )
+            .header("Accept", "*/*")
+            .get()
+            .build()
+
+        okHttpClient.newCall(request).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty().removePrefix(")]}'")
+            val cookie = resp.headers("Set-Cookie")
+                .joinToString("; ") { it.substringBefore(";") }
+                .ifBlank { null }
+            val visitor = Regex("""(Cgt[a-zA-Z0-9_-]{10,})""").find(raw)?.groupValues?.getOrNull(1)
+            if (!visitor.isNullOrBlank()) {
+                cachedPlayerVisitorData = visitor
+                cachedPlayerCookie = cookie
+            }
+            visitor to cookie
+        }
+    }.getOrDefault(null to null)
+}
+
 suspend fun resolveShortStream(
     okHttpClient: OkHttpClient,
     videoId: String,
@@ -223,24 +263,38 @@ suspend fun resolveShortStream(
     }
 
     val clients = listOf(
-        Triple("IOS", "20.10.4", "5") to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_1 like Mac OS X;)",
-        Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
-        Triple("ANDROID_VR", "1.60.19", "28") to "com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip"
+        Triple("IOS", "20.10.4", "5") to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        Triple("ANDROID_VR", "1.61.48", "28") to "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
+        Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)"
     )
+
+    // Same browser-equivalent session the long-form player uses; the old visitor_id token
+    // alone is what produced UNPLAYABLE / "not a bot" responses for every Short.
+    val (sessionVisitor, sessionCookie) = fetchPlayerSession(okHttpClient)
+    val activeVisitor = sessionVisitor ?: visitorData
 
     var lastError = "Unknown error"
 
     for ((clientInfo, userAgent) in clients) {
         val (clientName, clientVersion, clientId) = clientInfo
-        val visitorField = if (visitorData != null) """"visitorData": "$visitorData",""" else ""
+        lastError = "$clientName: no playable stream"
+        val visitorField = if (!activeVisitor.isNullOrBlank()) """"visitorData": "$activeVisitor",""" else ""
         val sdkField = if (clientName == "ANDROID") """"androidSdkVersion": 35,""" else ""
+        val deviceField = when (clientName) {
+            "IOS" -> """"deviceMake": "Apple","deviceModel": "iPhone16,2","osName": "iPhone","osVersion": "18.3.2.22D82","""
+            "ANDROID_VR" -> """"deviceMake": "Oculus","deviceModel": "Quest 3","osName": "Android","osVersion": "12L","""
+            else -> ""
+        }
 
         val jsonBody = """
             {
               "videoId": "$videoId",
+              "contentCheckOk": true,
+              "racyCheckOk": true,
               "context": {
                 "client": {
                   $visitorField
+                  $deviceField
                   $sdkField
                   "clientName": "$clientName",
                   "clientVersion": "$clientVersion",
@@ -256,14 +310,35 @@ suspend fun resolveShortStream(
             .header("User-Agent", userAgent)
             .header("X-YouTube-Client-Name", clientId)
             .header("X-YouTube-Client-Version", clientVersion)
-            .apply { if (visitorData != null) header("X-Goog-Visitor-Id", visitorData) }
+            .apply {
+                if (!activeVisitor.isNullOrBlank()) header("X-Goog-Visitor-Id", activeVisitor)
+                if (!sessionCookie.isNullOrBlank()) header("Cookie", sessionCookie)
+            }
             .post(jsonBody.toRequestBody("application/json".toMediaType()))
             .build()
 
-        val responseText = runCatching { okHttpClient.newCall(request).execute().body?.string() }.getOrNull()
-            ?: continue
+        val response = runCatching { okHttpClient.newCall(request).execute() }.getOrNull()
+        if (response == null) {
+            lastError = "$clientName: request failed"
+            continue
+        }
+        val responseText = response.use { resp ->
+            if (resp.isSuccessful) {
+                resp.body?.string()
+            } else {
+                lastError = "$clientName: HTTP ${resp.code}"
+                null
+            }
+        }
+        if (responseText.isNullOrBlank()) continue
 
-        val root = JSONObject(responseText)
+        // Error bodies are often HTML; parsing one outside runCatching aborted the resolver
+        // before the remaining clients could answer.
+        val root = runCatching { JSONObject(responseText) }.getOrNull()
+        if (root == null) {
+            lastError = "$clientName: non-JSON response"
+            continue
+        }
         val captions = parseCaptionTracks(root)
 
         val videoDetails = root.optJSONObject("videoDetails")
@@ -274,18 +349,21 @@ suspend fun resolveShortStream(
         val resolvedChannelTitle = videoDetails?.optString("author").orEmpty()
 
         if (lengthSeconds > 185) {
-            return@withContext Result.failure(Exception("Skipped long video (${lengthSeconds}s)"))
+            lastError = "$clientName: skipped long video (${lengthSeconds}s)"
+            continue
         }
 
         val hasAiDisclosure = responseText.contains("\"containsAiContent\":true") ||
             responseText.contains("Altered or synthetic content", ignoreCase = true)
 
         if (hasAiDisclosure) {
-            return@withContext Result.failure(Exception("Skipped AI-disclosed video"))
+            lastError = "$clientName: AI-disclosed video"
+            continue
         }
 
         if (!hasMatchingAudioTrack(root, preferredAudioLanguage)) {
-            return@withContext Result.failure(Exception("Skipped Short without matching language ($preferredAudioLanguage)"))
+            lastError = "$clientName: no matching language ($preferredAudioLanguage)"
+            continue
         }
 
         val streamingData = root.optJSONObject("streamingData")
@@ -412,8 +490,63 @@ suspend fun resolveShortStream(
         }
 
         val playability = root.optJSONObject("playabilityStatus")
-        lastError = "${playability?.optString("status")}: ${playability?.optString("reason")}"
+        val status = playability?.optString("status").orEmpty()
+        val reason = playability?.optString("reason").orEmpty()
+        lastError = if (status.equals("OK", ignoreCase = true) || status.isBlank()) {
+            "$clientName: no direct stream URL"
+        } else {
+            "$clientName: $status: $reason"
+        }
     }
 
     Result.failure(Exception(lastError))
+}
+
+/**
+ * Lightweight player-metadata lookup used to recover the creator of a Short whose search
+ * result omitted it. Unlike [resolveShortStream] this does not need any playable stream, so it
+ * also works for old liked Shorts that are no longer available for playback.
+ */
+suspend fun resolveShortChannelIdentity(
+    okHttpClient: OkHttpClient,
+    videoId: String,
+    visitorData: String? = null
+): Pair<String, String>? = withContext(Dispatchers.IO) {
+    if (videoId.isBlank()) return@withContext null
+
+    val clientName = "IOS"
+    val clientVersion = "20.10.4"
+    val userAgent = "com.google.ios.youtube/$clientVersion (iPhone16,2; CPU iOS 18_3_2 like Mac OS X;)"
+    val visitorField = if (visitorData.isNullOrBlank()) "" else "\"visitorData\": \"$visitorData\","
+    val body = """
+        {
+          "videoId": "$videoId",
+          "context": {
+            "client": {
+              $visitorField
+              "clientName": "$clientName",
+              "clientVersion": "$clientVersion",
+              "hl": "en",
+              "gl": "US"
+            }
+          }
+        }
+    """.trimIndent()
+
+    runCatching {
+        val request = okhttp3.Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", userAgent)
+            .header("X-YouTube-Client-Name", "5")
+            .header("X-YouTube-Client-Version", clientVersion)
+            .apply { if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData) }
+            .post(body.toRequestBody("application/json".toMediaType()))
+            .build()
+
+        val text = okHttpClient.newCall(request).execute().use { it.body?.string().orEmpty() }
+        val details = JSONObject(text).optJSONObject("videoDetails") ?: return@runCatching null
+        val channelId = details.optString("channelId")
+        val author = details.optString("author")
+        if (channelId.isBlank()) null else channelId to author
+    }.getOrNull()
 }

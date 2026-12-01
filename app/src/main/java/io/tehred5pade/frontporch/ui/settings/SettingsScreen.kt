@@ -17,7 +17,10 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.ui.text.font.FontWeight
+import io.tehred5pade.frontporch.AppTab
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -29,14 +32,25 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.RadioButtonDefaults
 import androidx.compose.material3.SegmentedButton
@@ -67,11 +81,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import androidx.compose.foundation.lazy.items
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
 import io.tehred5pade.frontporch.data.importexport.SubscriptionExporter
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
+import io.tehred5pade.frontporch.data.local.RecommendationDao
+import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
@@ -80,6 +97,7 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.ui.common.InlineMenu
 import io.tehred5pade.frontporch.ui.theme.AppBackgroundTheme
 import io.tehred5pade.frontporch.ui.theme.AppHighlightColor
+import io.tehred5pade.frontporch.ui.theme.AppProgressBarTheme
 import io.tehred5pade.frontporch.update.UpdateSettingsSection
 import kotlinx.coroutines.launch
 
@@ -126,8 +144,10 @@ fun SettingsScreen(
     subscriptions: List<SubscriptionEntity> = emptyList(),
     backgroundTheme: AppBackgroundTheme,
     highlightColor: AppHighlightColor,
+    progressBarTheme: AppProgressBarTheme,
     onBackgroundThemeSelected: (AppBackgroundTheme) -> Unit,
     onHighlightColorSelected: (AppHighlightColor) -> Unit,
+    onProgressBarThemeSelected: (AppProgressBarTheme) -> Unit,
     onSponsorBlockChanged: (Boolean) -> Unit,
     onAudioLanguageChanged: (String) -> Unit = {},
     onWifiQualityChanged: (Int, Int) -> Unit = { _, _ -> },
@@ -137,8 +157,15 @@ fun SettingsScreen(
     allowHighResContent: Boolean = true,
     onAllowHighResContentChanged: (Boolean) -> Unit = {},
     onPlayerGesturesChanged: (Boolean) -> Unit = {},
+    onEnabledTabsChanged: (Set<String>) -> Unit = {},
+    onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
+    onPodcastAutoDownloadChanged: (Boolean) -> Unit = {},
     onNavigateToChannels: () -> Unit = {},
     onImportUri: suspend (Uri) -> Result<Int> = { Result.success(0) },
+    recommendationDao: RecommendationDao? = null,
+    onDeleteShortFeedback: (String) -> Unit = {},
+    onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
+    onClearShortsFeedback: suspend () -> Unit = {},
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
     endContentPadding: Dp = 0.dp,
@@ -193,6 +220,66 @@ fun SettingsScreen(
             )
         }
 
+        // 2.5. Tab Bar Sections (Enable / Disable tabs)
+        item {
+            TabBarSettingsCard(
+                enabledTabs = userSettings.enabledTabs,
+                onEnabledTabsChanged = onEnabledTabsChanged
+            )
+        }
+
+        // 2.6. Podcast Updates (Apple Podcasts)
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    SettingsText(
+                        text = "Podcast Updates",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SettingsText(
+                        text = "Automatically refresh subscribed Apple Podcasts at 12:00 AM and 12:00 PM.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        SettingsText(
+                            text = "Auto-update every 12 hours",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = userSettings.podcastAutoRefreshEnabled,
+                            onCheckedChange = onPodcastAutoRefreshChanged
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        SettingsText(
+                            text = "Auto-download new episodes",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = userSettings.podcastAutoDownloadEnabled,
+                            onCheckedChange = onPodcastAutoDownloadChanged
+                        )
+                    }
+                }
+            }
+        }
+
         // 3. Import Subscriptions Section
         item {
             NewPipeImportSettingsSection(
@@ -204,7 +291,13 @@ fun SettingsScreen(
 
         // 3.5. Full Backup & Restore Section
         item {
-            FullBackupSettingsSection()
+            FullBackupSettingsSection(
+                userSettings = userSettings,
+                recommendationDao = recommendationDao,
+                onDeleteShortFeedback = onDeleteShortFeedback,
+                onDeleteShortFeedbacks = onDeleteShortFeedbacks,
+                onClearShortsFeedback = onClearShortsFeedback
+            )
         }
 
         // 4. SponsorBlock Section (Toggle + Make Adjustments Button)
@@ -220,8 +313,10 @@ fun SettingsScreen(
             ThemeSelectorCard(
                 selectedBackground = backgroundTheme,
                 selectedHighlight = highlightColor,
+                selectedProgressBarTheme = progressBarTheme,
                 onBackgroundSelected = onBackgroundThemeSelected,
-                onHighlightSelected = onHighlightColorSelected
+                onHighlightSelected = onHighlightColorSelected,
+                onProgressBarThemeSelected = onProgressBarThemeSelected
             )
         }
 
@@ -813,8 +908,10 @@ fun SponsorBlockSubMenuDialog(
 fun ThemeSelectorCard(
     selectedBackground: AppBackgroundTheme,
     selectedHighlight: AppHighlightColor,
+    selectedProgressBarTheme: AppProgressBarTheme,
     onBackgroundSelected: (AppBackgroundTheme) -> Unit,
-    onHighlightSelected: (AppHighlightColor) -> Unit
+    onHighlightSelected: (AppHighlightColor) -> Unit,
+    onProgressBarThemeSelected: (AppProgressBarTheme) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
     Surface(
@@ -913,6 +1010,49 @@ fun ThemeSelectorCard(
                             style = MaterialTheme.typography.labelSmall,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            }
+
+            HorizontalDivider(color = scheme.outlineVariant)
+
+            SettingsText(
+                text = "Progress bar theme",
+                style = MaterialTheme.typography.labelMedium
+            )
+            SettingsText(
+                text = "Choose between animated wavy lines or gyro water wave progress",
+                style = MaterialTheme.typography.bodySmall
+            )
+
+            AppProgressBarTheme.entries.forEach { barTheme ->
+                val isSelected = barTheme == selectedProgressBarTheme
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { onProgressBarThemeSelected(barTheme) }
+                        .padding(vertical = 6.dp, horizontal = 4.dp)
+                ) {
+                    RadioButton(
+                        selected = isSelected,
+                        onClick = { onProgressBarThemeSelected(barTheme) },
+                        colors = RadioButtonDefaults.colors(
+                            selectedColor = selectedHighlight.color,
+                            unselectedColor = scheme.onSurfaceVariant
+                        )
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        SettingsText(
+                            text = barTheme.label,
+                            style = MaterialTheme.typography.bodyLarge
+                        )
+                        SettingsText(
+                            text = barTheme.description,
+                            style = MaterialTheme.typography.bodySmall
                         )
                     }
                 }
@@ -1047,13 +1187,23 @@ fun NewPipeImportSettingsSection(
 }
 
 @Composable
-fun FullBackupSettingsSection() {
+fun FullBackupSettingsSection(
+    userSettings: UserSettings,
+    recommendationDao: RecommendationDao? = null,
+    onDeleteShortFeedback: (String) -> Unit = {},
+    onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
+    onClearShortsFeedback: suspend () -> Unit = {}
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var statusMessage by remember { mutableStateOf<String?>(null) }
+    var showManageShortsDialog by remember { mutableStateOf(false) }
+    var showClearShortsConfirmation by remember { mutableStateOf(false) }
     val db = FrontPorchDatabase.getDatabase(context)
     val subscriptionDao = db.subscriptionsDao()
     val playlistStore = remember(context) { PlaylistStore(context) }
+
+    val feedbackCount = userSettings.likedShortIds.size + userSettings.dislikedShortIds.size
 
     val exportFullLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1146,6 +1296,51 @@ fun FullBackupSettingsSection() {
                 }
             }
 
+            Spacer(modifier = Modifier.height(16.dp))
+
+            SettingsText(
+                text = "Shorts Feedback & Recommendations",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SettingsText(
+                text = "Manage or delete individual Shorts you've liked or disliked, or reset your learned Shorts recommendation profile ($feedbackCount item${if (feedbackCount == 1) "" else "s"}).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Button(
+                    onClick = { showManageShortsDialog = true },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    SettingsText(
+                        text = "Manage Likes/Dislikes",
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+
+                OutlinedButton(
+                    onClick = { showClearShortsConfirmation = true },
+                    modifier = Modifier.weight(1f)
+                ) {
+                    SettingsText(
+                        text = "Clear All Feedback",
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
             if (statusMessage != null) {
                 Spacer(modifier = Modifier.height(8.dp))
                 SettingsText(
@@ -1153,6 +1348,423 @@ fun FullBackupSettingsSection() {
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary
                 )
+            }
+        }
+    }
+
+    if (showManageShortsDialog) {
+        ShortsFeedbackManagementDialog(
+            userSettings = userSettings,
+            recommendationDao = recommendationDao,
+            onDeleteFeedback = onDeleteShortFeedback,
+            onDeleteMultipleFeedback = onDeleteShortFeedbacks,
+            onDismiss = { showManageShortsDialog = false }
+        )
+    }
+
+    if (showClearShortsConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showClearShortsConfirmation = false },
+            title = { Text("Clear Shorts feedback?") },
+            text = {
+                Text(
+                    "Removes every liked or disliked Short, unblocks Shorts channels, and resets " +
+                        "the learned Shorts recommendations. This cannot be undone."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearShortsConfirmation = false
+                        scope.launch {
+                            runCatching { onClearShortsFeedback() }
+                                .onSuccess { statusMessage = "Shorts likes and dislikes cleared." }
+                                .onFailure { err ->
+                                    statusMessage = "Could not clear Shorts feedback: ${err.message}"
+                                }
+                        }
+                    }
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearShortsConfirmation = false }) {
+                    Text("Cancel")
+                }
+            }
+        )
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ShortsFeedbackManagementDialog(
+    userSettings: UserSettings,
+    recommendationDao: RecommendationDao?,
+    onDeleteFeedback: (String) -> Unit,
+    onDeleteMultipleFeedback: (Set<String>) -> Unit,
+    onDismiss: () -> Unit
+) {
+    var selectedFilter by remember { mutableStateOf("ALL") }
+    var selectedVideoIds by remember { mutableStateOf(setOf<String>()) }
+    var searchQuery by remember { mutableStateOf("") }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    val roomFeedbackList by (recommendationDao?.observeAllFeedback()
+        ?.collectAsState(initial = emptyList())
+        ?: remember { mutableStateOf(emptyList()) })
+
+    val feedbackItems = remember(roomFeedbackList, userSettings.likedShortIds, userSettings.dislikedShortIds) {
+        val roomMap = roomFeedbackList.associateBy { it.videoId }
+        val list = roomFeedbackList.toMutableList()
+
+        userSettings.likedShortIds.forEach { id ->
+            if (!roomMap.containsKey(id)) {
+                list.add(
+                    ShortFeedbackEntity(
+                        videoId = id,
+                        channelId = "",
+                        channelName = "",
+                        title = "Short ($id)",
+                        tags = "",
+                        feedbackType = "LIKE",
+                        timestamp = 0L
+                    )
+                )
+            }
+        }
+        userSettings.dislikedShortIds.forEach { id ->
+            if (!roomMap.containsKey(id)) {
+                list.add(
+                    ShortFeedbackEntity(
+                        videoId = id,
+                        channelId = "",
+                        channelName = "",
+                        title = "Short ($id)",
+                        tags = "",
+                        feedbackType = "DISLIKE",
+                        timestamp = 0L
+                    )
+                )
+            }
+        }
+        list.sortedByDescending { it.timestamp }
+    }
+
+    val filteredItems = remember(feedbackItems, selectedFilter, searchQuery) {
+        feedbackItems.filter { item ->
+            val matchesFilter = when (selectedFilter) {
+                "LIKE" -> item.feedbackType == "LIKE"
+                "DISLIKE" -> item.feedbackType == "DISLIKE"
+                else -> true
+            }
+            val matchesSearch = if (searchQuery.isBlank()) true else {
+                item.title.contains(searchQuery, ignoreCase = true) ||
+                    item.channelName.contains(searchQuery, ignoreCase = true) ||
+                    item.videoId.contains(searchQuery, ignoreCase = true)
+            }
+            matchesFilter && matchesSearch
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        confirmButton = {
+            TextButton(onClick = onDismiss) {
+                Text("Close")
+            }
+        },
+        title = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Manage Shorts Likes & Dislikes",
+                    style = MaterialTheme.typography.titleLarge
+                )
+            }
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 480.dp)
+            ) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    FilterChip(
+                        selected = selectedFilter == "ALL",
+                        onClick = { selectedFilter = "ALL" },
+                        label = { Text("All (${feedbackItems.size})") }
+                    )
+                    FilterChip(
+                        selected = selectedFilter == "LIKE",
+                        onClick = { selectedFilter = "LIKE" },
+                        label = { Text("Liked (${feedbackItems.count { it.feedbackType == "LIKE" }})") }
+                    )
+                    FilterChip(
+                        selected = selectedFilter == "DISLIKE",
+                        onClick = { selectedFilter = "DISLIKE" },
+                        label = { Text("Disliked (${feedbackItems.count { it.feedbackType == "DISLIKE" }})") }
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+
+                if (feedbackItems.isNotEmpty()) {
+                    OutlinedTextField(
+                        value = searchQuery,
+                        onValueChange = { searchQuery = it },
+                        placeholder = { Text("Search by title or channel...") },
+                        singleLine = true,
+                        leadingIcon = { Icon(imageVector = Icons.Default.Search, contentDescription = null) },
+                        trailingIcon = {
+                            if (searchQuery.isNotEmpty()) {
+                                IconButton(onClick = { searchQuery = "" }) {
+                                    Icon(imageVector = Icons.Default.Close, contentDescription = "Clear search")
+                                }
+                            }
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+
+                    Spacer(modifier = Modifier.height(8.dp))
+                }
+
+                if (filteredItems.isNotEmpty()) {
+                    Row(
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        val allSelected = selectedVideoIds.size == filteredItems.size && filteredItems.isNotEmpty()
+                        TextButton(
+                            onClick = {
+                                selectedVideoIds = if (allSelected) {
+                                    emptySet()
+                                } else {
+                                    filteredItems.mapTo(HashSet()) { it.videoId }
+                                }
+                            }
+                        ) {
+                            Text(if (allSelected) "Deselect All" else "Select All")
+                        }
+
+                        if (selectedVideoIds.isNotEmpty()) {
+                            Button(
+                                onClick = {
+                                    onDeleteMultipleFeedback(selectedVideoIds)
+                                    statusMessage = "Deleted ${selectedVideoIds.size} Short feedback entry(s)."
+                                    selectedVideoIds = emptySet()
+                                },
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = MaterialTheme.colorScheme.error,
+                                    contentColor = MaterialTheme.colorScheme.onError
+                                )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Delete,
+                                    contentDescription = null,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Delete (${selectedVideoIds.size})")
+                            }
+                        }
+                    }
+                }
+
+                if (statusMessage != null) {
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Text(
+                        text = statusMessage!!,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(4.dp))
+
+                if (filteredItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(160.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (searchQuery.isNotBlank()) "No matching Shorts found" else "No liked or disliked Shorts found",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                    ) {
+                        items(filteredItems, key = { it.videoId }) { item ->
+                            val isChecked = selectedVideoIds.contains(item.videoId)
+                            Surface(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(10.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clickable {
+                                        selectedVideoIds = if (isChecked) {
+                                            selectedVideoIds - item.videoId
+                                        } else {
+                                            selectedVideoIds + item.videoId
+                                        }
+                                    }
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                                ) {
+                                    Checkbox(
+                                        checked = isChecked,
+                                        onCheckedChange = { checked ->
+                                            selectedVideoIds = if (checked) {
+                                                selectedVideoIds + item.videoId
+                                            } else {
+                                                selectedVideoIds - item.videoId
+                                            }
+                                        }
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = item.title.ifBlank { "Short ${item.videoId}" },
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            fontWeight = FontWeight.Medium,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        if (item.channelName.isNotBlank()) {
+                                            Text(
+                                                text = item.channelName,
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    }
+                                    Spacer(modifier = Modifier.width(6.dp))
+
+                                    val isLiked = item.feedbackType == "LIKE"
+                                    Surface(
+                                        color = if (isLiked) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.errorContainer,
+                                        shape = RoundedCornerShape(12.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isLiked) Icons.Default.ThumbUp else Icons.Default.ThumbDown,
+                                                contentDescription = null,
+                                                tint = if (isLiked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                                modifier = Modifier.size(14.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = if (isLiked) "Liked" else "Disliked",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isLiked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer
+                                            )
+                                        }
+                                    }
+
+                                    Spacer(modifier = Modifier.width(4.dp))
+
+                                    IconButton(
+                                        onClick = {
+                                            onDeleteFeedback(item.videoId)
+                                            selectedVideoIds = selectedVideoIds - item.videoId
+                                            statusMessage = "Deleted feedback for \"${item.title.ifBlank { item.videoId }}\""
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Delete,
+                                            contentDescription = "Delete",
+                                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        dismissButton = null
+    )
+}
+
+@Composable
+fun TabBarSettingsCard(
+    enabledTabs: Set<String>,
+    onEnabledTabsChanged: (Set<String>) -> Unit
+) {
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SettingsText(
+                text = "Tab Bar Sections",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            SettingsText(
+                text = "Show or hide sections on the bottom navigation bar.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            val configurableTabs = listOf(
+                AppTab.SUBSCRIPTIONS to "Subscriptions",
+                AppTab.TRENDING to "Trending",
+                AppTab.PODCASTS to "Podcasts",
+                AppTab.SEARCH to "Search",
+                AppTab.DOWNLOADS to "Downloads",
+                AppTab.SHORTS to "Shorts"
+            )
+
+            configurableTabs.forEach { (tab, label) ->
+                val isEnabled = enabledTabs.contains(tab.name)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingsText(text = label, style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = isEnabled,
+                        onCheckedChange = { checked ->
+                            val updated = enabledTabs.toMutableSet()
+                            if (checked) {
+                                updated.add(tab.name)
+                            } else {
+                                updated.remove(tab.name)
+                            }
+                            onEnabledTabsChanged(updated)
+                        }
+                    )
+                }
             }
         }
     }

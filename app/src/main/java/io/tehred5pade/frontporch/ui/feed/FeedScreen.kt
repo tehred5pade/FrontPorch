@@ -29,7 +29,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.outlined.Download
@@ -37,7 +36,6 @@ import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -77,6 +75,7 @@ import io.tehred5pade.frontporch.data.local.WatchProgressRepository
 import io.tehred5pade.frontporch.data.playlist.PlaylistEntry
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.ui.common.frostedGlass
+import io.tehred5pade.frontporch.ui.components.ResumeProgressBar
 import io.tehred5pade.frontporch.ui.downloads.DownloadQuality
 import io.tehred5pade.frontporch.ui.downloads.DownloadQualityDialog
 import io.tehred5pade.frontporch.ui.playlist.PlaylistDialog
@@ -93,6 +92,16 @@ data class FeedVideoMenuState(
     val video: FeedVideoItem,
     val onDismiss: () -> Unit,
     val onActionSelected: (VideoMenuAction) -> Unit
+)
+
+/**
+ * Drives the status-bar "New" overlay in MainActivity. [visible] is true only while new
+ * videos are pending and the user is scrolled away from them; [onReveal] returns to the top
+ * and consumes the flag.
+ */
+data class FeedNewVideosState(
+    val visible: Boolean,
+    val onReveal: () -> Unit
 )
 
 /**
@@ -204,7 +213,8 @@ fun FeedScreen(
     onStartPopupPlay: (FeedVideoItem) -> Unit = { onVideoClick(it) },
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> },
     onSelectionBarStateChanged: (FeedSelectionBarState?) -> Unit = {},
-    onVideoMenuStateChanged: (FeedVideoMenuState?) -> Unit = {}
+    onVideoMenuStateChanged: (FeedVideoMenuState?) -> Unit = {},
+    onNewVideosStateChanged: (FeedNewVideosState?) -> Unit = {}
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
@@ -307,7 +317,7 @@ fun FeedScreen(
     val scope = rememberCoroutineScope()
 
     // Whether the user was still at the top when the refresh started / while it ran. When
-    // they are, new videos are pulled into view; otherwise the "new videos" arrow is shown.
+    // they are, new videos are pulled into view; otherwise the status-bar "New" overlay shows.
     var keepAtTop by remember { mutableStateOf(true) }
 
     LaunchedEffect(reloadTick) {
@@ -338,6 +348,25 @@ fun FeedScreen(
             listState.animateScrollToItem(0)
             viewModel.clearNewVideosAvailable()
         }
+    }
+
+    // MainActivity draws the morphing status-bar "New" overlay from this state so it can sit
+    // above the frosted status bar instead of being clipped inside the scrolling feed.
+    val newVideosState = remember(newVideosAvailable, isScrolledDown) {
+        FeedNewVideosState(
+            visible = newVideosAvailable && isScrolledDown,
+            onReveal = {
+                keepAtTop = true
+                viewModel.clearNewVideosAvailable()
+                scope.launch { listState.animateScrollToItem(0) }
+            }
+        )
+    }
+    LaunchedEffect(newVideosState) {
+        onNewVideosStateChanged(newVideosState)
+    }
+    DisposableEffect(Unit) {
+        onDispose { onNewVideosStateChanged(null) }
     }
 
     val shouldLoadMore = remember {
@@ -479,58 +508,9 @@ fun FeedScreen(
                 },
                 state = pullToRefreshState,
                 modifier = Modifier.fillMaxSize(),
-                indicator = {
-                    if (isRefreshing || pullToRefreshState.distanceFraction > 0f) {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(64.dp)
-                                    .frostedGlass(
-                                        hazeState = hazeState,
-                                        glassStyle = glassStyle,
-                                        shape = RoundedCornerShape(32.dp),
-                                        elevation = 12.dp
-                                    ),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                val progress = if (isRefreshing) {
-                                    null
-                                } else {
-                                    pullToRefreshState.distanceFraction.coerceIn(0f, 1f)
-                                }
-
-                                if (progress != null) {
-                                    CircularProgressIndicator(
-                                        progress = { progress },
-                                        modifier = Modifier.size(32.dp),
-                                        strokeWidth = 3.dp,
-                                        color = MaterialTheme.colorScheme.primary,
-                                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                                    )
-                                } else {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(32.dp),
-                                        strokeWidth = 3.dp,
-                                        color = MaterialTheme.colorScheme.primary
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
+                indicator = {}
             ) {
                 when {
-                    videos.isEmpty() && isRefreshing -> {
-                        Box(
-                            modifier = Modifier.fillMaxSize(),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
                     videos.isEmpty() -> {
                         Box(
                             modifier = Modifier
@@ -685,27 +665,6 @@ fun FeedScreen(
                                     }
                                 }
                             }
-
-                            if (newVideosAvailable && isScrolledDown) {
-                                FilledTonalButton(
-                                    onClick = {
-                                        keepAtTop = true
-                                        viewModel.clearNewVideosAvailable()
-                                        scope.launch { listState.animateScrollToItem(0) }
-                                    },
-                                    modifier = Modifier
-                                        .align(Alignment.TopCenter)
-                                        .padding(top = 8.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.ArrowUpward,
-                                        contentDescription = null,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text("New videos")
-                                }
-                            }
                         }
                     }
                 }
@@ -809,6 +768,13 @@ private fun SubscriptionVideoCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                if (!video.isShort) {
+                    ResumeProgressBar(
+                        fraction = watchedFraction,
+                        durationMs = video.durationSeconds.toLong() * 1000L,
+                        modifier = Modifier.padding(top = 6.dp)
+                    )
+                }
             }
         }
     }

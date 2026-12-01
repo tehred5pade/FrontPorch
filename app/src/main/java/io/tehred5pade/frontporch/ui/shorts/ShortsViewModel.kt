@@ -5,17 +5,12 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import io.tehred5pade.frontporch.FrontPorchApp
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
-import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.innertube.InnerTubeShortsService
+import io.tehred5pade.frontporch.data.innertube.resolveShortChannelIdentityForPlayback
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
-import io.tehred5pade.frontporch.data.model.ShortsCategoryItem
-import io.tehred5pade.frontporch.data.prefs.ShortRepeatCooldown
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.recommendation.ShortsRecommendationEngine
-import io.tehred5pade.frontporch.data.search.SearchFilter
-import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
-import io.tehred5pade.frontporch.data.search.YouTubeSearchResult
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
 import io.tehred5pade.frontporch.fetchVisitorData
 import io.tehred5pade.frontporch.ui.models.ShortItem
@@ -30,10 +25,13 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.OkHttpClient
 
 class ShortsViewModel(
@@ -41,8 +39,7 @@ class ShortsViewModel(
     private val okHttpClient: OkHttpClient,
     private val shortsService: InnerTubeShortsService,
     private val settingsRepository: UserSettingsRepository,
-    private val subscriptionDao: SubscriptionDao,
-    private val searchRepository: YouTubeSearchRepository
+    private val subscriptionDao: SubscriptionDao
 ) : AndroidViewModel(application) {
 
     private val app: FrontPorchApp
@@ -67,7 +64,6 @@ class ShortsViewModel(
         private set
 
     private var continuationToken: String? = null
-    private var batchGeneration = 0
     private var reloadJob: Job? = null
 
     // A tab re-tap tick must be handled only once. ShortsScreen is disposed while the feed
@@ -81,19 +77,29 @@ class ShortsViewModel(
         return true
     }
 
-    /** Direct search requests still honor explicit dislikes and blocked channels. */
+    /**
+     * Direct Search/Channel selections still honor explicit user feedback, but a transient
+     * "broken this session" marker must not stop a user from retrying a Short deliberately.
+     */
     fun canOpenRequestedShort(videoId: String, channelId: String): Boolean {
         if (videoId.isBlank()) return false
         val settings = userSettings.value
-        if (videoId in blockedShortIds || videoId in settings.dislikedShortIds) return false
+        if (videoId in settings.likedShortIds || videoId in settings.dislikedShortIds) return false
         return channelId.isBlank() || channelId !in settings.blockedShortChannelIds
+    }
+
+    /** Kept at page 0 until the pager reports that it is showing this Short. */
+    private var requestedShortPin: ShortItem? = null
+
+    private fun withRequestedShortPin(items: List<ShortItem>): List<ShortItem> {
+        val pinned = requestedShortPin ?: return items
+        return (listOf(pinned) + items.filterNot { it.id == pinned.id }).distinctBy { it.id }
     }
 
     /** Prepend a user-selected Short so it plays immediately instead of waiting for discovery. */
     fun openRequestedShort(short: ShortItem, searchQuery: String = "") {
-        _shorts.update { current ->
-            (listOf(short) + current.filterNot { it.id == short.id }).distinctBy { it.id }
-        }
+        requestedShortPin = short
+        _shorts.update { current -> withRequestedShortPin(current) }
         if (searchQuery.isNotBlank()) {
             viewModelScope.launch {
                 val results = shortsService.searchShortsByQuery(
@@ -103,14 +109,80 @@ class ShortsViewModel(
                     preferredAudioLanguage = userSettings.value.preferredAudioLanguage
                 ).getOrDefault(emptyList())
                 if (results.isNotEmpty()) {
-                    _shorts.update { current ->
-                        (listOf(short) + results + current.filterNot { it.id == short.id })
-                            .filter { isAllowedShort(it) }
-                            .distinctBy { it.id }
-                    }
+                    // Never filter the explicitly opened Short: it may be in the transient
+                    // broken/seen/slop lists from an earlier discovery pass, but the user asked
+                    // to play this exact video. Apply source filters only to the added results.
+                    val allowedResults = results.filter { isAllowedShort(it) }
+                    _shorts.update { current -> withRequestedShortPin(allowedResults + current) }
                 }
             }
         }
+    }
+
+    /** Called once the requested Short is actually playing, so background batches may move on. */
+    fun clearRequestedShortPin(videoId: String) {
+        if (requestedShortPin?.id == videoId) requestedShortPin = null
+    }
+
+    /**
+     * Search-related reels and Invidious metadata often omit the creator ID. The player response
+     * knows it, so write it back into the feed item before the user can like/dislike it. That is
+     * what lets a liked Short grow the liked-channel scope the feed is supposed to focus on.
+     */
+    fun updateShortIdentity(videoId: String, channelId: String, channelTitle: String) {
+        val cleanId = channelId.trim()
+        val cleanTitle = channelTitle.trim().removePrefix("@")
+        if (videoId.isBlank() || (cleanId.isBlank() && cleanTitle.isBlank())) return
+
+        viewModelScope.launch {
+            val current = _shorts.value.firstOrNull { it.id == videoId }
+                ?: requestedShortPin?.takeIf { it.id == videoId }
+                ?: return@launch
+            applyIdentityToFeed(enrichWithIdentity(current, cleanId, cleanTitle))
+            if (cleanId.isNotBlank()) {
+                recommendationEngine.noteResolvedChannel(videoId, cleanId, cleanTitle)
+                // DataStore feedback stores the channel with each like/dislike. Backfilling it
+                // here is what makes a second dislike from the same creator block the channel.
+                settingsRepository.updateShortFeedbackChannel(videoId, cleanId)
+            }
+        }
+    }
+
+    private fun enrichWithIdentity(short: ShortItem, channelId: String, channelTitle: String): ShortItem {
+        val cleanId = channelId.trim()
+        val cleanTitle = channelTitle.trim().removePrefix("@")
+        if (cleanId.isBlank() && cleanTitle.isBlank()) return short
+        return short.copy(
+            channelId = short.channelId.ifBlank { cleanId },
+            channelTitle = if (short.channelTitle.isBlank() || isBlockedCreator(short)) {
+                cleanTitle.ifBlank { short.channelTitle }
+            } else {
+                short.channelTitle
+            }
+        )
+    }
+
+    private fun applyIdentityToFeed(short: ShortItem) {
+        _shorts.update { list -> list.map { if (it.id == short.id) short else it } }
+        if (requestedShortPin?.id == short.id) requestedShortPin = short
+    }
+
+    /**
+     * Resolve a creator before recording feedback. A Like stored with a blank channel cannot
+     * enter the liked-channel bucket, and a Dislike stored that way cannot help mute a channel.
+     */
+    private suspend fun resolveIdentityForFeedback(short: ShortItem): ShortItem {
+        val needsIdentity = short.channelId.isBlank() || isBlockedCreator(short)
+        if (!needsIdentity) return short
+
+        val resolved = resolveShortChannelIdentityForPlayback(
+            app = app,
+            videoId = short.id,
+            visitorData = visitorData ?: app.cachedVisitorData
+        ) ?: return short
+        val enriched = enrichWithIdentity(short, resolved.first, resolved.second)
+        if (enriched != short) applyIdentityToFeed(enriched)
+        return enriched
     }
 
     // Shorts that failed to resolve or render this session. Filtering them out of every
@@ -127,11 +199,14 @@ class ShortsViewModel(
             name.equals("YouTube", ignoreCase = true)
     }
 
-    /** Disliked Shorts, blocked creators, and channels with 2+ dislikes are hidden everywhere. */
+    /**
+     * Disliked Shorts, blocked creators, and channels with 2+ dislikes and no Like are hidden
+     * everywhere.
+     */
     private fun isHiddenByFeedback(item: ShortItem): Boolean {
         if (isBlockedCreator(item)) return true
         val settings = userSettings.value
-        if (item.id in settings.dislikedShortIds) return true
+        if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return true
         return item.channelId.isNotBlank() && item.channelId in settings.blockedShortChannelIds
     }
 
@@ -142,19 +217,55 @@ class ShortsViewModel(
         return !SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)
     }
 
+    private val recommendationDao = FrontPorchDatabase.getDatabase(application).recommendationDao()
+
     private val recommendationEngine = ShortsRecommendationEngine(
-        FrontPorchDatabase.getDatabase(application).recommendationDao(),
+        recommendationDao,
         subscriptionDao,
         shortsService,
-        searchRepository
+        logFeed = { message -> android.util.Log.d("FRONTPORCH_SHORTS", message) }
     )
 
     init {
         // Drop any placeholder-creator Shorts already present from an earlier session.
         _shorts.update { list -> list.filterNot { isBlockedCreator(it) } }
 
-        viewModelScope.launch {
-            recommendationEngine.seedSubscriptions()
+        // Older Search Shorts were liked/disliked without a creator ID, so they never entered
+        // the liked-channel scope and never counted toward a channel's two-dislike block.
+        // Recover that identity in the background; a slow public instance must never delay the
+        // first feed batch.
+        viewModelScope.launch(Dispatchers.IO) {
+            val staleFeedback = recommendationDao.getAllFeedback()
+                .filter { it.channelId.isBlank() && it.feedbackType in setOf("LIKE", "DISLIKE") }
+                .take(50)
+            // Invidious lookups are network calls; a few in parallel keeps the backfill quick
+            // without hammering public instances with every liked Short at once.
+            val gate = Semaphore(4)
+            coroutineScope {
+                staleFeedback.map { feedback ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            resolveShortChannelIdentityForPlayback(
+                                app = app,
+                                videoId = feedback.videoId,
+                                visitorData = app.cachedVisitorData
+                            )?.let { resolved ->
+                                val channelId = resolved.first.trim()
+                                if (channelId.isNotBlank()) {
+                                    val channelName = resolved.second.trim().removePrefix("@")
+                                        .ifBlank { feedback.channelName.ifBlank { "Creator" } }
+                                    recommendationEngine.noteResolvedChannel(
+                                        videoId = feedback.videoId,
+                                        channelId = channelId,
+                                        channelTitle = channelName
+                                    )
+                                    settingsRepository.updateShortFeedbackChannel(feedback.videoId, channelId)
+                                }
+                            }
+                        }
+                    }
+                }.awaitAll()
+            }
         }
 
         viewModelScope.launch {
@@ -187,48 +298,121 @@ class ShortsViewModel(
     fun likeShort(short: ShortItem) {
         viewModelScope.launch {
             val isLiked = short.id !in userSettings.value.likedShortIds
-            if (isLiked) {
-                settingsRepository.setShortFeedback(short.id, short.channelId, liked = true)
-            } else {
+            if (!isLiked) {
                 settingsRepository.clearShortFeedback(short.id)
+                recommendationEngine.clearLike(short)
+                return@launch
             }
-            recommendationEngine.recordFeedback(
-                videoId = short.id,
-                channelId = short.channelId,
-                channelName = short.channelTitle,
-                title = short.title,
-                isLiked = isLiked
-            )
+
+            // Persist the Like immediately. A Search Short may not have a creator yet; resolving
+            // it must not hold up the tap or the feed. The backfill below adds the channel after.
+            settingsRepository.setShortFeedback(short.id, short.channelId, liked = true)
+            recommendationEngine.setLike(short)
+            // Keep the liked Short in the pager: liking is not a skip, and the user must be able
+            // to keep watching or swipe back. Future feed batches exclude liked IDs, so it can
+            // never be handed out again as a new Short.
+
+            launch(Dispatchers.IO) {
+                val enriched = resolveIdentityForFeedback(short)
+                if (enriched != short && enriched.channelId.isNotBlank()) {
+                    // Store the creator with the Like so the feedback list and channel block stay
+                    // accurate. It is never used to discover more Shorts.
+                    settingsRepository.updateShortFeedbackChannel(short.id, enriched.channelId)
+                    recommendationEngine.noteResolvedChannel(
+                        videoId = short.id,
+                        channelId = enriched.channelId,
+                        channelTitle = enriched.channelTitle
+                    )
+                }
+            }
         }
     }
 
     fun dislikeShort(short: ShortItem) {
-        viewModelScope.launch {
-            val settings = userSettings.value
-            val isDisliked = short.id !in settings.dislikedShortIds
-            if (isDisliked) {
-                settingsRepository.setShortFeedback(short.id, short.channelId, liked = false)
-            } else {
-                settingsRepository.clearShortFeedback(short.id)
-            }
-            recommendationEngine.recordFeedback(
-                videoId = short.id,
-                channelId = short.channelId,
-                channelName = short.channelTitle,
-                title = short.title,
-                isLiked = false
-            )
+        // A dislike is a skip. Drop it from the pager synchronously so the tap advances instead
+        // of leaving the disliked video playing while DataStore catches up.
+        if (short.id !in userSettings.value.dislikedShortIds) {
+            if (requestedShortPin?.id == short.id) requestedShortPin = null
+            _shorts.update { list -> list.filterNot { it.id == short.id } }
+        }
 
-            val newCount = (settings.dislikedShortChannelCounts[short.channelId] ?: 0) + 1
-            val channelNowBlocked = short.channelId.isNotBlank() && newCount >= 2
-            _shorts.update { list ->
-                if (channelNowBlocked) {
-                    list.filterNot { it.channelId == short.channelId }
-                } else {
-                    list.filterNot { it.id == short.id || it.channelId == short.channelId }
+        viewModelScope.launch {
+            val isDisliked = short.id !in userSettings.value.dislikedShortIds
+            if (!isDisliked) {
+                settingsRepository.clearShortFeedback(short.id)
+                recommendationEngine.clearDislike(short)
+                return@launch
+            }
+
+            settingsRepository.setShortFeedback(short.id, short.channelId, liked = false)
+            recommendationEngine.setDislike(short)
+            removeDislikedShortFromFeed(short)
+
+            // Finish creator recovery in the background so the tap and the feed stay responsive.
+            launch(Dispatchers.IO) {
+                val enriched = resolveIdentityForFeedback(short)
+                if (enriched != short && enriched.channelId.isNotBlank()) {
+                    settingsRepository.updateShortFeedbackChannel(short.id, enriched.channelId)
+                    recommendationEngine.noteResolvedChannel(
+                        videoId = short.id,
+                        channelId = enriched.channelId,
+                        channelTitle = enriched.channelTitle
+                    )
+                    removeDislikedShortFromFeed(enriched)
                 }
             }
         }
+    }
+
+    private suspend fun removeDislikedShortFromFeed(short: ShortItem) {
+        // The second dislike from a channel blocks the whole channel; until then only the
+        // disliked Short is removed. Read fresh settings so the derived block is up to date.
+        val settings = settingsRepository.settingsFlow.first()
+        val channelNowBlocked = short.channelId.isNotBlank() &&
+            short.channelId in settings.blockedShortChannelIds
+        if (requestedShortPin?.id == short.id ||
+            (channelNowBlocked && short.channelId.isNotBlank() &&
+                requestedShortPin?.channelId == short.channelId)
+        ) {
+            requestedShortPin = null
+        }
+        _shorts.update { list ->
+            list.filterNot { item ->
+                item.id == short.id ||
+                    (channelNowBlocked && short.channelId.isNotBlank() && item.channelId == short.channelId)
+            }
+        }
+    }
+
+    fun deleteShortFeedback(videoId: String): Job = viewModelScope.launch {
+        settingsRepository.clearShortFeedback(videoId)
+        recommendationEngine.removeFeedback(videoId)
+        val settings = settingsRepository.settingsFlow.first()
+        _shorts.update { list -> list.filter { isAllowedShort(it, settings) } }
+    }
+
+    fun deleteShortFeedbacks(videoIds: Set<String>): Job = viewModelScope.launch {
+        recommendationEngine.removeFeedbacks(videoIds)
+        for (id in videoIds) {
+            settingsRepository.clearShortFeedback(id)
+        }
+        val settings = settingsRepository.settingsFlow.first()
+        _shorts.update { list -> list.filter { isAllowedShort(it, settings) } }
+    }
+
+    /** Clears Shorts feedback and any legacy affinity/profile rows left by the old algorithm. */
+    fun clearShortsFeedback(): Job = viewModelScope.launch {
+        requestedShortPin = null
+        settingsRepository.clearAllShortFeedback()
+        recommendationDao.clearAllFeedback()
+        recommendationDao.clearAllAffinities()
+        recommendationDao.clearAllChannelAffinities()
+        recommendationDao.clearAllTagAffinities()
+        recommendationEngine.resetFeedback()
+
+        val settings = settingsRepository.settingsFlow.first()
+        _shorts.update { list -> list.filter { isAllowedShort(it, settings) } }
+        reloadFeed()
     }
 
     fun reloadFeed() {
@@ -238,7 +422,6 @@ class ShortsViewModel(
             _isLoading.value = true
             _errorMessage.value = null
             continuationToken = null
-            batchGeneration = 0
 
             // Never clear the current feed here. Clearing it disposes ShortsScreen's pager and
             // both ExoPlayers, which is what made every restart feel like a cold start.
@@ -254,8 +437,8 @@ class ShortsViewModel(
                 app.cachedVisitorData = token
             }
 
-            if (quickBatch.isNotEmpty()) {
-                _shorts.value = quickBatch
+            if (quickBatch.isNotEmpty() || requestedShortPin != null) {
+                _shorts.value = withRequestedShortPin(quickBatch)
                 _isLoading.value = false
             }
 
@@ -263,22 +446,41 @@ class ShortsViewModel(
             // keeps the already-playing first Short at page 0 instead of re-preparing a player.
             val fullBatch = fetchCombinedShortsBatch()
             val merged = (quickBatch + fullBatch).distinctBy { it.id }
-            if (merged.isNotEmpty()) _shorts.value = merged
+            if (merged.isNotEmpty() || requestedShortPin != null) {
+                _shorts.value = withRequestedShortPin(merged)
+            } else {
+                _errorMessage.value = "Couldn't load Shorts. Check your connection and retry."
+            }
             _isLoading.value = false
         }
     }
 
     /**
-     * Background refresh used when the Shorts tab is re-tapped. The feed and players stay
-     * mounted; we only append newly discovered metadata at the end of the list.
+     * Refresh used when the Shorts tab icon is tapped. Fetches a fresh first batch and moves
+     * it to the top of the feed, keeping the already-loaded tail so scrolling can continue
+     * past the new items instead of stopping after the small first batch.
      */
-    fun refreshInBackground() {
+    fun refreshFromTop() {
         if (_isLoading.value) return
-        viewModelScope.launch {
+        // A tab-tap refresh supersedes any in-flight feed load so a stale batch cannot
+        // overwrite the fresh list afterwards.
+        reloadJob?.cancel()
+        reloadJob = viewModelScope.launch {
+            _isLoading.value = true
             _errorMessage.value = null
-            val fresh = fetchCombinedShortsBatch().take(12)
-            if (fresh.isNotEmpty()) {
-                _shorts.update { current -> (current + fresh).distinctBy { it.id } }
+            continuationToken = null
+            try {
+                val currentIds = _shorts.value.mapTo(HashSet()) { it.id }
+                val fresh = fetchQuickShortsBatch(existingIds = currentIds)
+                if (fresh.isNotEmpty()) {
+                    _shorts.update { current ->
+                        val ids = current.mapTo(HashSet()) { it.id }
+                        val newAtTop = fresh.filterNot { it.id in ids }
+                        withRequestedShortPin(newAtTop + current)
+                    }
+                }
+            } finally {
+                _isLoading.value = false
             }
         }
     }
@@ -287,19 +489,21 @@ class ShortsViewModel(
      * Smallest possible first batch. No stream resolution happens here, so the pager can be
      * populated and the visible Short can start resolving immediately.
      */
-    private suspend fun fetchQuickShortsBatch(): List<ShortItem> {
+    private suspend fun fetchQuickShortsBatch(
+        existingIds: Set<String> = emptySet()
+    ): List<ShortItem> {
         val settings = userSettings.value
         val candidates = recommendationEngine.fetchNextShorts(
-            existingIds = emptySet(),
+            existingIds = existingIds,
             lastChannelId = null,
             count = 8,
             settings = settings,
             visitorData = visitorData
         )
 
-        return filterRepeats(candidates, settings.seenShortsTimestamps, settings.repeatCooldown)
-            .filter { isAllowedShort(it, settings) }
-            .distinctBy { it.id }
+        return recommendationEngine.applyFeedMix(
+            candidates.filter { isAllowedShort(it, settings) }.distinctBy { it.id }
+        )
     }
 
     private suspend fun fetchTwoHopShortsBatch(batchSize: Int): List<ShortItem> {
@@ -314,9 +518,9 @@ class ShortsViewModel(
             visitorData = visitorData
         )
 
-        return filterRepeats(candidates, settings.seenShortsTimestamps, settings.repeatCooldown)
-            .filter { isAllowedShort(it, settings) }
-            .distinctBy { it.id }
+        return recommendationEngine.applyFeedMix(
+            candidates.filter { isAllowedShort(it, settings) }.distinctBy { it.id }
+        )
     }
 
     fun loadMoreShorts() {
@@ -337,8 +541,8 @@ class ShortsViewModel(
                     .distinctBy { it.id }
                     .take(12)
                     .toList()
-                if (mixedNew.isNotEmpty()) {
-                    _shorts.value = currentList + mixedNew
+                if (mixedNew.isNotEmpty() || requestedShortPin != null) {
+                    _shorts.value = withRequestedShortPin(currentList + mixedNew)
                 }
             } finally {
                 _isLoading.value = false
@@ -347,185 +551,21 @@ class ShortsViewModel(
     }
 
     fun hideBrokenShort(videoId: String, reason: String = "unknown") {
-        blockedShortIds.add(videoId)
+        val throttled = reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
+            reason.contains("UNPLAYABLE", ignoreCase = true) ||
+            reason.contains("bot", ignoreCase = true)
+        // A bot-check response is transient. Remove it from the current pager, but leave it
+        // eligible for a later retry instead of permanently blocking a valid Short.
+        if (!throttled) blockedShortIds.add(videoId)
+        if (requestedShortPin?.id == videoId) requestedShortPin = null
         android.util.Log.w("FRONTPORCH_SHORTS", "blocked $videoId ($reason)")
         _shorts.update { list -> list.filterNot { it.id == videoId } }
     }
 
-    private fun filterRepeats(
-        items: List<ShortItem>,
-        seenMap: Map<String, Long>,
-        cooldown: ShortRepeatCooldown
-    ): List<ShortItem> {
-        if (cooldown == ShortRepeatCooldown.ALLOW_ANYTIME) return items
-        val now = System.currentTimeMillis()
-        return items.filter { item ->
-            val lastSeen = seenMap[item.id] ?: return@filter true
-            if (cooldown == ShortRepeatCooldown.NEVER) false
-            else (now - lastSeen) >= cooldown.durationMs
-        }
-    }
-
-    private fun selectedCategoryItems(): List<ShortsCategoryItem> {
-        val selectedIds = userSettings.value.selectedCategoryIds
-        val customItems = userSettings.value.customCategories.mapNotNull { serialized ->
-            val parts = serialized.split("::")
-            if (parts.size >= 3) {
-                ShortsCategoryItem(
-                    id = parts[0],
-                    label = parts[1],
-                    seedQuery = parts[2],
-                    isCustom = true
-                )
-            } else null
-        }
-        return (ShortsCategoryItem.presets + customItems)
-            .filter { it.id in selectedIds }
-            .shuffled()
-            .take(6)
-    }
-
     /**
-     * Discovers channels similar to the user's subscriptions and selected topics, then
-     * pulls their Shorts. This supplements reel-sequence recommendations with actual
-     * channels in the same niches.
+     * Only the subscription feed and its single-hop channels are used. When those are empty the
+     * screen shows the retry state instead of drifting into unrelated random Shorts.
      */
-    private suspend fun fetchSimilarChannelBatch(
-        allSubs: List<SubscriptionEntity>,
-        channelsWithSeeds: List<Pair<SubscriptionEntity, List<ShortItem>>>,
-        visitorData: String?
-    ): List<ShortItem> = coroutineScope {
-        val subscribedIds = allSubs.mapTo(HashSet()) { it.channelId }
-        val seedQueries = (
-            channelsWithSeeds.map { it.first.name } + selectedCategoryItems().map {
-                it.seedQuery.removeSuffix(" #shorts")
-            }
-        ).distinctBy { it.lowercase() }.shuffled().take(6)
-
-        val settings = userSettings.value
-        val discoveredChannels = seedQueries.map { seed ->
-            async {
-                runCatching {
-                    searchRepository.searchFirstPage("$seed shorts", SearchFilter.CHANNELS).items
-                        .filterIsInstance<YouTubeSearchResult.Channel>()
-                }.getOrDefault(emptyList())
-            }
-        }.awaitAll()
-            .flatten()
-            .distinctBy { it.id }
-            .filterNot { it.id in subscribedIds || it.id in settings.blockedShortChannelIds }
-            .shuffled()
-            .take(8)
-
-        val discoveredShorts = discoveredChannels.map { channel ->
-            async { shortsService.fetchChannelShorts(channel.id, channel.title).map { it.item } }
-        }.awaitAll().flatten()
-
-        val relatedReelShorts = channelsWithSeeds.shuffled().take(4).map { (sub, shorts) ->
-            async {
-                shortsService.fetchSimilarChannelShorts(
-                    subscribedChannel = sub,
-                    seedShortVideoId = shorts.firstOrNull()?.id,
-                    visitorData = visitorData
-                )
-            }
-        }.awaitAll().flatten()
-
-        (discoveredShorts + relatedReelShorts)
-            .filter { isAllowedShort(it, settings) }
-            .filterNot { it.channelId.isNotBlank() && it.channelId in subscribedIds }
-            .distinctBy { it.id }
-            .shuffled()
-    }
-
-    /**
-     * "More like this": seed YouTube's reel sequence from recently liked Shorts so the
-     * next batch leans toward videos related to what the user actually liked.
-     */
-    private suspend fun fetchLikedSimilarShorts(): List<ShortItem> = coroutineScope {
-        val settings = userSettings.value
-        settings.likedShortIds.toList().takeLast(3).map { likedId ->
-            async(Dispatchers.IO) {
-                runCatching {
-                    shortsService.fetchReelSequence(
-                        seedVideoId = likedId,
-                        continuation = null,
-                        visitorData = visitorData,
-                        preferredAudioLanguage = settings.preferredAudioLanguage
-                    ).first
-                }.getOrDefault(emptyList())
-            }
-        }.awaitAll().flatten()
-            .filter { isAllowedShort(it, settings) }
-            .distinctBy { it.id }
-    }
-
-    private suspend fun fetchCombinedShortsBatch(): List<ShortItem> {
-        val settings = userSettings.value
-        val currentList = _shorts.value
-        val existingIds = currentList.mapTo(HashSet()) { it.id }
-
-        val candidates = fetchTwoHopShortsBatch(batchSize = 20)
-            .let { list ->
-                filterRepeats(list, settings.seenShortsTimestamps, settings.repeatCooldown)
-                    .filter { isAllowedShort(it, settings) }
-                    .distinctBy { it.id }
-            }
-
-        // When the recommendation pool has nothing left to serve (thin subscriptions, no likes,
-        // no categories), supplement from category picks and thumbs-up-similar so paging keeps
-        // filling instead of dead-ending the Shorts feed after the first batch.
-        return if (candidates.isEmpty()) {
-            (fetchCategoryBatch() + fetchLikedSimilarShorts())
-                .filter { it.id !in existingIds }
-                .filter { isAllowedShort(it, settings) }
-                .distinctBy { it.id }
-                .toList()
-        } else {
-            candidates
-        }
-    }
-
-    private suspend fun fetchCategoryBatch(): List<ShortItem> = coroutineScope {
-        val settings = userSettings.value
-        val activeSelectedCategories = selectedCategoryItems()
-        if (activeSelectedCategories.isEmpty()) return@coroutineScope emptyList()
-
-        val modifiers = listOf(
-            "" to null,
-            "clips" to "EgIIAw==",   // This week
-            "tips" to "EgIIBA==",    // This month
-            "builds" to null
-        )
-        val (suffix, sortParam) = modifiers[batchGeneration % modifiers.size]
-        batchGeneration++
-
-        val queries = activeSelectedCategories.map { cat ->
-            val cleanBase = cat.seedQuery.removeSuffix(" #shorts")
-            if (suffix.isEmpty()) "$cleanBase #shorts" else "$cleanBase $suffix #shorts"
-        }
-
-        val searchResults = queries
-            .map { query ->
-                async {
-                    shortsService.searchShortsByQuery(
-                        query = query,
-                        visitorData = visitorData,
-                        paramsOverride = sortParam,
-                        preferredAudioLanguage = settings.preferredAudioLanguage
-                    )
-                        .onFailure { _errorMessage.value = it.message }
-                        .getOrDefault(emptyList())
-                }
-            }
-            .awaitAll()
-            .flatten()
-            .filter { isAllowedShort(it, settings) }
-            .distinctBy { it.id }
-            .shuffled()
-
-        filterRepeats(searchResults, settings.seenShortsTimestamps, settings.repeatCooldown)
-            .filter { isAllowedShort(it, settings) }
-            .distinctBy { it.id }
-    }
+    private suspend fun fetchCombinedShortsBatch(): List<ShortItem> =
+        fetchTwoHopShortsBatch(batchSize = 20)
 }

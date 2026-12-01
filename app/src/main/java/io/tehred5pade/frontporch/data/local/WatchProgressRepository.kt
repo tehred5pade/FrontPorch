@@ -61,9 +61,10 @@ class WatchProgressRepository(
         title: String,
         channelTitle: String,
         durationMs: Long,
-        positionMs: Long
+        positionMs: Long,
+        thumbnailUrl: String = if (videoId.length == 11) "https://img.youtube.com/vi/$videoId/0.jpg" else ""
     ) {
-        if (videoId.length != 11) return
+        if (videoId.isBlank()) return
 
         val safeDuration = durationMs.coerceAtLeast(0L)
         val safePosition = positionMs.coerceAtLeast(0L)
@@ -81,7 +82,7 @@ class WatchProgressRepository(
                     videoId = videoId,
                     title = title,
                     channelTitle = channelTitle,
-                    thumbnailUrl = "https://img.youtube.com/vi/$videoId/0.jpg",
+                    thumbnailUrl = thumbnailUrl,
                     duration = safeDuration,
                     playbackPosition = positionToStore,
                     watchedTimestamp = System.currentTimeMillis()
@@ -89,6 +90,18 @@ class WatchProgressRepository(
             )
             if (safeDuration > 0L && (safePosition.toFloat() / safeDuration.toFloat() >= 0.90f || positionToStore == 0L)) {
                 downloadedVideoDao?.setWatched(videoId, true)
+                downloadedVideoDao?.getDownloadedVideo(videoId)?.let { entity ->
+                    runCatching {
+                        val path = entity.localVideoPath
+                        if (path.isNotBlank()) {
+                            val uri = android.net.Uri.parse(path)
+                            if (uri.scheme == "file" || path.startsWith("/")) {
+                                java.io.File(uri.path ?: path).delete()
+                            }
+                        }
+                    }
+                    downloadedVideoDao.deleteById(videoId)
+                }
             }
         }
     }

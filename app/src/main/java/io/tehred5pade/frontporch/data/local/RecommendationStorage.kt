@@ -6,6 +6,7 @@ import androidx.room.Insert
 import androidx.room.OnConflictStrategy
 import androidx.room.PrimaryKey
 import androidx.room.Query
+import kotlinx.coroutines.flow.Flow
 
 @Entity(tableName = "short_feedback")
 data class ShortFeedbackEntity(
@@ -60,11 +61,23 @@ interface RecommendationDao {
     @Query("SELECT * FROM short_feedback")
     suspend fun getAllFeedback(): List<ShortFeedbackEntity>
 
+    @Query("SELECT * FROM short_feedback ORDER BY timestamp DESC")
+    fun observeAllFeedback(): Flow<List<ShortFeedbackEntity>>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insertFeedback(feedback: ShortFeedbackEntity)
 
+    @Query("UPDATE short_feedback SET channelId = :channelId, channelName = :channelName WHERE videoId = :videoId")
+    suspend fun updateFeedbackChannel(videoId: String, channelId: String, channelName: String)
+
     @Query("DELETE FROM short_feedback WHERE videoId = :videoId")
     suspend fun deleteFeedback(videoId: String)
+
+    @Query("DELETE FROM short_feedback")
+    suspend fun clearAllFeedback()
+
+    @Query("DELETE FROM channel_affinities")
+    suspend fun clearAllChannelAffinities()
 
     @Query("SELECT * FROM channel_affinities")
     suspend fun getAllChannelAffinities(): List<ChannelAffinityEntity>
@@ -75,6 +88,9 @@ interface RecommendationDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertChannelAffinity(affinity: ChannelAffinityEntity)
 
+    @Query("DELETE FROM tag_affinities")
+    suspend fun clearAllTagAffinities()
+
     @Query("SELECT * FROM tag_affinities")
     suspend fun getAllTagAffinities(): List<TagAffinityEntity>
 
@@ -83,6 +99,9 @@ interface RecommendationDao {
 
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsertTagAffinity(affinity: TagAffinityEntity)
+
+    @Query("DELETE FROM affinity_scores")
+    suspend fun clearAllAffinities()
 
     @Query("SELECT * FROM affinity_scores")
     suspend fun getAllAffinities(): List<AffinityScoreEntity>

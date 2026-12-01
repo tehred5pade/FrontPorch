@@ -26,6 +26,10 @@ enum class ShortRepeatCooldown(val label: String, val durationMs: Long) {
     NEVER("Never Repeat", Long.MAX_VALUE)
 }
 
+private val DEFAULT_ENABLED_TABS = setOf(
+    "SUBSCRIPTIONS", "TRENDING", "PODCASTS", "DOWNLOADS", "SEARCH", "SHORTS"
+)
+
 data class UserSettings(
     val mobileStreamMaxHeight: Int = 480,
     val mobileStreamTargetFps: Int = 0,
@@ -64,6 +68,15 @@ data class UserSettings(
     val preferredAudioLanguage: String = "en",
     val allowHighResContent: Boolean = true,
     val playerGesturesEnabled: Boolean = true,
+    val enabledTabs: Set<String> = DEFAULT_ENABLED_TABS,
+    val podcastAutoRefreshEnabled: Boolean = true,
+    val podcastAutoDownloadEnabled: Boolean = false,
+    val hidePlayedPodcastEpisodes: Boolean = false,
+    val playedPodcastEpisodeIds: Set<String> = emptySet(),
+    val enabledTrendingCategories: Set<String> = setOf(
+        "NEWS", "SPORTS", "AUTOMOTIVE", "TECHNOLOGY", "GAMING",
+        "HEALTH", "SCIENCE", "MUSIC", "MOVIES_SHOWS", "LIVE_STREAM"
+    ),
     val sbSkipCategories: Set<String> = setOf("sponsor", "selfpromo", "interaction", "intro", "outro"),
     // Short feedback is stored as "videoId|channelId|L|D" entries so a channel's dislike
     // count can be derived without a separate database migration.
@@ -74,7 +87,7 @@ data class UserSettings(
     val blockedShortChannelIds: Set<String> = emptySet()
 )
 
-private data class ParsedShortFeedback(
+internal data class ParsedShortFeedback(
     val likedIds: Set<String>,
     val likedChannelIds: Set<String>,
     val dislikedIds: Set<String>,
@@ -82,7 +95,7 @@ private data class ParsedShortFeedback(
     val blockedChannelIds: Set<String>
 )
 
-private fun parseShortFeedback(raw: Set<String>): ParsedShortFeedback {
+internal fun parseShortFeedback(raw: Set<String>): ParsedShortFeedback {
     val likedIds = HashSet<String>()
     val likedChannelIds = HashSet<String>()
     val dislikedIds = HashSet<String>()
@@ -109,7 +122,12 @@ private fun parseShortFeedback(raw: Set<String>): ParsedShortFeedback {
         likedChannelIds = likedChannelIds,
         dislikedIds = dislikedIds,
         dislikedChannelCounts = dislikedCounts,
-        blockedChannelIds = dislikedCounts.filterValues { it >= 2 }.keys.toSet()
+        // Two dislikes block a creator only when that creator has never been liked. A single
+        // Like keeps the channel in scope even if two other Shorts were disliked.
+        blockedChannelIds = dislikedCounts
+            .filter { (channelId, count) -> count >= 2 && channelId !in likedChannelIds }
+            .keys
+            .toSet()
     )
 }
 
@@ -155,6 +173,13 @@ class UserSettingsRepository(private val context: Context) {
         val ALLOW_HIGH_RES_DOWNLOADS_LEGACY = booleanPreferencesKey("allow_high_res_downloads")
         val PLAYER_GESTURES_ENABLED = booleanPreferencesKey("player_gestures_enabled")
         val SHORT_FEEDBACK = stringSetPreferencesKey("short_feedback")
+        val ENABLED_TABS = stringSetPreferencesKey("enabled_tabs")
+        val ENABLED_TRENDING_CATEGORIES = stringSetPreferencesKey("enabled_trending_categories")
+        val PODCAST_AUTO_REFRESH = booleanPreferencesKey("podcast_auto_refresh")
+        val PODCAST_AUTO_DOWNLOAD = booleanPreferencesKey("podcast_auto_download")
+        val PODCAST_TAB_ADDED = booleanPreferencesKey("podcast_tab_added")
+        val HIDE_PLAYED_PODCAST_EPISODES = booleanPreferencesKey("hide_played_podcast_episodes")
+        val PLAYED_PODCAST_EPISODES = stringSetPreferencesKey("played_podcast_episodes")
     }
 
     val settingsFlow: Flow<UserSettings> = UserSettingsDataStore.getInstance(context).data.map { prefs ->
@@ -193,12 +218,78 @@ class UserSettingsRepository(private val context: Context) {
                 ?: prefs[PreferencesKeys.ALLOW_HIGH_RES_DOWNLOADS_LEGACY]
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: true,
+            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("PODCASTS", "DOWNLOADS"),
+            podcastAutoRefreshEnabled = prefs[PreferencesKeys.PODCAST_AUTO_REFRESH] ?: true,
+            podcastAutoDownloadEnabled = prefs[PreferencesKeys.PODCAST_AUTO_DOWNLOAD] ?: false,
+            hidePlayedPodcastEpisodes = prefs[PreferencesKeys.HIDE_PLAYED_PODCAST_EPISODES] ?: false,
+            playedPodcastEpisodeIds = prefs[PreferencesKeys.PLAYED_PODCAST_EPISODES] ?: emptySet(),
+            enabledTrendingCategories = prefs[PreferencesKeys.ENABLED_TRENDING_CATEGORIES] ?: setOf(
+                "NEWS", "SPORTS", "AUTOMOTIVE", "TECHNOLOGY", "GAMING",
+                "HEALTH", "SCIENCE", "MUSIC", "MOVIES_SHOWS", "LIVE_STREAM"
+            ),
             likedShortIds = feedback.likedIds,
             likedShortChannelIds = feedback.likedChannelIds,
             dislikedShortIds = feedback.dislikedIds,
             dislikedShortChannelCounts = feedback.dislikedChannelCounts,
             blockedShortChannelIds = feedback.blockedChannelIds
         )
+    }
+
+    suspend fun updateEnabledTabs(tabs: Set<String>) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.ENABLED_TABS] = tabs }
+    }
+
+    /** Adds the new Podcasts tab once for installs that saved tabs before it existed. */
+    suspend fun addPodcastTabIfMissing() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            if (prefs[PreferencesKeys.PODCAST_TAB_ADDED] != true) {
+                prefs[PreferencesKeys.ENABLED_TABS] =
+                    (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + "PODCASTS"
+                prefs[PreferencesKeys.PODCAST_TAB_ADDED] = true
+            }
+        }
+    }
+
+    suspend fun updatePodcastAutoRefresh(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.PODCAST_AUTO_REFRESH] = enabled
+        }
+    }
+
+    suspend fun updatePodcastAutoDownload(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.PODCAST_AUTO_DOWNLOAD] = enabled
+        }
+    }
+
+    /** Persists the hide/show-played toggle so it survives an app restart. */
+    suspend fun toggleHidePlayedPodcastEpisodes() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs[PreferencesKeys.HIDE_PLAYED_PODCAST_EPISODES] =
+                !(prefs[PreferencesKeys.HIDE_PLAYED_PODCAST_EPISODES] ?: false)
+        }
+    }
+
+    /** Marks episodes as played in DataStore because completed watch progress resets to zero. */
+    suspend fun markPodcastEpisodePlayed(episodeId: String) {
+        if (episodeId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.PLAYED_PODCAST_EPISODES] ?: emptySet()
+            prefs[PreferencesKeys.PLAYED_PODCAST_EPISODES] = existing + episodeId
+        }
+    }
+
+    suspend fun markPodcastEpisodesPlayed(episodeIds: Collection<String>) {
+        val cleanIds = episodeIds.filter { it.isNotBlank() }.toSet()
+        if (cleanIds.isEmpty()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.PLAYED_PODCAST_EPISODES] ?: emptySet()
+            prefs[PreferencesKeys.PLAYED_PODCAST_EPISODES] = existing + cleanIds
+        }
+    }
+
+    suspend fun updateEnabledTrendingCategories(categories: Set<String>) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.ENABLED_TRENDING_CATEGORIES] = categories }
     }
 
     suspend fun updatePlayerGesturesEnabled(enabled: Boolean) {
@@ -304,10 +395,35 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Fills in a creator ID that was missing when the like/dislike was first recorded. The
+     * derived blocked-channel list needs this before a second dislike can block the creator.
+     */
+    suspend fun updateShortFeedbackChannel(videoId: String, channelId: String) {
+        val cleanChannelId = channelId.trim()
+        if (videoId.isBlank() || cleanChannelId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val entries = (prefs[PreferencesKeys.SHORT_FEEDBACK] ?: emptySet()).toMutableSet()
+            val existing = entries.firstOrNull { it.startsWith("$videoId|") } ?: return@edit
+            val flag = existing.substringAfterLast("|", "")
+            if (flag != "L" && flag != "D") return@edit
+            entries.remove(existing)
+            entries.add("$videoId|$cleanChannelId|$flag")
+            prefs[PreferencesKeys.SHORT_FEEDBACK] = entries
+        }
+    }
+
     suspend fun clearShortFeedback(videoId: String) {
         UserSettingsDataStore.getInstance(context).edit { prefs ->
             prefs[PreferencesKeys.SHORT_FEEDBACK] = (prefs[PreferencesKeys.SHORT_FEEDBACK] ?: emptySet())
                 .filterNot { it.startsWith("$videoId|") }.toSet()
+        }
+    }
+
+    /** Removes every Short like/dislike, including the derived blocked-channel counts. */
+    suspend fun clearAllShortFeedback() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs.remove(PreferencesKeys.SHORT_FEEDBACK)
         }
     }
 

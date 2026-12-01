@@ -1,10 +1,5 @@
 package io.tehred5pade.frontporch.ui.feed
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
@@ -15,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import io.tehred5pade.frontporch.data.innertube.formatDurationSeconds
+import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
 
 /**
  * Bottom-right length pill shown over a video thumbnail, e.g. "12:45". Videos whose length
@@ -50,17 +46,11 @@ fun WatchProgressBar(
     modifier: Modifier = Modifier
 ) {
     if (fraction <= 0f) return
-    Box(
+    ThemedProgressBar(
+        progress = fraction,
+        height = 3.dp,
+        activeColor = MaterialTheme.colorScheme.primary,
+        trackColor = Color.White.copy(alpha = 0.35f),
         modifier = modifier
-            .fillMaxWidth()
-            .height(3.dp)
-            .background(Color.White.copy(alpha = 0.35f))
-    ) {
-        Box(
-            modifier = Modifier
-                .fillMaxHeight()
-                .fillMaxWidth(fraction.coerceIn(0f, 1f))
-                .background(Color(0xFFE53935))
-        )
-    }
+    )
 }

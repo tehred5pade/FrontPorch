@@ -10,12 +10,15 @@ import io.tehred5pade.frontporch.data.local.RecommendationDao
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.local.TagAffinityEntity
+import io.tehred5pade.frontporch.data.prefs.ShortRepeatCooldown
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.recommendation.ShortsRecommendationEngine
 import io.tehred5pade.frontporch.ui.models.ShortItem
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
-import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -31,11 +34,20 @@ class ShortsFeedEngineTest {
 
         override suspend fun getFeedback(videoId: String) = feedback[videoId]
         override suspend fun getAllFeedback() = feedback.values.toList()
+        override fun observeAllFeedback(): Flow<List<ShortFeedbackEntity>> = flowOf(feedback.values.toList())
         override suspend fun insertFeedback(feedback: ShortFeedbackEntity) {
             this.feedback[feedback.videoId] = feedback
         }
+        override suspend fun updateFeedbackChannel(videoId: String, channelId: String, channelName: String) {
+            feedback[videoId]?.let { existing ->
+                feedback[videoId] = existing.copy(channelId = channelId, channelName = channelName)
+            }
+        }
         override suspend fun deleteFeedback(videoId: String) {
             feedback.remove(videoId)
+        }
+        override suspend fun clearAllFeedback() {
+            feedback.clear()
         }
 
         override suspend fun getAllChannelAffinities() = legacyChannels.values.toList()
@@ -43,11 +55,17 @@ class ShortsFeedEngineTest {
         override suspend fun upsertChannelAffinity(affinity: ChannelAffinityEntity) {
             legacyChannels[affinity.channelId] = affinity
         }
+        override suspend fun clearAllChannelAffinities() {
+            legacyChannels.clear()
+        }
 
         override suspend fun getAllTagAffinities() = legacyTags.values.toList()
         override suspend fun getTagAffinity(tag: String) = legacyTags[tag]
         override suspend fun upsertTagAffinity(affinity: TagAffinityEntity) {
             legacyTags[affinity.tag] = affinity
+        }
+        override suspend fun clearAllTagAffinities() {
+            legacyTags.clear()
         }
 
         override suspend fun getAllAffinities() = affinities.values.toList()
@@ -58,6 +76,9 @@ class ShortsFeedEngineTest {
             affinities.values.filter { it.type == "CHANNEL" && it.muted }.map { it.affinityKey }
         override suspend fun upsertAffinity(affinity: AffinityScoreEntity) {
             affinities[affinity.affinityKey] = affinity
+        }
+        override suspend fun clearAllAffinities() {
+            affinities.clear()
         }
 
         override suspend fun getSeen(videoId: String) = seen[videoId]
@@ -94,15 +115,19 @@ class ShortsFeedEngineTest {
 
     private class FakeShortsSource : ShortsFeedSource {
         val channelShorts = HashMap<String, List<ShortItem>>()
-        val relatedBySeed = HashMap<String, List<ShortItem>>()
         val fetchedChannels = mutableListOf<String>()
+        val fetchLimits = HashMap<String, Int>()
         val searchedQueries = mutableListOf<String>()
+        val followedChannels = HashMap<String, List<Pair<String, String>>>()
+        val followedChannelCalls = mutableListOf<String>()
 
         override suspend fun fetchChannelShorts(
             channelId: String,
-            channelName: String
+            channelName: String,
+            limit: Int
         ): List<DatedShortItem> {
             fetchedChannels.add(channelId)
+            fetchLimits[channelId] = limit
             return channelShorts[channelId].orEmpty().map {
                 DatedShortItem(it, "2026-01-01T00:00:00Z")
             }
@@ -113,7 +138,7 @@ class ShortsFeedEngineTest {
             continuation: String?,
             visitorData: String?,
             preferredAudioLanguage: String
-        ): Pair<List<ShortItem>, String?> = relatedBySeed[seedVideoId].orEmpty() to null
+        ): Pair<List<ShortItem>, String?> = emptyList<ShortItem>() to null
 
         override suspend fun searchShortsByQuery(
             query: String,
@@ -123,6 +148,11 @@ class ShortsFeedEngineTest {
         ): Result<List<ShortItem>> {
             searchedQueries.add(query)
             return Result.success(emptyList())
+        }
+
+        override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> {
+            followedChannelCalls.add(channelId)
+            return followedChannels[channelId].orEmpty()
         }
     }
 
@@ -143,225 +173,206 @@ class ShortsFeedEngineTest {
         )
     }
 
+    private fun clip(id: String, channelId: String, title: String = "Fresh #woodworking clip $id") = ShortItem(
+        id = id,
+        title = title,
+        channelId = channelId,
+        channelTitle = "Creator $channelId",
+        isShortForm = true
+    )
+
+    private suspend fun fetch(
+        settings: UserSettings = UserSettings(),
+        count: Int = 20,
+        lastChannelId: String? = null
+    ) = engine.fetchNextShorts(
+        existingIds = emptySet(),
+        lastChannelId = lastChannelId,
+        count = count,
+        settings = settings,
+        visitorData = null
+    )
+
     @Test
-    fun coldStartSeedsSubscribedChannelsWithBaseline() = runBlocking {
-        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UC1", "Channel One"))
-
-        engine.seedSubscriptions()
-
-        val affinity = dao.getAffinity("channel:UC1")
-        assertEquals(ShortsRecommendationEngine.SUBSCRIPTION_BASELINE, affinity?.score ?: 0.0, 0.001)
-    }
-
-    @Test
-    fun likeAndDislikeUpdateChannelAndKeywordScores() = runBlocking {
-        val short = ShortItem(
-            id = "v1",
-            title = "Amazing #woodworking build",
-            channelId = "UC2",
-            channelTitle = "Shop Channel"
+    fun feedUsesSubscriptionsAndOnlyLikedChannelsSeedOneHop() = runBlocking {
+        subscriptionDao.subscriptions = listOf(
+            SubscriptionEntity("UC1", "Subscribed One"),
+            SubscriptionEntity("UC2", "Subscribed Two")
         )
-
-        engine.setLike(short)
-        assertEquals(ShortsRecommendationEngine.CHANNEL_LIKE_DELTA, dao.getAffinity("channel:UC2")!!.score, 0.001)
-        assertEquals(ShortsRecommendationEngine.KEYWORD_LIKE_DELTA, dao.getAffinity("tag:woodworking")!!.score, 0.001)
-
-        engine.clearLike(short)
-        assertEquals(0.0, dao.getAffinity("channel:UC2")!!.score, 0.001)
-        assertEquals(0.0, dao.getAffinity("tag:woodworking")!!.score, 0.001)
-
-        engine.setDislike(short.copy(id = "v2"))
-        engine.setDislike(short.copy(id = "v3"))
-
-        val channel = dao.getAffinity("channel:UC2")!!
-        assertEquals(ShortsRecommendationEngine.CHANNEL_DISLIKE_DELTA * 2, channel.score, 0.001)
-        assertEquals(ShortsRecommendationEngine.CHANNEL_MUTE_DISLIKES, channel.dislikeCount)
-        assertTrue(channel.muted)
-    }
-
-    @Test
-    fun mutedChannelIsFilteredFromRanking() = runBlocking {
-        val bad = ShortItem(id = "bad1", title = "Bad clip", channelId = "UCBAD", channelTitle = "Bad")
-        engine.setDislike(bad.copy(id = "bad2"))
-        engine.setDislike(bad.copy(id = "bad3"))
-
-        val good = ShortItem(id = "good1", title = "Good clip", channelId = "UCGOOD", channelTitle = "Good")
-        val ranked = engine.rankUnshown(listOf(bad, good), UserSettings(), firstChannelId = null)
-
-        assertEquals(listOf("good1"), ranked.map { it.id })
-    }
-
-    @Test
-    fun rankingSkipsSeenItemsAndSpacesCreators() = runBlocking {
-        val a1 = ShortItem(id = "a1", title = "A one", channelId = "UCA", channelTitle = "A")
-        val a2 = ShortItem(id = "a2", title = "A two", channelId = "UCA", channelTitle = "A")
-        val b1 = ShortItem(id = "b1", title = "B one", channelId = "UCB", channelTitle = "B")
-        val seen = ShortItem(id = "seen", title = "Seen", channelId = "UCA", channelTitle = "A")
-        dao.insertSeen(SeenShortEntity(seen.id, System.currentTimeMillis()))
-
-        val ranked = engine.rankUnshown(listOf(a1, a2, b1, seen), UserSettings(), null)
-
-        assertEquals(3, ranked.size)
-        assertTrue(ranked.none { it.id == "seen" })
-        for (i in 0 until ranked.lastIndex) {
-            assertNotEquals(ranked[i].channelId, ranked[i + 1].channelId)
-        }
-    }
-
-    @Test
-    fun rankingCyclesThroughAllAvailableCreators() = runBlocking {
-        val items = (1..3).flatMap { creator ->
-            (1..4).map { index ->
-                ShortItem(
-                    id = "c${creator}_$index",
-                    title = "Clip $creator $index",
-                    channelId = "UC$creator",
-                    channelTitle = "Creator $creator"
-                )
-            }
+        val liked = clip("likedSub", "UC2")
+        engine.setLike(liked)
+        // A subscription that was never liked must not open a hop.
+        source.followedChannels["UC1"] = listOf("UC9" to "Unliked Hop")
+        source.followedChannels["UC2"] = listOf("UC3" to "Liked Hop")
+        val sub1 = clip("sub1", "UC1")
+        val sub2 = clip("sub2", "UC2")
+        val hop3 = clip("hop3", "UC3")
+        val unlikedHop = clip("hop9", "UC9")
+        listOf(sub1, sub2, hop3, unlikedHop).forEach {
+            source.channelShorts[it.channelId] = listOf(it)
         }
 
-        val ranked = engine.rankUnshown(items, UserSettings(), firstChannelId = null)
+        val feed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
 
-        assertEquals(12, ranked.size)
-        // The first rotation must expose all three creators before repeating one.
-        assertEquals(3, ranked.take(3).map { it.channelId }.distinct().size)
-        for (i in 0 until ranked.lastIndex) {
-            assertNotEquals(ranked[i].channelId, ranked[i + 1].channelId)
-        }
+        assertEquals(setOf("sub1", "sub2", "hop3"), feed.map { it.id }.toSet())
+        assertTrue(source.fetchedChannels.containsAll(listOf("UC1", "UC2", "UC3")))
+        assertFalse(source.fetchedChannels.contains("UC9"))
+        assertEquals(listOf("UC2"), source.followedChannelCalls)
+        // No topic searches, related reels, random channels or Invidious discovery.
+        assertTrue(source.searchedQueries.isEmpty())
     }
 
     @Test
-    fun feedRotatesAwayFromSameTopicServedLast() = runBlocking {
-        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCSUB", "Sub Channel"))
-        source.channelShorts["UCSUB"] = listOf(
-            ShortItem(
-                id = "sub1",
-                title = "Harry Potter and the Chamber",
-                channelTitle = "Sub Channel",
-                channelId = "UCSUB",
-                isShortForm = true,
-                durationSeconds = 20
+    fun likedChannelAndSingleHopAreIncludedButNoDeeperHop() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UC1", "Subscribed One"))
+        source.channelShorts["UC1"] = listOf(clip("subOnly", "UC1"))
+        val liked = clip("likedOnly", "UCLIKE", "Liked #cosplay clip")
+        val likedMore = clip("likedMore", "UCLIKE", "More from liked creator")
+        val likedHop = clip("likedHop", "UCUPSELL", "Hop from liked creator")
+        val secondHop = clip("secondHop", "UCDEEP", "Past the single hop")
+        source.channelShorts["UCLIKE"] = listOf(liked, likedMore)
+        source.channelShorts["UCUPSELL"] = listOf(likedHop)
+        source.channelShorts["UCDEEP"] = listOf(secondHop)
+        source.followedChannels["UCLIKE"] = listOf("UCUPSELL" to "Liked Hop")
+        source.followedChannels["UCUPSELL"] = listOf("UCDEEP" to "Second Hop")
+        engine.setLike(liked)
+
+        val feed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
+
+        assertEquals(
+            setOf("subOnly", "likedMore", "likedHop"),
+            feed.map { it.id }.toSet()
+        )
+        assertFalse(source.fetchedChannels.contains("UCDEEP"))
+        assertTrue(source.followedChannelCalls.contains("UCLIKE"))
+        assertFalse(source.followedChannelCalls.contains("UCUPSELL"))
+        assertTrue(source.fetchLimits.getValue("UCLIKE") > source.fetchLimits.getValue("UC1"))
+    }
+
+    @Test
+    fun likedAndDislikedIdsAreHardExclusions() = runBlocking {
+        val liked = clip("liked", "UC1")
+        val disliked = clip("disliked", "UC1")
+        val fresh = clip("fresh", "UC1")
+        source.channelShorts["UC1"] = listOf(liked, disliked, fresh)
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UC1", "Subscribed One"))
+
+        val feed = fetch(
+            settings = UserSettings(
+                likedShortIds = setOf(liked.id),
+                dislikedShortIds = setOf(disliked.id)
             )
         )
 
-        val firstFeed = engine.fetchNextShorts(
-            existingIds = emptySet(),
-            lastChannelId = null,
-            count = 8,
-            settings = UserSettings(),
-            visitorData = null
-        )
-        assertEquals(listOf("sub1"), firstFeed.map { it.id })
-
-        // A different-niche Short must not be served right after the Harry Potter Short, even
-        // though the creators differ. The topic guard keeps the feed out of single-niche loops.
-        val nextFeed = engine.rankUnshown(
-            items = listOf(
-                ShortItem(
-                    id = "hp2",
-                    title = "Harry Potter and the Knight",
-                    channelTitle = "HP Other",
-                    channelId = "UCHP2",
-                    isShortForm = true,
-                    durationSeconds = 20
-                ),
-                ShortItem(
-                    id = "car1",
-                    title = "Car flipping in the snow",
-                    channelTitle = "Car Ch",
-                    channelId = "UCCAR",
-                    isShortForm = true,
-                    durationSeconds = 20
-                )
-            ),
-            settings = UserSettings(),
-            firstChannelId = null
-        )
-
-        assertEquals(listOf("car1", "hp2"), nextFeed.map { it.id })
+        assertEquals(listOf("fresh"), feed.map { it.id })
     }
 
     @Test
-    fun discoversUnsubscribedChannelAndFetchesItsShortsTab() = runBlocking {
-        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCSUB", "Subscribed Channel"))
-        val subscribedShort = ShortItem(
-            id = "sub1",
-            title = "Fresh from subscription",
-            channelId = "UCSUB",
-            channelTitle = "Subscribed Channel",
-            isShortForm = true
+    fun blockedChannelIsExcludedFromDirectAndOneHopSources() = runBlocking {
+        subscriptionDao.subscriptions = listOf(
+            SubscriptionEntity("UC1", "Subscribed One"),
+            SubscriptionEntity("UCBLOCKED", "Blocked")
         )
-        val relatedShort = ShortItem(
-            id = "rel1",
-            title = "Related creator clip",
-            channelId = "UCDISC",
-            channelTitle = "Discovered Channel",
-            isShortForm = true
-        )
-        val discoveredShort = ShortItem(
-            id = "disc1",
-            title = "Discovered channel short",
-            channelId = "UCDISC",
-            channelTitle = "Discovered Channel",
-            isShortForm = true
-        )
-        source.channelShorts["UCSUB"] = listOf(subscribedShort)
-        source.channelShorts["UCDISC"] = listOf(discoveredShort)
-        source.relatedBySeed["sub1"] = listOf(relatedShort)
+        val liked = clip("liked", "UC1")
+        engine.setLike(liked)
+        source.followedChannels["UC1"] = listOf("UCHOPBLOCKED" to "Blocked Hop")
+        source.channelShorts["UC1"] = listOf(clip("ok", "UC1"))
+        source.channelShorts["UCBLOCKED"] = listOf(clip("badDirect", "UCBLOCKED"))
+        source.channelShorts["UCHOPBLOCKED"] = listOf(clip("badHop", "UCHOPBLOCKED"))
 
-        val feed = engine.fetchNextShorts(
-            existingIds = emptySet(),
-            lastChannelId = null,
-            count = 10,
-            settings = UserSettings(),
-            visitorData = null
+        val feed = fetch(
+            settings = UserSettings(
+                likedShortIds = setOf(liked.id),
+                blockedShortChannelIds = setOf("UCBLOCKED", "UCHOPBLOCKED")
+            )
         )
 
-        assertTrue(source.fetchedChannels.contains("UCDISC"))
-        assertTrue(feed.any { it.id == "disc1" })
-        assertTrue(feed.any { it.channelId == "UCDISC" })
-        assertTrue(source.searchedQueries.isEmpty()) // no generic search needed
+        assertEquals(listOf("ok"), feed.map { it.id })
+        assertFalse(source.fetchedChannels.contains("UCBLOCKED"))
+        assertFalse(source.fetchedChannels.contains("UCHOPBLOCKED"))
     }
 
     @Test
-    fun discoveryWorksWithoutAnySubscriptions() = runBlocking {
-        val seed = ShortItem(
-            id = "seed1",
-            title = "Liked clip",
-            channelId = "UCSEED",
-            channelTitle = "Seed Creator"
-        )
-        val related = ShortItem(
-            id = "rel2",
-            title = "Another creator clip",
-            channelId = "UCONLY",
-            channelTitle = "Unsubscribed Creator",
-            isShortForm = true
-        )
-        val unsubscribedShort = ShortItem(
-            id = "only1",
-            title = "Unsubscribed channel short",
-            channelId = "UCONLY",
-            channelTitle = "Unsubscribed Creator",
-            isShortForm = true
-        )
-        source.relatedBySeed["seed1"] = listOf(related)
-        source.channelShorts["UCONLY"] = listOf(unsubscribedShort)
+    fun repeatCooldownStillApplies() = runBlocking {
+        val fresh = clip("fresh", "UC1")
+        val seen = clip("seen", "UC1")
+        source.channelShorts["UC1"] = listOf(fresh, seen)
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UC1", "Subscribed One"))
 
-        engine.setLike(seed)
-        engine.seedRelated(seed, UserSettings(), null)
-
-        val feed = engine.fetchNextShorts(
-            existingIds = emptySet(),
-            lastChannelId = null,
-            count = 10,
-            settings = UserSettings(),
-            visitorData = null
+        val feed = fetch(
+            settings = UserSettings(
+                repeatCooldown = ShortRepeatCooldown.NEVER,
+                seenShortsTimestamps = mapOf(seen.id to System.currentTimeMillis())
+            )
         )
 
-        assertTrue(subscriptionDao.subscriptions.isEmpty())
-        assertTrue(source.fetchedChannels.contains("UCONLY"))
-        assertTrue(feed.any { it.id == "only1" })
+        assertEquals(listOf("fresh"), feed.map { it.id })
+    }
+
+    @Test
+    fun twoDislikesStoreCreatorForChannelBlock() = runBlocking {
+        val first = clip("bad1", "UCBAD", "Bad clip one")
+        val second = clip("bad2", "UCBAD", "Bad clip two")
+
+        engine.setDislike(first)
+        engine.setDislike(second)
+
+        val stored = dao.getAllFeedback()
+        assertEquals(2, stored.size)
+        assertTrue(stored.all { it.feedbackType == "DISLIKE" && it.channelId == "UCBAD" })
+    }
+
+    @Test
+    fun twoDislikesWithoutLikeBlockTheWholeChannel() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCBAD", "Bad Channel"))
+        source.channelShorts["UCBAD"] = listOf(clip("fresh", "UCBAD"))
+        engine.setDislike(clip("bad1", "UCBAD", "Bad clip one"))
+        engine.setDislike(clip("bad2", "UCBAD", "Bad clip two"))
+
+        val feed = fetch()
+
+        assertTrue(feed.isEmpty())
+        assertFalse(source.fetchedChannels.contains("UCBAD"))
+    }
+
+    @Test
+    fun oneLikeKeepsChannelInScopeAfterTwoDislikes() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCBAD", "Bad Channel"))
+        val liked = clip("liked", "UCBAD", "Good clip")
+        source.channelShorts["UCBAD"] = listOf(clip("fresh", "UCBAD"), liked)
+        engine.setDislike(clip("bad1", "UCBAD", "Bad clip one"))
+        engine.setDislike(clip("bad2", "UCBAD", "Bad clip two"))
+        engine.setLike(liked)
+
+        val feed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
+
+        assertEquals(listOf("fresh"), feed.map { it.id })
+        assertTrue(source.fetchedChannels.contains("UCBAD"))
+        assertTrue(source.fetchLimits.getValue("UCBAD") > 16)
+    }
+
+    @Test
+    fun resolvedChannelBackfillsFeedbackCreator() = runBlocking {
+        val disliked = clip("unknownCreator", "", "Bad clip")
+
+        engine.setDislike(disliked)
+        engine.noteResolvedChannel(disliked.id, "UCFOUND", "Found Creator")
+
+        assertEquals("UCFOUND", dao.getFeedback(disliked.id)?.channelId)
+        assertEquals("Found Creator", dao.getFeedback(disliked.id)?.channelName)
+    }
+
+    @Test
+    fun feedAlternatesCreatorsInsteadOfDrainingOneChannel() = runBlocking {
+        subscriptionDao.subscriptions = listOf(
+            SubscriptionEntity("UC1", "Subscribed One"),
+            SubscriptionEntity("UC2", "Subscribed Two")
+        )
+        source.channelShorts["UC1"] = listOf(clip("a1", "UC1"), clip("a2", "UC1"))
+        source.channelShorts["UC2"] = listOf(clip("b1", "UC2"), clip("b2", "UC2"))
+
+        val feed = fetch()
+
+        assertEquals(listOf("a1", "b1", "a2", "b2"), feed.map { it.id })
     }
 }

@@ -1,7 +1,9 @@
 package io.tehred5pade.frontporch.data.innertube
 
+import android.util.Log
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.model.ShortsCategory
+import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.Dispatchers
@@ -15,6 +17,16 @@ import org.json.JSONObject
 
 private const val ANTI_SLOP_OPERATORS =
     """-ai -sora -kling -midjourney -runway -veo -luma -"ai generated" -"ai art" -"ai video" -prank -fake"""
+
+private const val LOGCAT_TAG = "FRONTPORCH_SHORTS"
+
+private const val WEB_USER_AGENT =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+private const val WEB_CLIENT_VERSION = "2.20261101.00.00"
+
+/** InnerTube tab selector for a channel's Shorts grid; the VLUUSH playlist browse ID is gone. */
+private const val CHANNEL_SHORTS_TAB_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
 
 data class DatedShortItem(
     val item: ShortItem,
@@ -33,13 +45,18 @@ class InnerTubeShortsService(
     private val androidUserAgent =
         "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip"
 
+    private val searchRepository by lazy { YouTubeSearchRepository(okHttpClient) }
+
+    override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> =
+        searchRepository.fetchChannelsFollowedBy(channelId).map { it.id to it.title }
+
     override suspend fun searchShortsByQuery(
         query: String,
         visitorData: String?,
         paramsOverride: String?,
         preferredAudioLanguage: String
     ): Result<List<ShortItem>> = withContext(Dispatchers.IO) {
-        runCatching {
+        val direct = runCatching {
             val cleanQuery = "$query $ANTI_SLOP_OPERATORS"
             val hlCode = if (preferredAudioLanguage.isNotBlank() && !preferredAudioLanguage.equals("auto", ignoreCase = true)) {
                 preferredAudioLanguage.lowercase()
@@ -85,12 +102,11 @@ class InnerTubeShortsService(
             // 1. Recursive JSON scan for both reelWatchEndpoint AND watchEndpoint
             extractShortsFromJson(JSONObject(rawJson), results, seenIds)
 
-            // 2. Regex fallback matching both watchEndpoint and reelWatchEndpoint videoIds
+            // 2. Regex fallback matching reelWatchEndpoint videoIds
             if (results.isEmpty()) {
-                val endpointRegex = Regex(""""(reelWatchEndpoint|watchEndpoint)"\s*:\s*\{\s*"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
+                val endpointRegex = Regex(""""reelWatchEndpoint"\s*:\s*\{\s*"videoId"\s*:\s*"([a-zA-Z0-9_-]{11})"""")
                 endpointRegex.findAll(rawJson).forEach { match ->
-                    val endpointName = match.groupValues[1]
-                    val id = match.groupValues[2]
+                    val id = match.groupValues[1]
                     if (seenIds.add(id)) {
                         val title = query.removeSuffix(" #shorts")
                         if (!SlopAndClickbaitFilter.isSlopOrClickbait(title)) {
@@ -98,7 +114,7 @@ class InnerTubeShortsService(
                                 ShortItem(
                                     id = id,
                                     title = title,
-                                    isShortForm = endpointName == "reelWatchEndpoint"
+                                    isShortForm = true
                                 )
                             )
                         }
@@ -113,6 +129,14 @@ class InnerTubeShortsService(
 
             results
         }
+        val directResults = direct.getOrNull()
+        if (!directResults.isNullOrEmpty()) return@withContext Result.success(directResults)
+
+        // Direct search is bot-gated on many networks. A public Invidious instance can still
+        // supply candidate Shorts, and the feed's normal filters still reject feedback/blocked
+        // items before anything reaches the pager.
+        val proxied = searchShortsForFeedViaInvidious(okHttpClient, query, preferredAudioLanguage)
+        if (proxied.isNotEmpty()) Result.success(proxied) else direct
     }
 
     override suspend fun fetchReelSequence(
@@ -169,46 +193,55 @@ class InnerTubeShortsService(
     }
 
     /**
-     * Fetches a channel's Shorts via the InnerTube browse API using its VLUUSH playlist.
-     * The old RSS endpoint is deprecated and often returns an empty feed, which made
-     * subscribed channels silently disappear from the mixed Shorts feed.
+     * Reads the channel's actual Shorts tab. The old `VLUUSH...` playlist ID now returns
+     * "The playlist does not exist", so this browses the channel with YouTube's Shorts-tab
+     * selector and parses the `shortsLockupViewModel` grid items. One continuation page is
+     * followed when the caller asks for more than the first page contains.
      */
     override suspend fun fetchChannelShorts(
         channelId: String,
-        channelName: String
+        channelName: String,
+        limit: Int
     ): List<DatedShortItem> = withContext(Dispatchers.IO) {
         runCatching {
-            if (!channelId.startsWith("UC")) return@runCatching emptyList<DatedShortItem>()
-
-            val clientObj = JSONObject().apply {
-                put("clientName", "ANDROID")
-                put("clientVersion", "20.10.38")
-                put("androidSdkVersion", 35)
-                put("hl", "en")
-                put("gl", "US")
+            if (!channelId.startsWith("UC") || limit <= 0) {
+                return@runCatching emptyList<DatedShortItem>()
             }
-            val payloadObj = JSONObject().apply {
-                put("browseId", "VLUUSH" + channelId.removePrefix("UC"))
-                put("context", JSONObject().put("client", clientObj))
-            }
-
-            val request = Request.Builder()
-                .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
-                .header("User-Agent", androidUserAgent)
-                .header("X-YouTube-Client-Name", "3")
-                .header("X-YouTube-Client-Version", "20.10.38")
-                .post(payloadObj.toString().toRequestBody("application/json".toMediaType()))
-                .build()
-
-            val rawJson = okHttpClient.newCall(request).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching emptyList<DatedShortItem>()
-                resp.body?.string().orEmpty()
-            }
-            if (rawJson.isBlank()) return@runCatching emptyList<DatedShortItem>()
 
             val shorts = mutableListOf<ShortItem>()
             val seen = mutableSetOf<String>()
-            collectChannelShorts(JSONObject(rawJson), channelId, channelName, shorts, seen, 40)
+
+            fun collect(rawJson: String) {
+                if (rawJson.isBlank() || shorts.size >= limit) return
+                collectChannelShorts(
+                    JSONObject(rawJson), channelId, channelName, shorts, seen, limit
+                )
+            }
+
+            val (firstJson, firstCode) = browseChannelShorts(channelId, continuation = null)
+            if (firstCode != 200) {
+                Log.w(
+                    LOGCAT_TAG,
+                    "channel shorts HTTP $firstCode for $channelId: ${firstJson.take(120)}"
+                )
+            }
+            collect(firstJson)
+
+            if (shorts.size < limit && firstJson.isNotBlank()) {
+                val continuation = findBrowseContinuation(JSONObject(firstJson))
+                if (continuation != null) {
+                    val (nextJson, nextCode) = browseChannelShorts(channelId, continuation)
+                    if (nextCode != 200) {
+                        Log.w(LOGCAT_TAG, "channel shorts continuation HTTP $nextCode for $channelId")
+                    }
+                    collect(nextJson)
+                }
+            }
+
+            Log.d(
+                LOGCAT_TAG,
+                "channel shorts $channelId HTTP=$firstCode parsed=${shorts.size} limit=$limit"
+            )
 
             val dateFormat = java.text.SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss'Z'", java.util.Locale.US)
             dateFormat.timeZone = java.util.TimeZone.getTimeZone("UTC")
@@ -216,12 +249,67 @@ class InnerTubeShortsService(
             shorts.mapIndexed { index, item ->
                 DatedShortItem(
                     item = item,
-                    // Playlists are newest-first; synthesize descending timestamps so the
+                    // The Shorts grid is newest-first; synthesize descending timestamps so the
                     // caller's publishedIso sort preserves YouTube's ordering.
                     publishedIso = dateFormat.format(java.util.Date(now - index * 60_000L))
                 )
             }
-        }.getOrDefault(emptyList())
+        }.getOrElse { error ->
+            Log.w(LOGCAT_TAG, "channel shorts failed for $channelId: ${error.message}")
+            emptyList()
+        }
+    }
+
+    private fun browseChannelShorts(channelId: String, continuation: String?): Pair<String, Int> {
+        val clientObj = JSONObject().apply {
+            put("clientName", "WEB")
+            put("clientVersion", WEB_CLIENT_VERSION)
+            put("hl", "en")
+            put("gl", "US")
+        }
+        val payloadObj = JSONObject().apply {
+            if (continuation == null) {
+                put("browseId", channelId)
+                put("params", CHANNEL_SHORTS_TAB_PARAMS)
+            } else {
+                put("continuation", continuation)
+            }
+            put("context", JSONObject().put("client", clientObj))
+        }
+
+        val request = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
+            .header("User-Agent", WEB_USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .post(payloadObj.toString().toRequestBody("application/json".toMediaType()))
+            .build()
+
+        return okHttpClient.newCall(request).execute().use { resp ->
+            resp.body?.string().orEmpty() to resp.code
+        }
+    }
+
+    private fun findBrowseContinuation(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                val token = node.optJSONObject("continuationItemRenderer")
+                    ?.optJSONObject("continuationEndpoint")
+                    ?.optString("token")
+                    .takeUnless { it.isNullOrBlank() }
+                if (!token.isNullOrBlank()) return token
+
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findBrowseContinuation(node.get(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findBrowseContinuation(node.get(i))?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     private fun collectChannelShorts(
@@ -235,6 +323,26 @@ class InnerTubeShortsService(
         if (out.size >= limit) return
         when (node) {
             is JSONObject -> {
+                val lockup = node.optJSONObject("shortsLockupViewModel")
+                if (lockup != null) {
+                    val videoId = lockup.optJSONObject("onTap")
+                        ?.optJSONObject("innertubeCommand")
+                        ?.optJSONObject("reelWatchEndpoint")
+                        ?.optString("videoId")
+                        .orEmpty()
+                    val title = lockup.optJSONObject("overlayMetadata")
+                        ?.optJSONObject("primaryText")
+                        ?.optString("content")
+                        .takeUnless { it.isNullOrBlank() }
+                        ?: lockup.optString("accessibilityText")
+                            .substringBefore(", ")
+                            .takeUnless { it.isBlank() }
+                        ?: "Short"
+                    if (videoId.length == 11 && seen.add(videoId)) {
+                        addChannelShort(videoId, title, 0, channelId, channelName, out)
+                    }
+                }
+
                 val renderer = node.optJSONObject("playlistVideoRenderer")
                     ?: node.optJSONObject("videoRenderer")
                     ?: node.optJSONObject("gridVideoRenderer")
@@ -248,22 +356,17 @@ class InnerTubeShortsService(
                             .takeUnless { it.isNullOrBlank() }
                             ?: renderer.optJSONObject("title")?.optString("simpleText")
                             ?: "Short"
-                        if (!SlopAndClickbaitFilter.isSlopOrClickbait(title, channelName)) {
-                            out.add(
-                                ShortItem(
-                                    id = videoId,
-                                    title = title,
-                                    channelTitle = channelName,
-                                    channelId = channelId,
-                                    durationSeconds = parseDurationSeconds(renderer),
-                                    // This endpoint is the channel's Shorts tab, so every item
-                                    // is short-form by definition even without a length badge.
-                                    isShortForm = true
-                                )
-                            )
-                        }
+                        addChannelShort(
+                            videoId,
+                            title,
+                            parseDurationSeconds(renderer),
+                            channelId,
+                            channelName,
+                            out
+                        )
                     }
                 }
+
                 val keys = node.keys()
                 while (keys.hasNext() && out.size < limit) {
                     collectChannelShorts(node.get(keys.next()), channelId, channelName, out, seen, limit)
@@ -276,6 +379,28 @@ class InnerTubeShortsService(
                 }
             }
         }
+    }
+
+    private fun addChannelShort(
+        videoId: String,
+        title: String,
+        durationSeconds: Int,
+        channelId: String,
+        channelName: String,
+        out: MutableList<ShortItem>
+    ) {
+        if (SlopAndClickbaitFilter.isSlopOrClickbait(title, channelName)) return
+        out.add(
+            ShortItem(
+                id = videoId,
+                title = title,
+                channelTitle = channelName,
+                channelId = channelId,
+                durationSeconds = durationSeconds,
+                // Everything on a channel's Shorts tab is short-form even without a length badge.
+                isShortForm = true
+            )
+        )
     }
 
     suspend fun fetchSimilarChannelShorts(
@@ -324,12 +449,11 @@ class InnerTubeShortsService(
     ) {
         when (node) {
             is JSONObject -> {
-                val reelEndpoint = node.optJSONObject("reelWatchEndpoint")
-                val endpoint = reelEndpoint ?: node.optJSONObject("watchEndpoint")
+                val endpoint = node.optJSONObject("reelWatchEndpoint")
 
                 if (endpoint != null) {
-                    val videoId = endpoint.optString("videoId")
-                    if (videoId != null && videoId.length == 11 && seenIds.add(videoId)) {
+                    val videoId = endpoint.optString("videoId").takeIf { it.length == 11 }.orEmpty()
+                    if (videoId.length == 11 && seenIds.add(videoId)) {
                         val title = node.optJSONObject("headline")?.optString("simpleText")
                             ?: node.optJSONObject("title")?.optJSONArray("runs")?.optJSONObject(0)?.optString("text")
                             ?: node.optJSONObject("title")?.optString("simpleText")
@@ -358,7 +482,7 @@ class InnerTubeShortsService(
                                     channelTitle = channelName.ifBlank { "YouTube Creator" },
                                     channelId = channelId,
                                     durationSeconds = parseDurationSeconds(node),
-                                    isShortForm = reelEndpoint != null
+                                    isShortForm = true
                                 )
                             )
                         }

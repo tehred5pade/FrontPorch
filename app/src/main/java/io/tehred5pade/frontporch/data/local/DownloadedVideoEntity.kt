@@ -40,6 +40,9 @@ interface DownloadedVideoDao {
     @Query("DELETE FROM downloaded_videos WHERE videoId = :videoId")
     suspend fun deleteById(videoId: String)
 
+    @Query("SELECT * FROM downloaded_videos WHERE videoId = :videoId")
+    suspend fun getDownloadedVideo(videoId: String): DownloadedVideoEntity?
+
     @Query("UPDATE downloaded_videos SET isWatched = :watched WHERE videoId = :videoId")
     suspend fun setWatched(videoId: String, watched: Boolean = true)
 }

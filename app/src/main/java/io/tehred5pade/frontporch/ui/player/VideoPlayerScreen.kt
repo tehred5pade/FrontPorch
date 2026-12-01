@@ -25,7 +25,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -87,6 +86,8 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
+import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
+import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -124,6 +125,9 @@ fun VideoPlayerScreen(
     fallbackChannel: String? = null,
     embeddedMode: Boolean = false,
     showExpandedControls: Boolean = true,
+    // Separate from showExpandedControls so the controls can fade out during the
+    // collapse drag instead of being unmounted abruptly at a threshold.
+    controlsVisible: Boolean = true,
     hasPreviousVideo: Boolean = false,
     hasNextVideo: Boolean = false,
     onPreviousVideo: () -> Unit = {},
@@ -133,7 +137,7 @@ fun VideoPlayerScreen(
     playerGesturesEnabled: Boolean = true,
     isControlsVisible: Boolean = false,
     onPullDown: ((Float) -> Unit)? = null,
-    onPullDownEnd: (() -> Unit)? = null
+    onPullDownEnd: ((Float) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -186,6 +190,9 @@ fun VideoPlayerScreen(
 
     KeepScreenOnEffect(keepScreenOn = isPlaying)
     var isScrubbing by remember(videoId) { mutableStateOf(false) }
+    // Swipe-to-seek in PlayerGestureOverlay. Kept separate from isScrubbing so the
+    // controls bar does not snap to the slider's stale scrubFraction.
+    var isGestureScrubbing by remember(videoId) { mutableStateOf(false) }
     var scrubFraction by remember(videoId) { mutableFloatStateOf(0f) }
     var webViewRef by remember(videoId) { mutableStateOf<BackgroundWebView?>(null) }
     var showControls by remember(videoId) { mutableStateOf(true) }
@@ -203,9 +210,10 @@ fun VideoPlayerScreen(
     val latestActiveCaptions = rememberUpdatedState(activeCaptions)
     val latestFallbackVttText = rememberUpdatedState(fallbackVttText)
 
-    // Auto-hide controls 3 seconds after playing
-    LaunchedEffect(showControls, isPlaying) {
-        if (showControls && isPlaying) {
+    // Button overlays time out after 3 seconds and hand control back to the gesture
+    // layer (when the user has gestures enabled in Settings).
+    LaunchedEffect(showControls, isScrubbing) {
+        if (showControls && !isScrubbing) {
             delay(3000L)
             showControls = false
         }
@@ -402,13 +410,13 @@ fun VideoPlayerScreen(
                 if (duration > 0L) {
                     videoDurationMs = duration
                     snapshot.durMs = duration
-                    if (!isScrubbing) {
+                    if (!isScrubbing && !isGestureScrubbing) {
                         watchedPositionMs = exoPlayer.currentPosition.coerceIn(0L, duration)
                         snapshot.posMs = watchedPositionMs
                     }
                 } else {
                     videoDurationMs = 0L
-                    if (!isScrubbing) {
+                    if (!isScrubbing && !isGestureScrubbing) {
                         watchedPositionMs = exoPlayer.currentPosition.coerceAtLeast(0L)
                         snapshot.posMs = watchedPositionMs
                     }
@@ -750,7 +758,7 @@ fun VideoPlayerScreen(
 
                     if (seekVerified) {
                         snapshot.canSave = true
-                        if (!isScrubbing) {
+                        if (!isScrubbing && !isGestureScrubbing) {
                             watchedPositionMs = posMs
                             snapshot.posMs = posMs
                         }
@@ -785,7 +793,10 @@ fun VideoPlayerScreen(
     }
 
     LaunchedEffect(videoId, localVideoPath) {
-        if (!localVideoPath.isNullOrBlank()) {
+        // A restored database can point at a media file that no longer exists (Auto Backup
+        // skips the large videos). Treat that like a normal online video rather than handing
+        // ExoPlayer a dead path and leaving a black surface.
+        if (!localVideoPath.isNullOrBlank() && isDownloadedMediaAvailable(localVideoPath)) {
             isLoading = false
             val t = fallbackTitle.orEmpty()
             val c = fallbackChannel.orEmpty()
@@ -880,9 +891,22 @@ fun VideoPlayerScreen(
         onDispose { }
     }
 
+    // Shared by the surface layer (hidden progress bar) and the foreground controls.
+    val durationSeconds = videoDurationMs / 1000L
+    val sliderValue = if (isScrubbing) {
+        scrubFraction
+    } else if (durationSeconds > 0L) {
+        (watchedPositionMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
     val playerContent: @Composable () -> Unit = {
         PlayerGestureOverlay(
-            gesturesEnabled = playerGesturesEnabled,
+            // Button overlays and gesture controls are mutually exclusive; the only
+            // gesture that survives while the overlays are up is the pull-down.
+            gesturesEnabled = playerGesturesEnabled && !showControls,
+            pullDownEnabled = playerGesturesEnabled,
             isPlaying = localIsPlaying,
             isControlsVisible = showControls,
             videoId = videoId,
@@ -891,15 +915,19 @@ fun VideoPlayerScreen(
             onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
             onSeekRelative = { deltaMs -> seekRelativeSeconds(deltaMs / 1000L) },
             onSeekToMs = { targetMs -> jumpToSeconds((targetMs / 1000L).toFloat()) },
-            onSingleTap = { showControls = !showControls },
+            // Tapping only opens the overlays; once they are up, a tap does nothing so
+            // the 3-second timeout can hand control back to the gesture layer.
+            onSingleTap = { if (!showControls && showExpandedControls) showControls = true },
             onPullDown = onPullDown,
             onPullDownEnd = onPullDownEnd,
+            onScrubStart = { isGestureScrubbing = true },
+            onScrubEnd = { isGestureScrubbing = false },
             modifier = (if (isLandscape) {
                 Modifier.fillMaxSize()
             } else {
                 Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-            }).background(Color.Black)
-        ) {
+            }).background(Color.Black),
+            content = {
             key(videoId) {
                 if (useFallbackPlayer) {
                     DisposableEffect(videoId) {
@@ -1067,19 +1095,24 @@ fun VideoPlayerScreen(
                 )
             }
 
-            // Custom Scrubbable Player Controls Bar Overlay
-            val durationSeconds = videoDurationMs / 1000L
-            val displayedSeconds = if (isScrubbing && durationSeconds > 0L) {
-                (scrubFraction * durationSeconds).toLong()
-            } else {
-                watchedPositionMs / 1000L
-            }
-            val sliderValue = if (isScrubbing) {
-                scrubFraction
-            } else if (durationSeconds > 0L) {
-                (watchedPositionMs.toFloat() / videoDurationMs.toFloat()).coerceIn(0f, 1f)
-            } else {
-                0f
+            // Embedded (draggable) players have nowhere else to print the error, so show it
+            // over the black surface instead of leaving an unexplained blank video.
+            errorMessage?.let { message ->
+                if (!isLoading) {
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.78f))
+                    ) {
+                        Text(
+                            text = message,
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.padding(24.dp)
+                        )
+                    }
+                }
             }
 
             // Optional floating pill notification when a segment is skipped
@@ -1103,13 +1136,22 @@ fun VideoPlayerScreen(
 
 
 
-            if (!showControls && durationSeconds > 0L && showExpandedControls) {
+            if (!showControls && durationSeconds > 0L && showExpandedControls && controlsVisible) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .height(3.dp)
                 ) {
+                    ThemedProgressBar(
+                        progress = sliderValue,
+                        isPlaying = isPlaying,
+                        height = 3.dp,
+                        activeColor = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                        enableGyro = true,
+                        modifier = Modifier.fillMaxSize()
+                    )
                     if (sponsorBlockEnabled && durationSeconds > 0L && activeSegments.isNotEmpty()) {
                         Canvas(modifier = Modifier.fillMaxSize()) {
                             val totalSec = durationSeconds.toFloat()
@@ -1120,25 +1162,22 @@ fun VideoPlayerScreen(
                                 val widthPx = ((endFrac - startFrac) * size.width).coerceAtLeast(2.dp.toPx())
 
                                 drawRect(
-                                    color = seg.category.badgeColor,
+                                    color = seg.category.badgeColor.copy(alpha = 0.65f),
                                     topLeft = Offset(leftPx, 0f),
                                     size = Size(widthPx, size.height)
                                 )
                             }
                         }
                     }
-                    LinearProgressIndicator(
-                        progress = { sliderValue },
-                        modifier = Modifier.fillMaxSize(),
-                        color = Color(0xFFE53935),
-                        trackColor = Color.White.copy(alpha = 0.2f)
-                    )
                 }
             }
-
+        },
+        // Buttons and the scrubber must sit above the gesture layer; taps on the video
+        // surface itself fall through to the gesture layer so they can reveal these.
+        foregroundContent = {
             if (showExpandedControls) {
                 VideoPlayerControlsOverlay(
-                    visible = showControls,
+                    visible = showControls && controlsVisible,
                     isPlaying = isPlaying,
                     currentSeconds = watchedPositionMs / 1000L,
                     durationSeconds = durationSeconds,
@@ -1196,8 +1235,8 @@ fun VideoPlayerScreen(
                     modifier = Modifier.fillMaxSize()
                 )
             }
-
-        }
+            }
+        )
     }
 
     if (embeddedMode) {

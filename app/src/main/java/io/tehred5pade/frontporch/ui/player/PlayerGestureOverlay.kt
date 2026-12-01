@@ -10,9 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
-import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -48,13 +46,16 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
@@ -86,6 +87,9 @@ private fun formatAbsoluteTime(ms: Long): String {
 @Composable
 fun PlayerGestureOverlay(
     gesturesEnabled: Boolean,
+    // Allows the centre-column pull-down to keep working while the button overlays are
+    // visible (gesture controls are temporarily disabled in that mode).
+    pullDownEnabled: Boolean = false,
     isPlaying: Boolean,
     isControlsVisible: Boolean = false,
     videoId: String? = null,
@@ -97,27 +101,59 @@ fun PlayerGestureOverlay(
     onSeekToMs: ((Long) -> Unit)? = null,
     onSingleTap: () -> Unit,
     onPullDown: ((dragAmountY: Float) -> Unit)? = null,
-    onPullDownEnd: (() -> Unit)? = null,
+    onPullDownEnd: ((velocityY: Float) -> Unit)? = null,
+    onScrubStart: (() -> Unit)? = null,
+    onScrubEnd: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
-    content: @Composable BoxScope.() -> Unit = {}
+    // The video surface goes in content(); interactive controls that must sit above
+    // the gesture detector go in foregroundContent(). Keeping the detector between
+    // the two is what lets taps reach the buttons without being swallowed by the
+    // video surface (WebView/PlayerView), while empty areas still fall through to
+    // the gesture layer.
+    content: @Composable BoxScope.() -> Unit = {},
+    foregroundContent: @Composable BoxScope.() -> Unit = {}
 ) {
     val context = LocalContext.current
     val density = LocalDensity.current
     val scope = rememberCoroutineScope()
+
+    // Gesture state must not restart the pointer-input coroutine, so read all
+    // changing values through rememberUpdatedState instead of using them as keys.
+    val latestGesturesEnabled by rememberUpdatedState(gesturesEnabled)
+    val latestCurrentPositionMs by rememberUpdatedState(currentPositionMs)
+    val latestDurationMs by rememberUpdatedState(durationMs)
+    val latestOnTogglePlayPause by rememberUpdatedState(onTogglePlayPause)
+    val latestOnSeekRelative by rememberUpdatedState(onSeekRelative)
+    val latestOnSeekToMs by rememberUpdatedState(onSeekToMs)
+    val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnPullDown by rememberUpdatedState(onPullDown)
+    val latestOnPullDownEnd by rememberUpdatedState(onPullDownEnd)
+    val latestOnScrubStart by rememberUpdatedState(onScrubStart)
+    val latestOnScrubEnd by rememberUpdatedState(onScrubEnd)
 
     var activeIndicator by remember { mutableStateOf(IndicatorType.NONE) }
     var indicatorValue by remember { mutableFloatStateOf(0f) }
     var seekPreviewDiffMs by remember { mutableLongStateOf(0L) }
     var seekPreviewTargetMs by remember { mutableLongStateOf(0L) }
     var dismissJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    var scrubTimeoutJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
+    val gestureCoords = remember { LayoutCoordinatesRef() }
 
-    fun showIndicator(type: IndicatorType, value: Float = 0f) {
+    fun showIndicator(
+        type: IndicatorType,
+        value: Float = 0f,
+        autoDismissMs: Long? = null
+    ) {
         activeIndicator = type
         indicatorValue = value
         dismissJob?.cancel()
-        dismissJob = scope.launch {
-            delay(1000L)
-            activeIndicator = IndicatorType.NONE
+        dismissJob = if (autoDismissMs != null) {
+            scope.launch {
+                delay(autoDismissMs)
+                if (activeIndicator == type) activeIndicator = IndicatorType.NONE
+            }
+        } else {
+            null
         }
     }
 
@@ -128,8 +164,6 @@ fun PlayerGestureOverlay(
     val activity = context as? Activity
     val brightnessAdjusted = remember { mutableStateOf(false) }
 
-    // A swipe only overrides this Activity window. Once the player leaves composition,
-    // hand brightness back to the system so other screens are not stuck at the video level.
     DisposableEffect(Unit) {
         onDispose {
             if (brightnessAdjusted.value) {
@@ -146,179 +180,288 @@ fun PlayerGestureOverlay(
     }
 
     val pixelsPerPercent = with(density) { 4.5f.dp.toPx() }
-    val pixelsPerSecond = with(density) { 15f.dp.toPx() }
+
+    var lastTapTime by remember { mutableLongStateOf(0L) }
+    var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
 
     Box(modifier = modifier.fillMaxSize()) {
-        // 1. Underlying content
+        // 1. Underlying video surface. It must sit below the gesture detector so that
+        // taps the native player surface (WebView/PlayerView) would consume still
+        // reach the detector.
         content()
 
-        // 2. Gesture overlay layer (only active when controls are hidden)
-        if (!isControlsVisible) {
-            if (gesturesEnabled) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(
-                                onTap = { onSingleTap() },
-                                onDoubleTap = { offset ->
-                                    val width = size.width.toFloat()
-                                    if (width > 0f) {
-                                        val xFrac = offset.x / width
-                                        when {
-                                            xFrac < 0.35f -> {
-                                                onSeekRelative(-10_000L)
-                                                showIndicator(IndicatorType.REWIND)
-                                            }
-                                            xFrac > 0.65f -> {
-                                                onSeekRelative(10_000L)
-                                                showIndicator(IndicatorType.FAST_FORWARD)
-                                            }
-                                            else -> {
-                                                onTogglePlayPause()
-                                                showIndicator(IndicatorType.PLAY_PAUSE)
-                                            }
-                                        }
+        // 2. Unified gesture detector layer (active whether controls are visible or hidden)
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .onGloballyPositioned { gestureCoords.value = it }
+                // Not keyed on gesturesEnabled: toggling it (controls showing/hiding)
+                // must not cancel an in-flight pull-down drag.
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downTime = System.currentTimeMillis()
+                            val downPos = down.position
+                            val screenWidth = size.width.toFloat().coerceAtLeast(1f)
+                            val screenHeight = size.height.toFloat().coerceAtLeast(1f)
+                            val xFrac = downPos.x / screenWidth
+
+                            // Check double tap timing and distance
+                            val isDoubleTap = (downTime - lastTapTime) < 320L &&
+                                    abs(downPos.x - lastTapPosition.x) < 140f &&
+                                    abs(downPos.y - lastTapPosition.y) < 140f
+
+                            if (isDoubleTap && latestGesturesEnabled) {
+                                lastTapTime = 0L
+                                when {
+                                    xFrac < 0.35f -> {
+                                        latestOnSeekRelative(-10_000L)
+                                        showIndicator(IndicatorType.REWIND, autoDismissMs = 700L)
+                                    }
+                                    xFrac > 0.65f -> {
+                                        latestOnSeekRelative(10_000L)
+                                        showIndicator(IndicatorType.FAST_FORWARD, autoDismissMs = 700L)
+                                    }
+                                    else -> {
+                                        latestOnTogglePlayPause()
+                                        showIndicator(IndicatorType.PLAY_PAUSE, autoDismissMs = 700L)
                                     }
                                 }
-                            )
-                        }
-                        .pointerInput(pixelsPerPercent) {
+                                do {
+                                    val event = awaitPointerEvent()
+                                } while (event.changes.any { it.pressed })
+                                continue
+                            }
+
+                            lastTapTime = downTime
+                            lastTapPosition = downPos
+
+                            var pointer = down
+                            var dragStarted = false
+                            var isVerticalDrag = false
+                            var isHorizontalDrag = false
+                            var accumulatedX = 0f
+                            var accumulatedY = 0f
                             var isLeftSwipe = false
                             var isRightSwipe = false
                             var isPullDown = false
                             var startPercent = 50f
-                            var accumulatedDragY = 0f
                             var maxVol = 15
+                            var baseSeekMs = latestCurrentPositionMs
+                            var scrubActive = false
+                            var lastSeekEmitAt = 0L
+                            // Smoothed vertical velocity (px/s, positive = downward) so a
+                            // quick flick can dock the player without dragging it far.
+                            var pullDownVelocity = 0f
+                            var lastMoveAt = downTime
+                            // Measure deltas in window space: the player bar is translated
+                            // and scaled during a pull-down, so local deltas would cancel
+                            // out and the drag would trail the finger.
+                            val coordsAtDown = gestureCoords.value
+                            var lastWindowPos = if (coordsAtDown != null && coordsAtDown.isAttached) {
+                                coordsAtDown.localToWindow(downPos)
+                            } else {
+                                downPos
+                            }
 
-                            detectVerticalDragGestures(
-                                onDragStart = { offset ->
-                                    val width = size.width.toFloat()
-                                    if (width > 0f) {
-                                        val xFrac = offset.x / width
-                                        isPullDown = xFrac in 0.35f..0.65f
-                                        isLeftSwipe = !isPullDown && xFrac < 0.40f
-                                        isRightSwipe = !isPullDown && xFrac > 0.60f
-                                        if (isRightSwipe) {
-                                            maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
-                                            val currVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
-                                            startPercent = (currVol.toFloat() / maxVol.toFloat()) * 100f
-                                            accumulatedDragY = 0f
-                                        }
-                                    }
-                                },
-                                onDragEnd = {
-                                    isLeftSwipe = false
-                                    isRightSwipe = false
-                                    isPullDown = false
-                                    accumulatedDragY = 0f
-                                    onPullDownEnd?.invoke()
-                                },
-                                onDragCancel = {
-                                    isLeftSwipe = false
-                                    isRightSwipe = false
-                                    isPullDown = false
-                                    accumulatedDragY = 0f
-                                    onPullDownEnd?.invoke()
-                                },
-                                onVerticalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val screenHeight = size.height.toFloat().coerceAtLeast(1f)
+                            val touchSlop = viewConfiguration.touchSlop
 
-                                    if (isPullDown) {
-                                        onPullDown?.invoke(dragAmount)
-                                    } else if (isLeftSwipe) {
-                                        val deltaFrac = -dragAmount / (screenHeight * 0.40f)
-                                        val window = activity?.window
-                                        if (window != null) {
-                                            val lp = window.attributes
-                                            val currentB = if (lp.screenBrightness < 0f) {
-                                                try {
-                                                    android.provider.Settings.System.getInt(
-                                                        context.contentResolver,
-                                                        android.provider.Settings.System.SCREEN_BRIGHTNESS
-                                                    ) / 255f
-                                                } catch (e: Exception) { 0.5f }
-                                            } else {
-                                                lp.screenBrightness
+                            fun endScrub(seekToFinal: Boolean) {
+                                if (!scrubActive) return
+                                scrubActive = false
+                                if (seekToFinal) latestOnSeekToMs?.invoke(seekPreviewTargetMs)
+                                latestOnScrubEnd?.invoke()
+                            }
+
+                            try {
+                                while (true) {
+                                    val event = awaitPointerEvent()
+                                    val change = event.changes.firstOrNull { it.id == pointer.id } ?: break
+                                    // Another handler (e.g. the mini-player bar drag) claimed
+                                    // this gesture; don't apply the same delta twice.
+                                    if (change.isConsumed) break
+                                    if (!change.pressed) {
+                                        scrubTimeoutJob?.cancel()
+                                        if (dragStarted) {
+                                            if (isHorizontalDrag) {
+                                                endScrub(seekToFinal = true)
+                                            } else if (isVerticalDrag) {
+                                                if (isRightSwipe) {
+                                                    val percentDelta = -accumulatedY / pixelsPerPercent
+                                                    val finalPercent = (startPercent + percentDelta).coerceIn(0f, 100f)
+                                                    val finalFraction = finalPercent / 100f
+                                                    val targetVol = (finalFraction * maxVol).roundToInt().coerceIn(0, maxVol)
+                                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                                }
+                                                // Only the centre-column pull-down changes the
+                                                // collapse progress; volume/brightness swipes must
+                                                // not settle it.
+                                                if (isPullDown) {
+                                                    latestOnPullDownEnd?.invoke(pullDownVelocity)
+                                                }
                                             }
-                                            val newB = (currentB + deltaFrac).coerceIn(0.01f, 1.0f)
-                                            lp.screenBrightness = newB
-                                            window.attributes = lp
-                                            brightnessAdjusted.value = true
-                                            showIndicator(IndicatorType.BRIGHTNESS, newB)
+                                            activeIndicator = IndicatorType.NONE
+                                        } else {
+                                            val thisTapTime = downTime
+                                            scope.launch {
+                                                delay(220L)
+                                                if (lastTapTime == thisTapTime) {
+                                                    latestOnSingleTap()
+                                                }
+                                            }
                                         }
-                                    } else if (isRightSwipe) {
-                                        accumulatedDragY += dragAmount // dragging up is negative
-                                        val percentDelta = -accumulatedDragY / pixelsPerPercent
-                                        val targetPercent = (startPercent + percentDelta).coerceIn(0f, 100f)
-                                        val fraction = targetPercent / 100f
-
-                                        PlaybackSessionHolder.activeExoPlayer?.volume = fraction
-                                        PlaybackSessionHolder.activeWebView?.evaluateJavascript(
-                                            "var v=document.querySelector('video'); if(v) v.volume = $fraction;",
-                                            null
-                                        )
-                                        val targetVol = (fraction * maxVol).roundToInt().coerceIn(0, maxVol)
-                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
-
-                                        showIndicator(IndicatorType.VOLUME, fraction)
-                                    }
-                                }
-                            )
-                        }
-                        .pointerInput(pixelsPerSecond) {
-                            var basePositionMs = 0L
-                            var accumulatedDragX = 0f
-
-                            detectHorizontalDragGestures(
-                                onDragStart = {
-                                    basePositionMs = currentPositionMs
-                                    accumulatedDragX = 0f
-                                    activeIndicator = IndicatorType.SEEK_PREVIEW
-                                },
-                                onDragEnd = {
-                                    activeIndicator = IndicatorType.NONE
-                                    accumulatedDragX = 0f
-                                },
-                                onDragCancel = {
-                                    activeIndicator = IndicatorType.NONE
-                                    accumulatedDragX = 0f
-                                },
-                                onHorizontalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    accumulatedDragX += dragAmount
-                                    val screenWidth = size.width.toFloat().coerceAtLeast(1f)
-                                    val dragFraction = (abs(accumulatedDragX) / screenWidth).coerceAtMost(1f)
-
-                                    val speedMultiplier = when {
-                                        dragFraction > 0.35f -> 7.0f
-                                        dragFraction > 0.15f -> 3.0f
-                                        else -> 1.0f
+                                        break
                                     }
 
-                                    val effectiveDragX = accumulatedDragX * speedMultiplier
-                                    val deltaSec = (effectiveDragX / pixelsPerSecond).toLong()
-                                    val deltaMs = deltaSec * 1000L
-                                    val targetMs = (basePositionMs + deltaMs).coerceIn(0L, durationMs.coerceAtLeast(1L))
-                                    seekPreviewDiffMs = deltaMs
-                                    seekPreviewTargetMs = targetMs
-                                    onSeekToMs?.invoke(targetMs)
-                                }
-                            )
-                        }
-                )
-            } else {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(Unit) {
-                            detectTapGestures(onTap = { onSingleTap() })
-                        }
-                )
-            }
-        }
+                                    val coordsNow = gestureCoords.value
+                                    val windowPos = if (coordsNow != null && coordsNow.isAttached) {
+                                        coordsNow.localToWindow(change.position)
+                                    } else {
+                                        change.position
+                                    }
+                                    val dragDelta = windowPos - lastWindowPos
+                                    lastWindowPos = windowPos
+                                    val nowMs = change.uptimeMillis
+                                    val dtMs = (nowMs - lastMoveAt).coerceAtLeast(1L)
+                                    lastMoveAt = nowMs
+                                    val instantVelY = dragDelta.y / dtMs * 1000f
+                                    pullDownVelocity = pullDownVelocity * 0.7f + instantVelY * 0.3f
+                                    pointer = change
 
+                                    if (!dragStarted) {
+                                        accumulatedX += dragDelta.x
+                                        accumulatedY += dragDelta.y
+                                        if (abs(accumulatedX) > touchSlop || abs(accumulatedY) > touchSlop) {
+                                            val isVertical = abs(accumulatedY) >= abs(accumulatedX)
+                                            val inCenterColumn = xFrac in 0.35f..0.65f
+                                            // While the button overlays are up, the only
+                                            // gesture left is the centre-column pull-down.
+                                            val pullDownAllowed = isVertical &&
+                                                inCenterColumn &&
+                                                latestOnPullDown != null &&
+                                                (latestGesturesEnabled || pullDownEnabled)
+
+                                            if (!latestGesturesEnabled && !pullDownAllowed) break
+
+                                            dragStarted = true
+                                            if (!isVertical) {
+                                                isHorizontalDrag = true
+                                                baseSeekMs = latestCurrentPositionMs
+                                                seekPreviewDiffMs = 0L
+                                                seekPreviewTargetMs = baseSeekMs
+                                                activeIndicator = IndicatorType.SEEK_PREVIEW
+                                                scrubTimeoutJob?.cancel()
+                                                scrubTimeoutJob = scope.launch {
+                                                    delay(5000L)
+                                                    if (activeIndicator == IndicatorType.SEEK_PREVIEW) {
+                                                        activeIndicator = IndicatorType.NONE
+                                                    }
+                                                }
+                                                scrubActive = true
+                                                latestOnScrubStart?.invoke()
+                                            } else {
+                                                isVerticalDrag = true
+                                                isPullDown = pullDownAllowed
+                                                isLeftSwipe = latestGesturesEnabled && !isPullDown && xFrac < 0.40f
+                                                isRightSwipe = latestGesturesEnabled && !isPullDown && xFrac > 0.60f
+                                                if (isRightSwipe) {
+                                                    maxVol = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                                                    val currVol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                                                    startPercent = (currVol.toFloat() / maxVol.toFloat()) * 100f
+                                                }
+                                            }
+                                        }
+                                    } else {
+                                        change.consume()
+                                        if (isHorizontalDrag) {
+                                            accumulatedX += dragDelta.x
+                                            val absX = abs(accumulatedX)
+                                            val sign = if (accumulatedX >= 0f) 1f else -1f
+                                            val quarterWidth = (screenWidth * 0.25f).coerceAtLeast(1f)
+                                            val dpMoved = absX / density.density
+
+                                            val deltaSec = if (dpMoved <= (quarterWidth / density.density)) {
+                                                // First 25% of display: progressive fine control (0.5s per dp)
+                                                dpMoved * 0.5f
+                                            } else {
+                                                // Past 25% of display: progressive fast jump rate (2.0s per dp)
+                                                val firstQSecs = (quarterWidth / density.density) * 0.5f
+                                                val remDp = dpMoved - (quarterWidth / density.density)
+                                                firstQSecs + remDp * 2.0f
+                                            }
+
+                                            val deltaMs = (sign * deltaSec * 1000L).toLong()
+                                            val maxMs = latestDurationMs.coerceAtLeast(1L)
+                                            val targetMs = (baseSeekMs + deltaMs).coerceIn(0L, maxMs)
+                                            seekPreviewDiffMs = targetMs - baseSeekMs
+                                            seekPreviewTargetMs = targetMs
+
+                                            // Throttle real seeks so the preview stays smooth and
+                                            // ExoPlayer is not re-seeked for every touch sample.
+                                            val now = System.currentTimeMillis()
+                                            if (now - lastSeekEmitAt >= 50L) {
+                                                lastSeekEmitAt = now
+                                                latestOnSeekToMs?.invoke(targetMs)
+                                            }
+                                        } else if (isVerticalDrag) {
+                                            accumulatedY += dragDelta.y
+                                            if (isPullDown) {
+                                                latestOnPullDown?.invoke(dragDelta.y)
+                                            } else if (isLeftSwipe) {
+                                                val deltaFrac = -dragDelta.y / (screenHeight * 0.40f)
+                                                val window = activity?.window
+                                                if (window != null) {
+                                                    val lp = window.attributes
+                                                    val currentB = if (lp.screenBrightness < 0f) {
+                                                        try {
+                                                            android.provider.Settings.System.getInt(
+                                                                context.contentResolver,
+                                                                android.provider.Settings.System.SCREEN_BRIGHTNESS
+                                                            ) / 255f
+                                                        } catch (_: Exception) { 0.5f }
+                                                    } else {
+                                                        lp.screenBrightness
+                                                    }
+                                                    val newB = (currentB + deltaFrac).coerceIn(0.01f, 1.0f)
+                                                    lp.screenBrightness = newB
+                                                    window.attributes = lp
+                                                    brightnessAdjusted.value = true
+                                                    showIndicator(IndicatorType.BRIGHTNESS, newB)
+                                                }
+                                            } else if (isRightSwipe) {
+                                                val percentDelta = -accumulatedY / pixelsPerPercent
+                                                val targetPercent = (startPercent + percentDelta).coerceIn(0f, 100f)
+                                                val fraction = targetPercent / 100f
+
+                                                PlaybackSessionHolder.activeExoPlayer?.volume = fraction
+                                                PlaybackSessionHolder.activeWebView?.evaluateJavascript(
+                                                    "var v=document.querySelector('video'); if(v) v.volume = $fraction;",
+                                                    null
+                                                )
+                                                val targetVol = (fraction * maxVol).roundToInt().coerceIn(0, maxVol)
+                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+
+                                                showIndicator(IndicatorType.VOLUME, fraction)
+                                            }
+                                        }
+                                    }
+                                }
+                            } finally {
+                                // Cancellation (e.g. gestures toggled off) must not leave the
+                                // host stuck in "scrubbing" state.
+                                endScrub(seekToFinal = true)
+                            }
+                        }
+                    }
+                }
+        )
+
+        // 3. Controls that must receive taps before the gesture detector. Empty areas
+        // of this layer have no pointer input, so they fall through to the detector.
+        foregroundContent()
+
+        // 4. Indicator badges (brightness/volume/rewind/fast-forward/seek preview)
         AnimatedVisibility(
             visible = activeIndicator != IndicatorType.NONE,
             enter = fadeIn() + scaleIn(),

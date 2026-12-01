@@ -1,17 +1,27 @@
 package io.tehred5pade.frontporch
 
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.shape.GenericShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -23,18 +33,25 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subscriptions
+import androidx.compose.material.icons.filled.Whatshot
+import io.tehred5pade.frontporch.ui.trending.TrendingScreen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -65,11 +82,13 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.zIndex
@@ -83,8 +102,10 @@ import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import androidx.navigation.navArgument
 import dev.chrisbanes.haze.HazeState
+import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.hazeEffect
 import dev.chrisbanes.haze.hazeSource
+import io.tehred5pade.frontporch.data.db.PodcastEpisodeEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
 import io.tehred5pade.frontporch.data.importexport.NewPipeSubscriptionImporter
@@ -93,19 +114,26 @@ import io.tehred5pade.frontporch.data.innertube.SubscriptionFeedService
 import io.tehred5pade.frontporch.data.local.FeedCacheStore
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.local.WatchProgressRepository
+import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
 import io.tehred5pade.frontporch.data.playlist.PlaylistEntry
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
+import io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository
+import io.tehred5pade.frontporch.data.podcast.PodcastUpdateScheduler
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
 import io.tehred5pade.frontporch.data.video.VideoMetadataRepository
+import okhttp3.Request
+import java.io.File
+import kotlinx.coroutines.Dispatchers
 import io.tehred5pade.frontporch.service.PlaybackQueueController
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.service.QueueVideoItem
 import io.tehred5pade.frontporch.ui.common.frostedGlass
 import io.tehred5pade.frontporch.ui.downloads.DownloadQuality
 import io.tehred5pade.frontporch.ui.downloads.DownloadsScreen
+import io.tehred5pade.frontporch.ui.feed.FeedNewVideosState
 import io.tehred5pade.frontporch.ui.feed.FeedScreen
 import io.tehred5pade.frontporch.ui.feed.FeedSelectionBar
 import io.tehred5pade.frontporch.ui.feed.FeedSelectionBarState
@@ -115,8 +143,12 @@ import io.tehred5pade.frontporch.ui.feed.FeedViewModel
 import io.tehred5pade.frontporch.ui.player.DraggableVideoPlayerOverlay
 import io.tehred5pade.frontporch.ui.player.FloatingVideoWindow
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
+import io.tehred5pade.frontporch.ui.player.PodcastPlayerOverlay
 import io.tehred5pade.frontporch.ui.player.VideoDetailsAndCommentsSection
 import io.tehred5pade.frontporch.ui.player.VideoPlayerScreen
+import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionBar
+import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionState
+import io.tehred5pade.frontporch.ui.podcasts.PodcastScreen
 import io.tehred5pade.frontporch.ui.search.SearchScreen
 import io.tehred5pade.frontporch.ui.settings.SettingsScreen
 import io.tehred5pade.frontporch.ui.shorts.ShortLaunchRequest
@@ -134,15 +166,21 @@ import io.tehred5pade.frontporch.update.ReleaseInfo
 import io.tehred5pade.frontporch.update.UpdateCheckResult
 import io.tehred5pade.frontporch.util.YouTubeLink
 import io.tehred5pade.frontporch.util.YouTubeLinkParser
+import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 data class ActiveVideoMeta(
     val videoId: String,
     val title: String,
     val channelName: String,
     val startAtMs: Long = 0L,
-    val localVideoPath: String? = null
+    val localVideoPath: String? = null,
+    val isPodcast: Boolean = false,
+    val artworkUrl: String? = null,
+    val mediaUrl: String? = null,
+    val description: String? = null
 )
 
 enum class PlaybackMode {
@@ -153,9 +191,11 @@ enum class PlaybackMode {
 
 enum class AppTab(val label: String, val icon: ImageVector) {
     SUBSCRIPTIONS("Subscriptions", Icons.Default.Subscriptions),
+    TRENDING("Trending", Icons.Default.Whatshot),
     DOWNLOADS("Downloads", Icons.Default.Download),
-    SEARCH("Search", Icons.Default.Search),
     SHORTS("Shorts", Icons.Default.PlayArrow),
+    SEARCH("Search", Icons.Default.Search),
+    PODCASTS("Podcasts", Icons.Default.Podcasts),
     SETTINGS("Settings", Icons.Default.Settings)
 }
 
@@ -176,6 +216,27 @@ class MainActivity : ComponentActivity() {
         pendingYouTubeLink.value = consumeYouTubeLink(intent)
     }
 
+    private suspend fun downloadPodcastEpisodeFile(
+        context: Context,
+        app: FrontPorchApp,
+        database: FrontPorchDatabase,
+        episode: PodcastEpisodeEntity,
+        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit
+    ): Boolean {
+        val downloaded = ApplePodcastRepository.downloadEpisodeMedia(
+            okHttpClient = app.okHttpClient,
+            context = context,
+            episodeId = episode.episodeId,
+            mediaUrl = episode.mediaUrl,
+            onProgress = onProgress
+        )
+        if (downloaded) {
+            val file = File(context.filesDir, ApplePodcastRepository.podcastFileName(episode.episodeId))
+            database.podcastDao().updateEpisodeLocalPath(episode.episodeId, file.absolutePath)
+        }
+        return downloaded
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         pendingYouTubeLink.value = consumeYouTubeLink(intent)
@@ -184,6 +245,7 @@ class MainActivity : ComponentActivity() {
         settingsRepository = UserSettingsRepository(applicationContext)
         val database = FrontPorchDatabase.getDatabase(applicationContext)
         val subscriptionDao = database.subscriptionsDao()
+        val podcastDao = database.podcastDao()
         val shortsService = InnerTubeShortsService(app.okHttpClient)
         val cachedFeedDao = database.cachedFeedVideoDao()
         val downloadedDao = database.downloadedVideoDao()
@@ -198,6 +260,8 @@ class MainActivity : ComponentActivity() {
 
             val userSettings by settingsRepository.settingsFlow.collectAsState(initial = UserSettings())
             val subscriptions by subscriptionDao.observeAll().collectAsState(initial = emptyList())
+            val podcastSubscriptions by podcastDao.observeSubscriptions().collectAsState(initial = emptyList())
+            val podcastEpisodes by podcastDao.observeEpisodes().collectAsState(initial = emptyList())
             val navController = rememberNavController()
             val navBackStackEntry by navController.currentBackStackEntryAsState()
             val currentRoute = navBackStackEntry?.destination?.route ?: "tabs"
@@ -207,28 +271,61 @@ class MainActivity : ComponentActivity() {
             var playbackMode by remember { mutableStateOf(PlaybackMode.NORMAL) }
             val queueController = remember { PlaybackQueueController() }
             var isPlayerMinimized by rememberSaveable { mutableStateOf(false) }
+            // Bumped when an episode is tapped so re-tapping the docked episode re-expands it.
+            var podcastExpandTick by remember { mutableIntStateOf(0) }
+            var podcastDownloadProgress by remember { mutableStateOf(emptyMap<String, Float>()) }
+            var podcastDownloadBytes by remember { mutableStateOf(emptyMap<String, Pair<Long, Long>>()) }
             // True while a downloaded (offline) video owns the player. The top search bar is
             // hidden for the duration and restored as soon as playback closes or finishes.
             var isOfflineVideoPlaying by rememberSaveable { mutableStateOf(false) }
             // Raw 0f..1f drag progress of the video overlay, used to cross-fade the tab bar
             var playerCollapseProgress by remember { mutableFloatStateOf(0f) }
 
-            val tabs = remember { AppTab.entries }
-            val pagerState = rememberPagerState(initialPage = AppTab.SUBSCRIPTIONS.ordinal) { tabs.size }
+            val tabs = remember(userSettings.enabledTabs) {
+                AppTab.entries.filter { tab ->
+                    tab == AppTab.SETTINGS || userSettings.enabledTabs.contains(tab.name)
+                }
+            }
+            // Index of each tab within the filtered tabs list. The pager's currentPage is an
+            // index into this list, not an AppTab ordinal, so use these for any position lookups.
+            val subscriptionsIndex = tabs.indexOf(AppTab.SUBSCRIPTIONS).coerceAtLeast(0)
+            val trendingIndex = tabs.indexOf(AppTab.TRENDING).coerceAtLeast(0)
+            val podcastIndex = tabs.indexOf(AppTab.PODCASTS).coerceAtLeast(0)
+            val downloadsIndex = tabs.indexOf(AppTab.DOWNLOADS).coerceAtLeast(0)
+            val searchIndex = tabs.indexOf(AppTab.SEARCH).coerceAtLeast(0)
+            val shortsIndex = tabs.indexOf(AppTab.SHORTS).coerceAtLeast(0)
+            val settingsIndex = tabs.indexOf(AppTab.SETTINGS).coerceAtLeast(0)
+            val pagerState = rememberPagerState(initialPage = 0) { tabs.size }
 
             // Tapping the already-selected tab bumps its tick. Every screen watches its own
             // tick to scroll back to the top and reload. A pending index handles tab taps
             // made while a detail route (channels, a video, …) is on screen: the pager is
             // detached there, so the page change is applied once "tabs" is composed again.
-            val tabReloadTicks = remember { mutableStateListOf(0, 0, 0, 0, 0) }
+            val tabReloadTicks = remember(tabs.size) {
+                mutableStateListOf(*List(tabs.size) { 0 }.toTypedArray())
+            }
             var pendingTabIndex by remember { mutableIntStateOf(-1) }
 
             // Download sort order is owned here so the search bar can host the sort action.
             val context = LocalContext.current
             val downloadSettingsStore = remember(context) { DownloadSettingsStore(context) }
             val playlistStore = remember(context) { PlaylistStore(context) }
+
+            // Keep the noon/midnight podcast refresh alarm in sync with the setting.
+            LaunchedEffect(context, userSettings.podcastAutoRefreshEnabled) {
+                PodcastUpdateScheduler.configure(
+                    context.applicationContext,
+                    userSettings.podcastAutoRefreshEnabled
+                )
+            }
+
             var downloadSortNewestFirst by rememberSaveable {
                 mutableStateOf(downloadSettingsStore.getSortNewestFirst())
+            }
+
+            // Existing installs saved their tab set before Podcasts existed.
+            LaunchedEffect(Unit) {
+                settingsRepository.addPodcastTabIfMissing()
             }
 
             // Automatic update check on launch. Only a newer GitHub release is surfaced;
@@ -253,8 +350,11 @@ class MainActivity : ComponentActivity() {
             // Keep the offline flag in sync with the actual player. This restores the search
             // bar whenever the player is closed (or replaced by an online video), even when
             // the close came from a gesture or a tab change rather than DownloadsScreen.
-            LaunchedEffect(activeVideo?.videoId, activeVideo?.localVideoPath) {
-                isOfflineVideoPlaying = activeVideo?.localVideoPath != null
+            LaunchedEffect(activeVideo?.videoId, activeVideo?.localVideoPath, activeVideo?.isPodcast) {
+                val current = activeVideo
+                isOfflineVideoPlaying = current != null &&
+                    !current.isPodcast &&
+                    current.localVideoPath != null
             }
 
             // Shorts and Settings own the screen: release the mini-player as soon as the
@@ -279,6 +379,33 @@ class MainActivity : ComponentActivity() {
             }
 
             val searchRepo = remember { YouTubeSearchRepository(app.okHttpClient) }
+            val podcastRepository = remember { ApplePodcastRepository(app.okHttpClient, podcastDao) }
+            // Auto-download newly discovered podcast episodes when the user opted in via Settings.
+            LaunchedEffect(userSettings.podcastAutoDownloadEnabled) {
+                if (userSettings.podcastAutoDownloadEnabled) {
+                    podcastRepository.onNewEpisodesDiscovered = { discovered ->
+                        scope.launch(Dispatchers.IO) {
+                            discovered.forEach { episode ->
+                                runCatching {
+                                    downloadPodcastEpisodeFile(context, app, database, episode) { bytesRead, totalBytes ->
+                                        val progress = (bytesRead.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                        podcastDownloadProgress = podcastDownloadProgress + (episode.episodeId to progress)
+                                        podcastDownloadBytes = podcastDownloadBytes + (episode.episodeId to (bytesRead to totalBytes))
+                                    }
+                                }.onSuccess {
+                                    podcastDownloadProgress = podcastDownloadProgress - episode.episodeId
+                                    podcastDownloadBytes = podcastDownloadBytes - episode.episodeId
+                                }.onFailure {
+                                    podcastDownloadProgress = podcastDownloadProgress - episode.episodeId
+                                    podcastDownloadBytes = podcastDownloadBytes - episode.episodeId
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    podcastRepository.onNewEpisodesDiscovered = null
+                }
+            }
             var searchQuery by rememberSaveable { mutableStateOf("") }
             // Shorts opened from Search carry a unique token so selecting the same Short
             // twice still counts as a fresh request.
@@ -304,11 +431,16 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            fun selectTab(index: Int) {
+            fun selectTab(index: Int, fromTabBar: Boolean = false) {
+                val tab = tabs.getOrNull(index) ?: return
                 // Re-selecting the current tab reloads it and returns it to the top.
                 // currentPage and settledPage can briefly disagree right after the pager
                 // reattaches from a detail route, so either one is enough to count.
-                if (pagerState.currentPage == index || pagerState.settledPage == index) {
+                // The Shorts feed additionally refreshes on every tab-bar tap, including
+                // when arriving from another tab (see ShortsScreen/ShortsViewModel).
+                if (pagerState.currentPage == index || pagerState.settledPage == index ||
+                    (fromTabBar && tab == AppTab.SHORTS)
+                ) {
                     tabReloadTicks[index] = tabReloadTicks[index] + 1
                 }
                 // Always return to the tab host first. popBackStack is a no-op when "tabs"
@@ -320,6 +452,13 @@ class MainActivity : ComponentActivity() {
                 pendingTabIndex = index
             }
 
+            fun selectTabByAppTab(targetTab: AppTab) {
+                val index = tabs.indexOf(targetTab)
+                if (index >= 0) {
+                    selectTab(index)
+                }
+            }
+
             LaunchedEffect(pendingTabIndex, currentRoute) {
                 if (pendingTabIndex >= 0 && currentRoute == "tabs") {
                     val target = pendingTabIndex
@@ -329,7 +468,7 @@ class MainActivity : ComponentActivity() {
             }
 
             // Re-tapping Search clears the query; the results list resets and scrolls to top.
-            val searchReloadTick = tabReloadTicks[AppTab.SEARCH.ordinal]
+            val searchReloadTick = if (searchIndex >= 0) tabReloadTicks[searchIndex] else 0
             LaunchedEffect(searchReloadTick) {
                 if (searchReloadTick > 0) searchQuery = ""
             }
@@ -416,7 +555,7 @@ class MainActivity : ComponentActivity() {
             }
 
             fun openPlaylistEntry(entry: PlaylistEntry) {
-                if (entry.localVideoPath != null) {
+                if (entry.localVideoPath != null && isDownloadedMediaAvailable(entry.localVideoPath)) {
                     if (activeVideo != null) PlaybackSessionHolder.stopAndReleaseAll()
                     queueController.clear()
                     activeVideo = ActiveVideoMeta(
@@ -472,8 +611,7 @@ class MainActivity : ComponentActivity() {
                             okHttpClient = app.okHttpClient,
                             shortsService = shortsService,
                             settingsRepository = settingsRepository,
-                            subscriptionDao = subscriptionDao,
-                            searchRepository = YouTubeSearchRepository(app.okHttpClient)
+                            subscriptionDao = subscriptionDao
                         ) as T
                     }
                 }
@@ -487,10 +625,12 @@ class MainActivity : ComponentActivity() {
             val themePrefs = remember { ThemePreferences(ctx) }
             var backgroundTheme by remember { mutableStateOf(themePrefs.getBackgroundTheme()) }
             var highlightColor by remember { mutableStateOf(themePrefs.getHighlightColor()) }
+            var progressBarTheme by remember { mutableStateOf(themePrefs.getProgressBarTheme()) }
 
             FrontPorchTheme(
                 backgroundTheme = backgroundTheme,
-                highlightColor = highlightColor
+                highlightColor = highlightColor,
+                progressBarTheme = progressBarTheme
             ) {
                 val scheme = MaterialTheme.colorScheme
                 val sharedGlassStyle = rememberMusicastGlassStyle()
@@ -545,35 +685,48 @@ class MainActivity : ComponentActivity() {
                 val hazeState = remember { HazeState() }
                 var bottomBarHeightPx by remember { mutableIntStateOf(0) }
                 var feedSelectionBar by remember { mutableStateOf<FeedSelectionBarState?>(null) }
+                var podcastEpisodeSelection by remember { mutableStateOf<PodcastEpisodeSelectionState?>(null) }
                 var feedVideoMenu by remember { mutableStateOf<FeedVideoMenuState?>(null) }
+                var feedNewVideos by remember { mutableStateOf<FeedNewVideosState?>(null) }
                 val density = LocalDensity.current
                 val statusBarTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
                 val navBarBottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding()
+                val tappableBottom = WindowInsets.tappableElement.asPaddingValues().calculateBottomPadding()
+                val isGestureNav = tappableBottom == 0.dp
+                val tabBarBottomPadding = if (isGestureNav) 0.dp else navBarBottom
 
                 // Search bar is 52.dp tall plus a 16.dp margin; feed starts below it at scroll 0.
                 // In landscape the search bar is gone, so tabs only need the status-bar inset.
                 val feedTopClearance = when {
-                    isLandscape -> if (showStatusBar) statusBarTop + 8.dp else 0.dp
+                    isLandscape -> statusBarTop + 8.dp
                     else -> statusBarTop + 16.dp
                 }
                 // Settings has no pinned search bar, so it only needs status-bar clearance.
                 val settingsTopClearance = if (showStatusBar) statusBarTop + 12.dp else 0.dp
                 // Tab bar is measured from the real composable so clearance tracks theme/insets.
                 val measuredTabBarDp = with(density) {
-                    if (bottomBarHeightPx > 0) bottomBarHeightPx.toDp() else 80.dp + navBarBottom
+                    if (bottomBarHeightPx > 0) bottomBarHeightPx.toDp() else 56.dp + tabBarBottomPadding
                 }
                 val feedBottomClearance = if (isLandscape) {
                     12.dp
                 } else {
                     measuredTabBarDp + if (hasVisiblePlayer) 74.dp else 12.dp
                 }
-                val feedEndClearance = if (isLandscape) measuredTabBarDp else 0.dp
 
-                Box(
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
                         .background(scheme.background)
                 ) {
+                    val screenWidth = maxWidth
+                    val podcastLandscapePlaying = isLandscape && activeVideo?.isPodcast == true
+                    val landscapePlayerWidth = screenWidth * 0.35f
+                    val feedEndClearance = when {
+                        podcastLandscapePlaying -> landscapePlayerWidth + measuredTabBarDp + 12.dp
+                        isLandscape -> measuredTabBarDp
+                        else -> 0.dp
+                    }
+
                     // 1. Full-bleed scrolling content; hazeSource covers the whole screen
                     //    behind the pinned search bar, mini-player, and bottom tab bar.
                     Box(
@@ -598,7 +751,7 @@ class MainActivity : ComponentActivity() {
                                         when (tabs[pageIndex]) {
                                             AppTab.SUBSCRIPTIONS -> FeedScreen(
                                                 viewModel = feedViewModel,
-                                                reloadTick = tabReloadTicks[AppTab.SUBSCRIPTIONS.ordinal],
+                                                reloadTick = tabReloadTicks[subscriptionsIndex],
                                                 downloadManager = downloadManager,
                                                 watchProgressRepository = watchProgressRepository,
                                                 hazeState = hazeState,
@@ -611,7 +764,7 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     )
                                                 },
-                                                onNavigateToSettings = { selectTab(AppTab.SETTINGS.ordinal) },
+                                                onNavigateToSettings = { selectTabByAppTab(AppTab.SETTINGS) },
                                                 topContentPadding = feedTopClearance +
                                                     if (feedSelectionBar != null) 64.dp else 0.dp,
                                                 bottomContentPadding = feedBottomClearance,
@@ -643,8 +796,113 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) },
                                                 onSelectionBarStateChanged = { feedSelectionBar = it },
-                                                onVideoMenuStateChanged = { feedVideoMenu = it }
+                                                onVideoMenuStateChanged = { feedVideoMenu = it },
+                                                onNewVideosStateChanged = { feedNewVideos = it }
                                             )
+
+                                            AppTab.TRENDING -> TrendingScreen(
+                                                enabledCategories = userSettings.enabledTrendingCategories,
+                                                onUpdateEnabledCategories = { categories ->
+                                                    scope.launch { settingsRepository.updateEnabledTrendingCategories(categories) }
+                                                },
+                                                onVideoClick = { video ->
+                                                    openQueueVideo(
+                                                        QueueVideoItem(video.id, video.title, video.channelTitle),
+                                                        emptyList()
+                                                    )
+                                                },
+                                                okHttpClient = app.okHttpClient,
+                                                hazeState = hazeState,
+                                                glassStyle = sharedGlassStyle,
+                                                topContentPadding = feedTopClearance,
+                                                bottomContentPadding = feedBottomClearance,
+                                                reloadTick = tabReloadTicks[trendingIndex]
+                                            )
+
+                                            AppTab.PODCASTS -> {
+                                                PodcastScreen(
+                                                    repository = podcastRepository,
+                                                    subscriptions = podcastSubscriptions,
+                                                    episodes = podcastEpisodes,
+                                                    autoRefreshEnabled = userSettings.podcastAutoRefreshEnabled,
+                                                    hazeState = hazeState,
+                                                    glassStyle = sharedGlassStyle,
+                                                    isPageActive = pagerState.currentPage == podcastIndex,
+                                                    topContentPadding = feedTopClearance,
+                                                    bottomContentPadding = feedBottomClearance,
+                                                    endContentPadding = feedEndClearance,
+                                                    reloadTick = tabReloadTicks[podcastIndex],
+                                                    watchProgressRepository = watchProgressRepository,
+                                                    settingsRepository = settingsRepository,
+                                                    downloadedVideoIds = podcastEpisodes.filter { !it.localVideoPath.isNullOrBlank() }.map { it.episodeId }.toSet(),
+                                                    downloadedFileSizes = podcastEpisodes.filter { !it.localVideoPath.isNullOrBlank() }.associate { episode ->
+                                                        episode.episodeId to runCatching { File(episode.localVideoPath!!).length() }.getOrDefault(0L)
+                                                    },
+                                                    downloadProgressMap = podcastDownloadProgress,
+                                                    downloadBytesMap = podcastDownloadBytes,
+                                                    onEpisodeSelectionStateChanged = { podcastEpisodeSelection = it },
+                                                    onPlayEpisode = { episode ->
+                                                        val alreadyPlayingThisEpisode =
+                                                            activeVideo?.isPodcast == true &&
+                                                                activeVideo?.videoId == episode.episodeId
+                                                        if (!alreadyPlayingThisEpisode) {
+                                                            if (activeVideo != null) {
+                                                                PlaybackSessionHolder.stopAndReleaseAll()
+                                                            }
+                                                            queueController.clear()
+                                                            playbackMode = PlaybackMode.NORMAL
+                                                            isOfflineVideoPlaying = false
+                                                            activeVideo = ActiveVideoMeta(
+                                                                videoId = episode.episodeId,
+                                                                title = episode.title,
+                                                                channelName = episode.podcastTitle,
+                                                                localVideoPath = episode.localVideoPath,
+                                                                isPodcast = true,
+                                                                artworkUrl = episode.artworkUrl,
+                                                                mediaUrl = episode.mediaUrl,
+                                                                description = episode.description
+                                                            )
+                                                        }
+                                                        isPlayerMinimized = false
+                                                        playerCollapseProgress = 0f
+                                                        podcastExpandTick++
+                                                    },
+                                                    onDownloadEpisode = { episode ->
+                                                        scope.launch(Dispatchers.IO) {
+                                                            var isSuccess = false
+                                                            runCatching {
+                                                                isSuccess = downloadPodcastEpisodeFile(context, app, database, episode) { bytesRead, totalBytes ->
+                                                                    val progress = (bytesRead.toFloat() / totalBytes.coerceAtLeast(1L).toFloat()).coerceIn(0f, 1f)
+                                                                    podcastDownloadProgress = podcastDownloadProgress + (episode.episodeId to progress)
+                                                                    podcastDownloadBytes = podcastDownloadBytes + (episode.episodeId to (bytesRead to totalBytes))
+                                                                }
+                                                            }.onSuccess {
+                                                                podcastDownloadProgress = podcastDownloadProgress - episode.episodeId
+                                                                podcastDownloadBytes = podcastDownloadBytes - episode.episodeId
+                                                                if (!isSuccess) {
+                                                                    withContext(Dispatchers.Main) {
+                                                                        Toast.makeText(
+                                                                            context,
+                                                                            "Podcast download failed: ${episode.title}",
+                                                                            Toast.LENGTH_SHORT
+                                                                        ).show()
+                                                                    }
+                                                                }
+                                                            }.onFailure {
+                                                                podcastDownloadProgress = podcastDownloadProgress - episode.episodeId
+                                                                podcastDownloadBytes = podcastDownloadBytes - episode.episodeId
+                                                                withContext(Dispatchers.Main) {
+                                                                    Toast.makeText(
+                                                                        context,
+                                                                        "Podcast download failed: ${episode.title}",
+                                                                        Toast.LENGTH_SHORT
+                                                                    ).show()
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                )
+                                            }
 
                                             AppTab.SEARCH -> SearchScreen(
                                                 query = searchQuery,
@@ -655,7 +913,7 @@ class MainActivity : ComponentActivity() {
                                                 subscribedChannelIds = subscriptions.map { it.channelId }.toSet(),
                                                 hazeState = hazeState,
                                                 glassStyle = sharedGlassStyle,
-                                                isPageActive = pagerState.currentPage == AppTab.SEARCH.ordinal,
+                                                isPageActive = pagerState.currentPage == searchIndex,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
@@ -677,7 +935,7 @@ class MainActivity : ComponentActivity() {
                                                         channelTitle = channelTitle,
                                                         searchQuery = searchQuery
                                                     )
-                                                    selectTab(AppTab.SHORTS.ordinal)
+                                                    selectTabByAppTab(AppTab.SHORTS)
                                                 },
                                                 onOpenChannel = { channelId, channelTitle ->
                                                     navController.navigate(
@@ -699,7 +957,7 @@ class MainActivity : ComponentActivity() {
                                             )
 
                                             AppTab.DOWNLOADS -> DownloadsScreen(
-                                                reloadTick = tabReloadTicks[AppTab.DOWNLOADS.ordinal],
+                                                reloadTick = tabReloadTicks[downloadsIndex],
                                                 dao = database.downloadedVideoDao(),
                                                 downloadManager = downloadManager,
                                                 watchProgressRepository = watchProgressRepository,
@@ -710,6 +968,7 @@ class MainActivity : ComponentActivity() {
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                                playerGesturesEnabled = userSettings.playerGesturesEnabled,
                                                 playlistStore = playlistStore,
                                                 onPlayPlaylistEntry = { entry -> openPlaylistEntry(entry) },
                                                 onOfflinePlayingChanged = { playing ->
@@ -731,7 +990,7 @@ class MainActivity : ComponentActivity() {
 
                                             AppTab.SHORTS -> ShortsScreen(
                                                 viewModel = shortsViewModel,
-                                                reloadTick = tabReloadTicks[AppTab.SHORTS.ordinal],
+                                                reloadTick = tabReloadTicks[shortsIndex],
                                                 requestedShort = requestedShort,
                                                 onRequestedShortHandled = { token ->
                                                     if (requestedShort?.token == token) requestedShort = null
@@ -741,12 +1000,14 @@ class MainActivity : ComponentActivity() {
                                                 errorMessage = shortsErrorMessage,
                                                 onLoadMore = { shortsViewModel.loadMoreShorts() },
                                                 onRetry = { shortsViewModel.reloadFeed() },
-                                                onShortViewed = { id -> shortsViewModel.recordShortViewed(id) },
+                                                onShortViewed = { id ->
+                                                    shortsViewModel.recordShortViewed(id)
+                                                },
                                                 likedShortIds = userSettings.likedShortIds,
                                                 dislikedShortIds = userSettings.dislikedShortIds,
                                                 onLikeShort = { short -> shortsViewModel.likeShort(short) },
                                                 onDislikeShort = { short -> shortsViewModel.dislikeShort(short) },
-                                                isPageActive = pagerState.currentPage == AppTab.SHORTS.ordinal,
+                                                isPageActive = pagerState.currentPage == shortsIndex,
                                                 maxStreamHeight = context.currentStreamMaxHeight(userSettings),
                                                 streamTargetFps = context.currentStreamTargetFps(userSettings),
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
@@ -770,16 +1031,17 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     }
                                                 },
-                                                onNavigateToSubscriptions = { selectTab(AppTab.SUBSCRIPTIONS.ordinal) }
+                                                onNavigateToSubscriptions = { selectTabByAppTab(AppTab.SUBSCRIPTIONS) }
                                             )
 
                                             AppTab.SETTINGS -> SettingsScreen(
-                                                reloadTick = tabReloadTicks[AppTab.SETTINGS.ordinal],
+                                                reloadTick = tabReloadTicks[settingsIndex],
                                                 userSettings = userSettings,
                                                 subscriptions = subscriptions,
                                                 onNavigateToChannels = { navController.navigate("channels") },
                                                 backgroundTheme = backgroundTheme,
                                                 highlightColor = highlightColor,
+                                                progressBarTheme = progressBarTheme,
                                                 onBackgroundThemeSelected = { theme ->
                                                     themePrefs.setBackgroundTheme(theme)
                                                     backgroundTheme = theme
@@ -787,6 +1049,10 @@ class MainActivity : ComponentActivity() {
                                                 onHighlightColorSelected = { color ->
                                                     themePrefs.setHighlightColor(color)
                                                     highlightColor = color
+                                                },
+                                                onProgressBarThemeSelected = { barTheme ->
+                                                    themePrefs.setProgressBarTheme(barTheme)
+                                                    progressBarTheme = barTheme
                                                 },
                                                 onSponsorBlockChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateSponsorBlock(enabled) }
@@ -822,6 +1088,21 @@ class MainActivity : ComponentActivity() {
                                                 onAllowHighResContentChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateAllowHighResContent(enabled) }
                                                 },
+                                                onPlayerGesturesChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updatePlayerGesturesEnabled(enabled) }
+                                                },
+                                                onEnabledTabsChanged = { enabledTabs ->
+                                                    scope.launch { settingsRepository.updateEnabledTabs(enabledTabs) }
+                                                },
+                                                onPodcastAutoRefreshChanged = { enabled ->
+                                                    scope.launch {
+                                                        settingsRepository.updatePodcastAutoRefresh(enabled)
+                                                        PodcastUpdateScheduler.configure(applicationContext, enabled)
+                                                    }
+                                                },
+                                                onPodcastAutoDownloadChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updatePodcastAutoDownload(enabled) }
+                                                },
                                                 onImportUri = { uri ->
                                                     NewPipeSubscriptionImporter.importFromUri(applicationContext, uri)
                                                         .onSuccess { channels ->
@@ -829,6 +1110,10 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                         .map { it.size }
                                                 },
+                                                recommendationDao = database.recommendationDao(),
+                                                onDeleteShortFeedback = { videoId -> shortsViewModel.deleteShortFeedback(videoId) },
+                                                onDeleteShortFeedbacks = { videoIds -> shortsViewModel.deleteShortFeedbacks(videoIds) },
+                                                onClearShortsFeedback = { shortsViewModel.clearShortsFeedback().join() },
                                                 topContentPadding = settingsTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
                                                 endContentPadding = feedEndClearance,
@@ -923,7 +1208,7 @@ class MainActivity : ComponentActivity() {
                                                     channelId = channelId.ifBlank { subscription.channelId },
                                                     channelTitle = channelTitle.ifBlank { subscription.name }
                                                 )
-                                                selectTab(AppTab.SHORTS.ordinal)
+                                                selectTabByAppTab(AppTab.SHORTS)
                                             },
                                             isSubscribed = channelId in subscriptions.map { it.channelId },
                                             onToggleSubscribe = {
@@ -969,10 +1254,9 @@ class MainActivity : ComponentActivity() {
 
                 // Frosted status bar overlay in portrait mode
                 if (showStatusBar) {
-                    val barShape = RoundedCornerShape(
-                        bottomStart = 20.dp,
-                        bottomEnd = 20.dp
-                    )
+                    val topRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
+                    val archDepth = with(LocalDensity.current) { 10.dp.toPx() }
+                    val barShape = archedBarShape(archDepth, topRadiusPx)
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -988,6 +1272,29 @@ class MainActivity : ComponentActivity() {
                             .clip(barShape)
                             .hazeEffect(state = hazeState, style = sharedGlassStyle)
                             .background(scheme.surfaceContainer.copy(alpha = 0.62f))
+                    )
+                }
+
+                // New-videos / refresh progress indicator under the status bar.
+                val newVideos = feedNewVideos
+                val hasNewVideos = newVideos?.visible == true
+                if (
+                    (feedIsRefreshing || hasNewVideos) &&
+                    showStatusBar &&
+                    !isWatchRoute &&
+                    feedSelectionBar == null &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.SUBSCRIPTIONS
+                ) {
+                    NewVideosStatusBarOverlay(
+                        isRefreshing = feedIsRefreshing,
+                        hasNewVideos = hasNewVideos,
+                        statusBarHeight = statusBarTop + 4.dp,
+                        hazeState = hazeState,
+                        glassStyle = sharedGlassStyle,
+                        onReveal = { newVideos?.onReveal() },
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(8f)
                     )
                 }
 
@@ -1037,7 +1344,7 @@ class MainActivity : ComponentActivity() {
                 // 3. Frosted tab bar: NavigationRail on right in landscape, NavigationBar on bottom in portrait.
                 if (!isWatchRoute) {
                     if (isLandscape) {
-                        val hideTabBar = activeVideo != null || hasOfflineFullscreenPlayer
+                        val hideTabBar = (activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer
                         val tabBarAlpha = if (hideTabBar) 0f else 1f
                         Box(
                             modifier = Modifier
@@ -1061,7 +1368,7 @@ class MainActivity : ComponentActivity() {
                                 tabs.forEachIndexed { index, tab ->
                                     NavigationRailItem(
                                         selected = pagerState.currentPage == index,
-                                        onClick = { selectTab(index) },
+                                        onClick = { selectTab(index, fromTabBar = true) },
                                         icon = {
                                             Icon(
                                                 imageVector = tab.icon,
@@ -1080,8 +1387,12 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } else {
-                        // Fade in on the same curve the comments and scrim fade out.
+                        // A podcast player is a compact centered sheet, so the tab bar stays
+                        // visible below it even while the player is expanded. Full-screen
+                        // video still fades the bar out on the collapse curve.
+                        val podcastPlaying = activeVideo?.isPodcast == true
                         val tabBarAlpha = when {
+                            podcastPlaying -> 1f
                             activeVideo != null -> (playerCollapseProgress * 2.5f).coerceIn(0f, 1f)
                             hasOfflineFullscreenPlayer -> 0f
                             else -> 1f
@@ -1100,7 +1411,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .zIndex(if ((activeVideo == null && !hasOfflineFullscreenPlayer) || playerCollapseProgress > 0.3f) 3f else -10f)
+                                .zIndex(if (podcastPlaying || (activeVideo == null && !hasOfflineFullscreenPlayer) || playerCollapseProgress > 0.3f) 3f else -10f)
                                 .graphicsLayer { alpha = tabBarAlpha }
                                 .onSizeChanged { size ->
                                     if (size.height > 0) bottomBarHeightPx = size.height
@@ -1118,13 +1429,13 @@ class MainActivity : ComponentActivity() {
                                 tonalElevation = 0.dp,
                                 windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
                                 modifier = Modifier
-                                    .height(56.dp)
-                                    .navigationBarsPadding()
+                                    .height(56.dp + tabBarBottomPadding)
+                                    .padding(bottom = tabBarBottomPadding)
                             ) {
                                 tabs.forEachIndexed { index, tab ->
                                     NavigationBarItem(
                                         selected = pagerState.currentPage == index,
-                                        onClick = { selectTab(index) },
+                                        onClick = { selectTab(index, fromTabBar = true) },
                                         icon = {
                                             Icon(
                                                 imageVector = tab.icon,
@@ -1145,6 +1456,27 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
+                // Podcast episode selection trash. Drawn as a sibling of the haze source
+                // (like the feed selection bar) with zIndex above the tab bar's 3f, so it
+                // appears over the tab bar instead of being covered by it.
+                val activePodcastSelection = podcastEpisodeSelection
+                if (
+                    activePodcastSelection != null &&
+                    !isWatchRoute &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.PODCASTS
+                ) {
+                    PodcastEpisodeSelectionBar(
+                        state = activePodcastSelection,
+                        hazeState = hazeState,
+                        glassStyle = sharedGlassStyle,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .navigationBarsPadding()
+                            .zIndex(6f)
+                    )
+                }
+
                 // 4. Player host. Normal uses the draggable full/mini player with comments;
                 //    FLOATING is a compact draggable window; BACKGROUND_AUDIO is invisible.
                 activeVideo?.let { video ->
@@ -1152,7 +1484,7 @@ class MainActivity : ComponentActivity() {
                         val isOffline = video.localVideoPath != null
                         stopPlayback()
                         if (isOffline) {
-                            selectTab(AppTab.DOWNLOADS.ordinal)
+                            selectTabByAppTab(AppTab.DOWNLOADS)
                         } else if (queueController.hasNext) {
                             queueController.playNext()?.let { switchQueueVideo(it) }
                         }
@@ -1160,49 +1492,80 @@ class MainActivity : ComponentActivity() {
 
                     when (playbackMode) {
                         PlaybackMode.NORMAL -> {
-                            val metadataRepo = remember { VideoMetadataRepository(app.okHttpClient) }
-                            DraggableVideoPlayerOverlay(
-                                videoId = video.videoId,
-                                title = video.title,
-                                channelName = video.channelName,
-                                startAtMs = video.startAtMs,
-                                localVideoPath = video.localVideoPath,
-                                fallbackTitle = video.title,
-                                fallbackChannel = video.channelName,
-                                okHttpClient = app.okHttpClient,
-                                visitorData = shortsViewModel.visitorData,
-                                watchProgressRepository = watchProgressRepository,
-                                bottomBarHeightPx = bottomBarHeightPx,
-                                hazeState = hazeState,
-                                glassStyle = sharedGlassStyle,
-                                hasPreviousVideo = queueController.hasPrevious,
-                                hasNextVideo = queueController.hasNext,
-                                onPreviousVideo = {
-                                    queueController.playPrevious()?.let { switchQueueVideo(it) }
-                                },
-                                onNextVideo = {
-                                    queueController.playNext()?.let { switchQueueVideo(it) }
-                                },
-                                onClosePlayer = {
-                                    val isOffline = video.localVideoPath != null
-                                    stopPlayback()
-                                    if (isOffline) {
-                                        selectTab(AppTab.DOWNLOADS.ordinal)
+                            if (video.isPodcast) {
+                                PodcastPlayerOverlay(
+                                    videoId = video.videoId,
+                                    title = video.title,
+                                    channelName = video.channelName,
+                                    artworkUrl = video.artworkUrl,
+                                    description = video.description,
+                                    mediaUrl = video.mediaUrl,
+                                    localVideoPath = video.localVideoPath,
+                                    expandTick = podcastExpandTick,
+                                    bottomBarHeightPx = bottomBarHeightPx,
+                                    navRailWidth = measuredTabBarDp,
+                                    hazeState = hazeState,
+                                    glassStyle = sharedGlassStyle,
+                                    watchProgressRepository = watchProgressRepository,
+                                    startAtMs = video.startAtMs,
+                                    onMinimizedChange = { isPlayerMinimized = it },
+                                    onCollapseProgressChange = { playerCollapseProgress = it },
+                                    onExitPlayback = { pos, dur ->
+                                        if (dur > 0L && (pos.toFloat() / dur.toFloat()) >= 0.90f) {
+                                            val episodeId = video.videoId
+                                            scope.launch(Dispatchers.IO) {
+                                                podcastRepository.deleteEpisodeDownload(episodeId)
+                                            }
+                                        }
+                                    },
+                                    onClosePlayer = { stopPlayback() }
+                                )
+                            } else {
+                                val metadataRepo = remember { VideoMetadataRepository(app.okHttpClient) }
+                                DraggableVideoPlayerOverlay(
+                                    videoId = video.videoId,
+                                    title = video.title,
+                                    channelName = video.channelName,
+                                    startAtMs = video.startAtMs,
+                                    localVideoPath = video.localVideoPath,
+                                    fallbackTitle = video.title,
+                                    fallbackChannel = video.channelName,
+                                    okHttpClient = app.okHttpClient,
+                                    visitorData = shortsViewModel.visitorData,
+                                    watchProgressRepository = watchProgressRepository,
+                                    bottomBarHeightPx = bottomBarHeightPx,
+                                    hazeState = hazeState,
+                                    glassStyle = sharedGlassStyle,
+                                    hasPreviousVideo = queueController.hasPrevious,
+                                    hasNextVideo = queueController.hasNext,
+                                    onPreviousVideo = {
+                                        queueController.playPrevious()?.let { switchQueueVideo(it) }
+                                    },
+                                    onNextVideo = {
+                                        queueController.playNext()?.let { switchQueueVideo(it) }
+                                    },
+                                    onClosePlayer = {
+                                        val isOffline = video.localVideoPath != null
+                                        stopPlayback()
+                                        if (isOffline) {
+                                            selectTabByAppTab(AppTab.DOWNLOADS)
+                                        }
+                                    },
+                                    onPlaybackEnded = onPlaybackEndedForMode,
+                                    onMinimizedChange = { isPlayerMinimized = it },
+                                    onCollapseProgressChange = { playerCollapseProgress = it },
+                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                    playerGesturesEnabled = userSettings.playerGesturesEnabled,
+                                    commentsContent = {
+                                        VideoDetailsAndCommentsSection(
+                                            videoId = video.videoId,
+                                            fallbackTitle = video.title,
+                                            fallbackChannel = video.channelName,
+                                            metadataRepo = metadataRepo
+                                        )
                                     }
-                                },
-                                onPlaybackEnded = onPlaybackEndedForMode,
-                                onMinimizedChange = { isPlayerMinimized = it },
-                                onCollapseProgressChange = { playerCollapseProgress = it },
-                                preferredAudioLanguage = userSettings.preferredAudioLanguage,
-                                commentsContent = {
-                                    VideoDetailsAndCommentsSection(
-                                        videoId = video.videoId,
-                                        fallbackTitle = video.title,
-                                        fallbackChannel = video.channelName,
-                                        metadataRepo = metadataRepo
-                                    )
-                                }
-                            )
+                                )
+                            }
                         }
 
                         PlaybackMode.FLOATING -> {
@@ -1284,6 +1647,112 @@ class MainActivity : ComponentActivity() {
     }
 }
 
+/**
+ * A "New" pill that rises from under the status bar and morphs into it. Its sides slope
+ * outward as it merges, so the join flows toward the display edges instead of pinching back
+ * into the pill. The temporary glass fades out at the end, leaving the real status bar with
+ * "New" on top — no double tint or visible seam. Tapping reveals the new videos.
+ */
+/**
+ * A frosted glass indicator that stays tucked just under the status bar.
+ * When refreshing, it shows a progress circle. When new videos are available,
+ * it expands into a pill with bottom corners curving down (matching the status bar arch).
+ */
+@Composable
+private fun NewVideosStatusBarOverlay(
+    isRefreshing: Boolean,
+    hasNewVideos: Boolean,
+    statusBarHeight: Dp,
+    hazeState: HazeState,
+    glassStyle: HazeStyle,
+    onReveal: (() -> Unit)?,
+    modifier: Modifier = Modifier
+) {
+    val morph = remember { Animatable(0f) }
+    LaunchedEffect(hasNewVideos) {
+        if (hasNewVideos) {
+            morph.animateTo(1f, animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing))
+        } else {
+            morph.snapTo(0f)
+        }
+    }
+    val progress by morph.asState()
+
+    val topPadding = statusBarHeight + 6.dp
+
+    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
+        val expandedWidth = minOf(maxWidth - 32.dp, 200.dp)
+        val width = lerp(40.dp, expandedWidth, progress)
+        val height = 40.dp
+        
+        val topRadiusPx = with(LocalDensity.current) { 24.dp.toPx() } * progress
+        val archDepth = with(LocalDensity.current) { 10.dp.toPx() } * progress
+        val shape = if (progress == 0f) {
+            CircleShape
+        } else {
+            archedBarShape(archDepth, topRadiusPx)
+        }
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = topPadding)
+                .width(width)
+                .height(height)
+                .shadow(
+                    elevation = 6.dp,
+                    shape = shape,
+                    ambientColor = Color.Black.copy(alpha = 0.25f),
+                    spotColor = Color.Black.copy(alpha = 0.25f)
+                )
+                .clip(shape)
+                .hazeEffect(state = hazeState, style = glassStyle)
+                .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.62f))
+        )
+
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = topPadding)
+                .width(width)
+                .height(height)
+                .clickable(
+                    enabled = hasNewVideos,
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { onReveal?.invoke() },
+            contentAlignment = Alignment.Center
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.padding(horizontal = 12.dp)
+            ) {
+                if (isRefreshing && !hasNewVideos) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                } else if (hasNewVideos) {
+                    Icon(
+                        imageVector = Icons.Default.ArrowUpward,
+                        contentDescription = "New videos available",
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "New Videos",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurface,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+    }
+}
+
 /** Dialog shown when the automatic launch check discovers a newer APK on GitHub Releases. */
 @Composable
 private fun StartupUpdateDialog(
@@ -1349,4 +1818,18 @@ private fun StartupUpdateDialog(
             }
         }
     )
+}
+
+private fun archedBarShape(archDepth: Float, topCornerRadius: Float): Shape = GenericShape { size, _ ->
+    val w = size.width
+    val h = size.height
+    val r = minOf(topCornerRadius, w / 2f, h)
+    
+    moveTo(0f, r)
+    quadraticTo(0f, 0f, r, 0f)
+    lineTo(w - r, 0f)
+    quadraticTo(w, 0f, w, r)
+    lineTo(w, h)
+    quadraticTo(w / 2f, h + archDepth, 0f, h)
+    close()
 }
