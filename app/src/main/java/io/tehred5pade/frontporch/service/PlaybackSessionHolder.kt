@@ -44,6 +44,7 @@ object PlaybackSessionHolder {
     val nowPlaying: StateFlow<NowPlayingMeta?> = _nowPlaying.asStateFlow()
 
     var activeWebView: BackgroundWebView? = null
+    private var activeWebViewLease: Long = 0L
     var activeExoPlayer: ExoPlayer? = null
 
     // Registered by MainActivity / PlaybackQueueController for notification Prev/Next taps
@@ -66,6 +67,7 @@ object PlaybackSessionHolder {
         }
         releaseExoPlayerOnly()
         activeWebView = webView
+        activeWebViewLease = webView.leaseId
         _nowPlaying.value = NowPlayingMeta(
             videoId = videoId,
             title = title,
@@ -191,16 +193,20 @@ object PlaybackSessionHolder {
     }
 
     private fun releaseWebViewOnly() {
-        activeWebView?.let { wv ->
-            wv.keepAliveInBackground = false
-            WebViewPool.recycle(wv)
-        }
+        val wv = activeWebView ?: return
+        val lease = activeWebViewLease
+        // Detach the holder before recycling so callbacks triggered by the WebView
+        // teardown cannot release the same instance a second time.
         activeWebView = null
+        activeWebViewLease = 0L
+        wv.keepAliveInBackground = false
+        WebViewPool.recycle(wv, lease)
     }
 
     private fun releaseExoPlayerOnly() {
-        runCatching { activeExoPlayer?.release() }
+        val player = activeExoPlayer ?: return
         activeExoPlayer = null
+        runCatching { player.release() }
     }
 
     private fun startForegroundService(context: Context) {

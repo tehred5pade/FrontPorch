@@ -195,6 +195,7 @@ fun VideoPlayerScreen(
     var isGestureScrubbing by remember(videoId) { mutableStateOf(false) }
     var scrubFraction by remember(videoId) { mutableFloatStateOf(0f) }
     var webViewRef by remember(videoId) { mutableStateOf<BackgroundWebView?>(null) }
+    var webViewLease by remember(videoId) { mutableLongStateOf(0L) }
     var showControls by remember(videoId) { mutableStateOf(true) }
     var currentQuality by remember(videoId) { mutableStateOf("Auto") }
     var currentCaption by remember(videoId) { mutableStateOf("Off") }
@@ -237,7 +238,10 @@ fun VideoPlayerScreen(
     // Kept fresh so the long-lived ExoPlayer listener never calls a stale callback.
     val onPlaybackEndedUpdated = rememberUpdatedState(onPlaybackEnded)
 
-    val exoPlayer = remember {
+    // One player per video. Switching to the next queue item must build a fresh
+    // ExoPlayer; the DisposableEffect below releases the previous one, so reusing a
+    // remembered instance would hand ExoPlayer a released player for the new video.
+    val exoPlayer = remember(videoId) {
         ExoPlayer.Builder(context)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
@@ -929,10 +933,12 @@ fun VideoPlayerScreen(
                 if (useFallbackPlayer) {
                     DisposableEffect(videoId) {
                         onDispose {
-                            webViewRef?.let { wv ->
-                                WebViewPool.recycle(wv)
-                            }
+                            val wv = webViewRef
+                            val lease = webViewLease
                             webViewRef = null
+                            // Only release the instance this player actually obtained.
+                            // The session holder may already have released it.
+                            if (wv != null) WebViewPool.recycle(wv, lease)
                         }
                     }
 
@@ -1019,6 +1025,7 @@ fun VideoPlayerScreen(
                                 }
                                 loadUrl(watchUrl)
                                 webViewRef = this
+                                webViewLease = leaseId
                                 PlaybackSessionHolder.attachWebPlayer(
                                     context = ctx,
                                     webView = this,

@@ -358,16 +358,15 @@ class MainActivity : ComponentActivity() {
                     current.localVideoPath != null
             }
 
-            // Shorts and Settings own the screen: release the mini-player as soon as the
-            // pager commits (or starts committing) to either destination.
+            // Shorts owns the whole screen and cannot host the mini-player, so release
+            // playback as soon as the pager commits (or starts committing) to it.
+            // Settings keeps the mini-player docked above the tab bar like every other tab.
             val currentTabIndex = pagerState.currentPage
             val settledTabIndex = pagerState.settledPage
             LaunchedEffect(currentTabIndex, settledTabIndex) {
                 val currentTab = tabs.getOrNull(currentTabIndex)
                 val settledTab = tabs.getOrNull(settledTabIndex)
-                if (currentTab == AppTab.SHORTS || currentTab == AppTab.SETTINGS ||
-                    settledTab == AppTab.SHORTS || settledTab == AppTab.SETTINGS
-                ) {
+                if (currentTab == AppTab.SHORTS || settledTab == AppTab.SHORTS) {
                     if (activeVideo != null || PlaybackSessionHolder.nowPlaying.value != null) {
                         PlaybackSessionHolder.stopAndReleaseAll()
                         queueController.clear()

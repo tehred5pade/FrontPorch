@@ -8,6 +8,7 @@ import android.webkit.WebView
 
 object WebViewPool {
     private var pooledWebView: BackgroundWebView? = null
+    private var nextLeaseId: Long = 0L
 
     fun obtain(context: Context): BackgroundWebView {
         val wv = pooledWebView ?: BackgroundWebView(context.applicationContext).apply {
@@ -26,10 +27,22 @@ object WebViewPool {
         }
         pooledWebView = null
         wv.keepAliveInBackground = true
+        wv.isRecycledForPool = false
+        // A fresh lease marks this as a new owner. A previous owner that disposes later
+        // still holds the old lease and must not steal this instance back from the pool.
+        wv.leaseId = ++nextLeaseId
         return wv
     }
 
-    fun recycle(webView: BackgroundWebView) {
+    fun recycle(webView: BackgroundWebView, leaseId: Long) {
+        // Ignore a release from an owner that no longer holds this WebView.
+        if (webView.leaseId != leaseId) return
+        // PlaybackSessionHolder and the player composable can both release the same
+        // WebView. Recycling twice used to destroy the instance that was already in the
+        // pool, so the next video got a dead WebView and never played.
+        if (webView.isRecycledForPool) return
+        webView.isRecycledForPool = true
+
         runCatching {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
@@ -38,7 +51,7 @@ object WebViewPool {
         }
         if (pooledWebView == null) {
             pooledWebView = webView
-        } else {
+        } else if (pooledWebView !== webView) {
             runCatching { webView.destroy() }
         }
     }
@@ -46,6 +59,12 @@ object WebViewPool {
 
 class BackgroundWebView(context: Context) : WebView(context) {
     var keepAliveInBackground: Boolean = true
+
+    /** Identifies the current owner of this WebView for [WebViewPool.recycle]. */
+    internal var leaseId: Long = 0L
+
+    /** Guards [WebViewPool.recycle] against destroying a WebView that is already pooled. */
+    internal var isRecycledForPool: Boolean = false
 
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
