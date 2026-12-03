@@ -61,6 +61,10 @@ fun AnimatedWavyProgressBar(
         val centerY = size.height / 2f
         val activeWidth = size.width * clamped
         val trackStroke = (size.height * 0.30f).coerceAtLeast(1.dp.toPx())
+        // Ripple strength tracks the playhead: smoothstep keeps the very beginning of a
+        // video almost flat and then the wave builds up as playback advances, so a short
+        // filled segment never looks like one big crest sitting on the left.
+        val positionRamp = clamped * clamped * (3f - 2f * clamped)
 
         // Remaining straight track.
         if (activeWidth < size.width) {
@@ -79,9 +83,10 @@ fun AnimatedWavyProgressBar(
             val wavelengthPx = (size.height * 2.4f).coerceAtLeast(12.dp.toPx())
             // Tall crests plus a filled body: the wave has to stay legible even when the
             // bar is only a few dp tall.
-            val amplitude = (size.height * 0.30f) * amplitudeMultiplier
+            val amplitude = (size.height * 0.30f) * amplitudeMultiplier * positionRamp
             // Thicker while playing, collapsing back to the track weight when paused.
-            val halfBand = (size.height * 0.15f) + (size.height * 0.02f * amplitudeMultiplier)
+            val halfBand =
+                (size.height * 0.15f) + (size.height * 0.02f * amplitudeMultiplier * positionRamp)
             val step = 2.dp.toPx()
 
             fun waveY(x: Float, phaseOffset: Float): Float = sin(
@@ -118,7 +123,7 @@ fun AnimatedWavyProgressBar(
             )
 
             // Bright crest highlight so the ripple silhouette reads at a glance.
-            if (amplitudeMultiplier > 0.01f) {
+            if (amplitude > 0.01f) {
                 val crest = Path()
                 x = 0f
                 while (x <= activeWidth) {
@@ -129,7 +134,7 @@ fun AnimatedWavyProgressBar(
                 crest.lineTo(activeWidth, topY(activeWidth))
                 drawPath(
                     path = crest,
-                    color = Color.White.copy(alpha = 0.35f * amplitudeMultiplier),
+                    color = Color.White.copy(alpha = 0.35f * amplitudeMultiplier * positionRamp),
                     style = Stroke(
                         width = (size.height * 0.09f).coerceAtLeast(1f),
                         cap = StrokeCap.Round

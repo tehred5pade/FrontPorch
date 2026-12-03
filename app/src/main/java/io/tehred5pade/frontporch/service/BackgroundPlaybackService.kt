@@ -5,6 +5,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
@@ -14,6 +15,7 @@ import android.media.AudioFocusRequest
 import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -54,6 +56,12 @@ class BackgroundPlaybackService : Service() {
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
     private var audioFocusGranted = false
+
+    // Keeps the CPU (and media decoding) alive while something is playing. Without this the
+    // device dozes roughly 30s after the screen turns off, which stalls Chromium/ExoPlayer's
+    // decoder and silently cuts audio — the reported Bluetooth-headphone and Android Auto
+    // symptom. It is tied to playback, not to the notification, so pausing releases it.
+    private var playbackWakeLock: PowerManager.WakeLock? = null
 
     private val audioFocusListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
         when (focusChange) {
@@ -167,6 +175,7 @@ class BackgroundPlaybackService : Service() {
 
                 override fun onStop() {
                     PlaybackSessionHolder.stopAndReleaseAll()
+                    releasePlaybackWakeLock()
                     stopForegroundAndSelf()
                 }
             })
@@ -176,8 +185,13 @@ class BackgroundPlaybackService : Service() {
         serviceScope.launch {
             PlaybackSessionHolder.nowPlaying.collect { meta ->
                 if (meta == null) {
+                    releasePlaybackWakeLock()
                     stopForegroundAndSelf()
                 } else {
+                    // Hold the CPU awake for the entire playing session. Progress updates
+                    // re-emit this flow every second, so a lock lost to a transient pause is
+                    // re-acquired on the next tick.
+                    if (meta.isPlaying) acquirePlaybackWakeLock() else releasePlaybackWakeLock()
                     if (cachedArtworkVideoId != meta.videoId) {
                         cachedArtworkVideoId = meta.videoId
                         cachedArtworkBitmap = null
@@ -207,6 +221,7 @@ class BackgroundPlaybackService : Service() {
             ACTION_NEXT -> PlaybackSessionHolder.onSkipNext?.invoke()
             ACTION_STOP -> {
                 PlaybackSessionHolder.stopAndReleaseAll()
+                releasePlaybackWakeLock()
                 stopForegroundAndSelf()
                 return START_NOT_STICKY
             }
@@ -222,6 +237,7 @@ class BackgroundPlaybackService : Service() {
 
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (PlaybackSessionHolder.nowPlaying.value == null) {
+            releasePlaybackWakeLock()
             stopForegroundAndSelf()
         }
         super.onTaskRemoved(rootIntent)
@@ -230,6 +246,7 @@ class BackgroundPlaybackService : Service() {
     override fun onDestroy() {
         mediaSession.isActive = false
         mediaSession.release()
+        releasePlaybackWakeLock()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             audioFocusRequest?.let { request ->
                 if (::audioManager.isInitialized) {
@@ -431,6 +448,29 @@ class BackgroundPlaybackService : Service() {
     private fun stopForegroundAndSelf() {
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
+    }
+
+    private fun acquirePlaybackWakeLock() {
+        val lock = playbackWakeLock ?: run {
+            val powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                ?: return
+            powerManager.newWakeLock(
+                PowerManager.PARTIAL_WAKE_LOCK,
+                "FrontPorch:PlaybackWakeLock"
+            ).apply {
+                setReferenceCounted(false)
+            }.also { playbackWakeLock = it }
+        }
+        if (!lock.isHeld) {
+            runCatching { lock.acquire() }
+        }
+    }
+
+    private fun releasePlaybackWakeLock() {
+        playbackWakeLock?.let { lock ->
+            if (lock.isHeld) runCatching { lock.release() }
+        }
+        playbackWakeLock = null
     }
 
     private fun ensureNotificationChannel() {

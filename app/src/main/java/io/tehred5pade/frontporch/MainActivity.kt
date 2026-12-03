@@ -298,6 +298,12 @@ class MainActivity : ComponentActivity() {
             val settingsIndex = tabs.indexOf(AppTab.SETTINGS).coerceAtLeast(0)
             val pagerState = rememberPagerState(initialPage = 0) { tabs.size }
 
+            // Always open on the first tab, including when the system restored a saved
+            // pager position from a previous process.
+            LaunchedEffect(Unit) {
+                if (pagerState.currentPage != 0) pagerState.scrollToPage(0)
+            }
+
             // Tapping the already-selected tab bumps its tick. Every screen watches its own
             // tick to scroll back to the top and reload. A pending index handles tab taps
             // made while a detail route (channels, a video, …) is on screen: the pager is
@@ -1005,8 +1011,15 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 likedShortIds = userSettings.likedShortIds,
                                                 dislikedShortIds = userSettings.dislikedShortIds,
+                                                dislikedChannelCounts = userSettings.dislikedShortChannelCounts,
+                                                blockedShortChannelIds = userSettings.blockedShortChannelIds,
                                                 onLikeShort = { short -> shortsViewModel.likeShort(short) },
                                                 onDislikeShort = { short -> shortsViewModel.dislikeShort(short) },
+                                                onBlockChannel = { channelId, channelTitle ->
+                                                    scope.launch {
+                                                        shortsViewModel.blockChannel(channelId, channelTitle)
+                                                    }
+                                                },
                                                 isPageActive = pagerState.currentPage == shortsIndex,
                                                 maxStreamHeight = context.currentStreamMaxHeight(userSettings),
                                                 streamTargetFps = context.currentStreamTargetFps(userSettings),
@@ -1120,6 +1133,12 @@ class MainActivity : ComponentActivity() {
                                                 onDeleteShortFeedback = { videoId -> shortsViewModel.deleteShortFeedback(videoId) },
                                                 onDeleteShortFeedbacks = { videoIds -> shortsViewModel.deleteShortFeedbacks(videoIds) },
                                                 onClearShortsFeedback = { shortsViewModel.clearShortsFeedback().join() },
+                                                onAddManualSeedChannel = { input, onResult ->
+                                                    shortsViewModel.addManualSeedChannel(input, onResult)
+                                                },
+                                                onRemoveManualSeedChannel = { channelId ->
+                                                    shortsViewModel.removeManualSeedChannel(channelId)
+                                                },
                                                 topContentPadding = settingsTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
                                                 endContentPadding = feedEndClearance,

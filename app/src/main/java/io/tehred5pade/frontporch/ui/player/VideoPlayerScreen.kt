@@ -246,6 +246,9 @@ fun VideoPlayerScreen(
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
             .apply {
+                // Keep the CPU and network awake in the background; otherwise the decoder
+                // stalls once the device dozes and audio silently stops.
+                setWakeMode(C.WAKE_MODE_NETWORK)
                 playWhenReady = true
                 repeatMode = Player.REPEAT_MODE_OFF
                 trackSelectionParameters = trackSelectionParameters

@@ -3,6 +3,7 @@ package io.tehred5pade.frontporch
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.innertube.DatedShortItem
+import io.tehred5pade.frontporch.data.innertube.ShortsChannelPage
 import io.tehred5pade.frontporch.data.innertube.ShortsFeedSource
 import io.tehred5pade.frontporch.data.local.AffinityScoreEntity
 import io.tehred5pade.frontporch.data.local.ChannelAffinityEntity
@@ -17,6 +18,7 @@ import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.runBlocking
+import kotlin.random.Random
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -115,8 +117,10 @@ class ShortsFeedEngineTest {
 
     private class FakeShortsSource : ShortsFeedSource {
         val channelShorts = HashMap<String, List<ShortItem>>()
+        /** Optional multi-page Shorts tabs keyed by channel, used by the pagination test. */
+        val channelPages = HashMap<String, List<List<ShortItem>>>()
+        val pageRequests = mutableListOf<Pair<String, String?>>()
         val fetchedChannels = mutableListOf<String>()
-        val fetchLimits = HashMap<String, Int>()
         val searchedQueries = mutableListOf<String>()
         val followedChannels = HashMap<String, List<Pair<String, String>>>()
         val followedChannelCalls = mutableListOf<String>()
@@ -125,12 +129,33 @@ class ShortsFeedEngineTest {
             channelId: String,
             channelName: String,
             limit: Int
-        ): List<DatedShortItem> {
+        ): List<DatedShortItem> = channelShorts[channelId].orEmpty().map {
+            DatedShortItem(it, "2026-01-01T00:00:00Z")
+        }
+
+        override suspend fun fetchChannelShortsPage(
+            channelId: String,
+            channelName: String,
+            continuation: String?
+        ): ShortsChannelPage {
             fetchedChannels.add(channelId)
-            fetchLimits[channelId] = limit
-            return channelShorts[channelId].orEmpty().map {
-                DatedShortItem(it, "2026-01-01T00:00:00Z")
+            pageRequests.add(channelId to continuation)
+
+            val pages = channelPages[channelId]
+            if (pages == null) {
+                if (continuation != null) return ShortsChannelPage(emptyList(), null)
+                return ShortsChannelPage(channelShorts[channelId].orEmpty(), null)
             }
+
+            val index = if (continuation == null) {
+                0
+            } else {
+                continuation.removePrefix("page-").toIntOrNull()
+                    ?: return ShortsChannelPage(emptyList(), null)
+            }
+            val items = pages.getOrNull(index).orEmpty()
+            val next = if (index + 1 < pages.size) "page-${index + 1}" else null
+            return ShortsChannelPage(items, next)
         }
 
         override suspend fun fetchReelSequence(
@@ -246,7 +271,7 @@ class ShortsFeedEngineTest {
         assertFalse(source.fetchedChannels.contains("UCDEEP"))
         assertTrue(source.followedChannelCalls.contains("UCLIKE"))
         assertFalse(source.followedChannelCalls.contains("UCUPSELL"))
-        assertTrue(source.fetchLimits.getValue("UCLIKE") > source.fetchLimits.getValue("UC1"))
+        assertTrue(source.fetchedChannels.contains("UCLIKE"))
     }
 
     @Test
@@ -348,7 +373,6 @@ class ShortsFeedEngineTest {
 
         assertEquals(listOf("fresh"), feed.map { it.id })
         assertTrue(source.fetchedChannels.contains("UCBAD"))
-        assertTrue(source.fetchLimits.getValue("UCBAD") > 16)
     }
 
     @Test
@@ -374,5 +398,131 @@ class ShortsFeedEngineTest {
         val feed = fetch()
 
         assertEquals(listOf("a1", "b1", "a2", "b2"), feed.map { it.id })
+    }
+
+    @Test
+    fun feedReadsDeeperChannelPagesInsteadOfRepeatingTheFirstPage() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UC1", "Subscribed One"))
+        source.channelPages["UC1"] = listOf(
+            listOf(clip("page1", "UC1")),
+            listOf(clip("page2a", "UC1"), clip("page2b", "UC1"))
+        )
+
+        val first = fetch(count = 1)
+        assertEquals(listOf("page1"), first.map { it.id })
+
+        val second = fetch(count = 2)
+        assertEquals(setOf("page2a", "page2b"), second.map { it.id }.toSet())
+        assertTrue(source.pageRequests.contains("UC1" to null))
+        assertTrue(source.pageRequests.contains("UC1" to "page-1"))
+    }
+
+    @Test
+    fun likedChannelJumpChanceCanSwapInLikedChannelShorts() = runBlocking {
+        subscriptionDao.subscriptions = (1..5).map {
+            SubscriptionEntity("UC$it", "Subscribed $it")
+        }
+        subscriptionDao.subscriptions.forEach { sub ->
+            source.channelShorts[sub.channelId] = listOf(clip("sub${sub.channelId}", sub.channelId))
+        }
+        val likedSeed = clip("likedSeed", "UCLIKE")
+        source.channelShorts["UCLIKE"] = listOf(
+            likedSeed,
+            clip("liked1", "UCLIKE"),
+            clip("liked2", "UCLIKE"),
+            clip("liked3", "UCLIKE"),
+            clip("liked4", "UCLIKE")
+        )
+
+        val jumpyEngine = ShortsRecommendationEngine(
+            recommendationDao = dao,
+            subscriptionDao = subscriptionDao,
+            shortsService = source,
+            random = Random(0),
+            likedChannelJumpChance = 1.0
+        )
+        jumpyEngine.setLike(likedSeed)
+
+        val feed = jumpyEngine.fetchNextShorts(
+            existingIds = emptySet(),
+            lastChannelId = null,
+            count = 5,
+            settings = UserSettings(likedShortIds = setOf(likedSeed.id)),
+            visitorData = null
+        )
+
+        // Liked channels get priority in direct round-robin (2 slots per round).
+        assertEquals(listOf("liked1", "liked2"), feed.take(2).map { it.id })
+        assertTrue(feed.take(2).all { it.channelId == "UCLIKE" })
+    }
+
+    @Test
+    fun likedChannelJumpAlsoSwapsInSimilarFollowedChannels() = runBlocking {
+        subscriptionDao.subscriptions = (1..5).map {
+            SubscriptionEntity("UC$it", "Subscribed $it")
+        }
+        subscriptionDao.subscriptions.forEach { sub ->
+            source.channelShorts[sub.channelId] = listOf(clip("sub${sub.channelId}", sub.channelId))
+        }
+
+        val likedSeed = clip("likedSeed", "UCLIKE")
+        source.channelShorts["UCLIKE"] = listOf(likedSeed, clip("liked1", "UCLIKE"))
+        source.followedChannels["UCLIKE"] = listOf("UCFAM" to "Famous Creator")
+        source.channelShorts["UCFAM"] = listOf(
+            clip("similar1", "UCFAM"),
+            clip("similar2", "UCFAM")
+        )
+
+        val jumpyEngine = ShortsRecommendationEngine(
+            recommendationDao = dao,
+            subscriptionDao = subscriptionDao,
+            shortsService = source,
+            random = Random(0),
+            likedChannelJumpChance = 1.0
+        )
+        jumpyEngine.setLike(likedSeed)
+
+        val feed = jumpyEngine.fetchNextShorts(
+            existingIds = emptySet(),
+            lastChannelId = null,
+            count = 4,
+            settings = UserSettings(likedShortIds = setOf(likedSeed.id)),
+            visitorData = null
+        )
+
+        // The liked channel follows "UCFAM", so single-hop creator Shorts are interleaved at the 4% target ratio.
+        assertTrue(feed.isNotEmpty())
+        assertTrue(feed.any { it.channelId == "UCFAM" })
+        assertEquals(1, feed.count { it.channelId == "UCFAM" })
+        assertTrue(source.followedChannelCalls.contains("UCLIKE"))
+    }
+
+    @Test
+    fun feedInterleavesFourPercentSingleHopChannels() = runBlocking {
+        subscriptionDao.subscriptions = (1..30).map {
+            SubscriptionEntity("UC$it", "Subscribed $it")
+        }
+        subscriptionDao.subscriptions.forEach { sub ->
+            source.channelShorts[sub.channelId] = listOf(clip("sub${sub.channelId}", sub.channelId))
+        }
+
+        val likedSeed = clip("likedSeed", "UCLIKE")
+        source.channelShorts["UCLIKE"] = listOf(likedSeed)
+        source.followedChannels["UCLIKE"] = listOf(
+            "UCHOP1" to "Single Hop One"
+        )
+        source.channelShorts["UCHOP1"] = (1..5).map { clip("hop1_$it", "UCHOP1") }
+
+        engine.setLike(likedSeed)
+
+        val feed = fetch(
+            settings = UserSettings(likedShortIds = setOf(likedSeed.id)),
+            count = 25
+        )
+
+        assertEquals(25, feed.size)
+        // Verify exactly 1 (4% of 25) delivered item is from a single-hop channel (UCHOP1)
+        val singleHopCount = feed.count { it.channelId == "UCHOP1" }
+        assertEquals(1, singleHopCount)
     }
 }

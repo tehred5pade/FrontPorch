@@ -168,6 +168,8 @@ fun SettingsScreen(
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
     onClearShortsFeedback: suspend () -> Unit = {},
+    onAddManualSeedChannel: (String, (String) -> Unit) -> Unit = { _, _ -> },
+    onRemoveManualSeedChannel: (String) -> Unit = {},
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
     endContentPadding: Dp = 0.dp,
@@ -301,7 +303,9 @@ fun SettingsScreen(
                 recommendationDao = recommendationDao,
                 onDeleteShortFeedback = onDeleteShortFeedback,
                 onDeleteShortFeedbacks = onDeleteShortFeedbacks,
-                onClearShortsFeedback = onClearShortsFeedback
+                onClearShortsFeedback = onClearShortsFeedback,
+                onAddManualSeedChannel = onAddManualSeedChannel,
+                onRemoveManualSeedChannel = onRemoveManualSeedChannel
             )
         }
 
@@ -1281,7 +1285,9 @@ fun FullBackupSettingsSection(
     recommendationDao: RecommendationDao? = null,
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
-    onClearShortsFeedback: suspend () -> Unit = {}
+    onClearShortsFeedback: suspend () -> Unit = {},
+    onAddManualSeedChannel: (String, (String) -> Unit) -> Unit = { _, _ -> },
+    onRemoveManualSeedChannel: (String) -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -1426,6 +1432,102 @@ fun FullBackupSettingsSection(
                         overflow = TextOverflow.Ellipsis,
                         textAlign = TextAlign.Center
                     )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(16.dp))
+            SettingsText(
+                text = "Add Seed Channel (@handle or URL)",
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SettingsText(
+                text = "Manually add a creator handle (e.g. @Emlouisecutie or @emmaxllouise) to seed 1-hop recommendations.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+
+            var seedInput by remember { mutableStateOf("") }
+            var isAddingSeed by remember { mutableStateOf(false) }
+
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                OutlinedTextField(
+                    value = seedInput,
+                    onValueChange = { seedInput = it },
+                    placeholder = { Text("@Emlouisecutie or URL") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+
+                Button(
+                    enabled = seedInput.isNotBlank() && !isAddingSeed,
+                    onClick = {
+                        val input = seedInput.trim()
+                        if (input.isNotBlank()) {
+                            isAddingSeed = true
+                            onAddManualSeedChannel(input) { resultMsg ->
+                                isAddingSeed = false
+                                statusMessage = resultMsg
+                                seedInput = ""
+                            }
+                        }
+                    }
+                ) {
+                    Text(if (isAddingSeed) "Adding..." else "Add Seed")
+                }
+            }
+
+            val seedChannels = userSettings.manualSeedChannels
+            if (seedChannels.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(12.dp))
+                SettingsText(
+                    text = "Active Seed Channels:",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    seedChannels.forEach { entry ->
+                        val parts = entry.split("|")
+                        val channelId = parts.getOrNull(0).orEmpty()
+                        val channelTitle = parts.getOrNull(1).orEmpty().ifBlank { channelId }
+                        val handle = parts.getOrNull(2).orEmpty().ifBlank { channelTitle }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(
+                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(8.dp)
+                                )
+                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                        ) {
+                            Text(
+                                text = "$channelTitle ($handle)",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            IconButton(
+                                onClick = { onRemoveManualSeedChannel(channelId) },
+                                modifier = Modifier.size(28.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Remove seed",
+                                    tint = MaterialTheme.colorScheme.error
+                                )
+                            }
+                        }
+                    }
                 }
             }
 

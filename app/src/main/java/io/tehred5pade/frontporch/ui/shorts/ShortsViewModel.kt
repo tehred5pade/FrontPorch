@@ -11,8 +11,10 @@ import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.recommendation.ShortsRecommendationEngine
+import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
 import io.tehred5pade.frontporch.fetchVisitorData
+import io.tehred5pade.frontporch.shorts.PoolChannelEntity
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -217,13 +219,18 @@ class ShortsViewModel(
         return !SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)
     }
 
-    private val recommendationDao = FrontPorchDatabase.getDatabase(application).recommendationDao()
+    private val database = FrontPorchDatabase.getDatabase(application)
+    private val recommendationDao = database.recommendationDao()
+    private val twoHopDao = database.twoHopShortsDao()
+    private val searchRepository = YouTubeSearchRepository(okHttpClient)
 
     private val recommendationEngine = ShortsRecommendationEngine(
-        recommendationDao,
-        subscriptionDao,
-        shortsService,
-        logFeed = { message -> android.util.Log.d("FRONTPORCH_SHORTS", message) }
+        recommendationDao = recommendationDao,
+        subscriptionDao = subscriptionDao,
+        shortsService = shortsService,
+        logFeed = { message -> android.util.Log.d("FRONTPORCH_SHORTS", message) },
+        twoHopDao = twoHopDao,
+        searchRepository = searchRepository
     )
 
     init {
@@ -314,9 +321,11 @@ class ShortsViewModel(
 
             launch(Dispatchers.IO) {
                 val enriched = resolveIdentityForFeedback(short)
+                val targetChannelId = enriched.channelId.ifBlank { short.channelId }
+                val targetTitle = enriched.channelTitle.ifBlank { short.channelTitle }
                 if (enriched != short && enriched.channelId.isNotBlank()) {
                     // Store the creator with the Like so the feedback list and channel block stay
-                    // accurate. It is never used to discover more Shorts.
+                    // accurate.
                     settingsRepository.updateShortFeedbackChannel(short.id, enriched.channelId)
                     recommendationEngine.noteResolvedChannel(
                         videoId = short.id,
@@ -324,7 +333,52 @@ class ShortsViewModel(
                         channelTitle = enriched.channelTitle
                     )
                 }
+                if (targetChannelId.isNotBlank()) {
+                    twoHopDao.upsertChannel(
+                        PoolChannelEntity(
+                            channelUrl = targetChannelId,
+                            channelName = targetTitle,
+                            sourceTier = 1,
+                            poolWeight = 6.0
+                        )
+                    )
+                    recommendationEngine.expandSeedChannel(targetChannelId, targetTitle)
+                }
             }
+        }
+    }
+
+    fun addManualSeedChannel(input: String, onResult: (String) -> Unit = {}) {
+        viewModelScope.launch(Dispatchers.IO) {
+            val resolved = searchRepository.resolveHandleOrUrlToChannel(input)
+            if (resolved != null) {
+                val (channelId, channelTitle) = resolved
+                settingsRepository.addManualSeedChannel(channelId, channelTitle, input)
+                twoHopDao.upsertChannel(
+                    PoolChannelEntity(
+                        channelUrl = channelId,
+                        channelName = channelTitle,
+                        sourceTier = 1,
+                        poolWeight = 6.0
+                    )
+                )
+                val count = recommendationEngine.expandSeedChannel(channelId, channelTitle)
+                reloadFeed()
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onResult("Added seed channel: $channelTitle ($count 1-hop channels discovered)")
+                }
+            } else {
+                kotlinx.coroutines.withContext(Dispatchers.Main) {
+                    onResult("Could not resolve channel for input: $input")
+                }
+            }
+        }
+    }
+
+    fun removeManualSeedChannel(channelId: String) {
+        viewModelScope.launch {
+            settingsRepository.removeManualSeedChannel(channelId)
+            reloadFeed()
         }
     }
 
@@ -360,6 +414,26 @@ class ShortsViewModel(
                     )
                     removeDislikedShortFromFeed(enriched)
                 }
+            }
+        }
+    }
+
+    /**
+     * User-initiated Shorts-tab block. Persisted through the settings store so it survives
+     * restarts, then the in-memory feed drops every Short from that channel.
+     */
+    fun blockChannel(channelId: String, channelTitle: String) {
+        viewModelScope.launch {
+            settingsRepository.blockShortChannel(channelId.trim())
+            val settings = settingsRepository.settingsFlow.first()
+            val cleanId = channelId.trim()
+            _shorts.update { list ->
+                list.filterNot { it.channelId == cleanId }
+            }
+            // Re-derive the allowed set from the fresh block state so any queued Shorts from
+            // this creator disappear even if a batch was already sitting in the pager.
+            _shorts.update { list ->
+                list.filter { isAllowedShort(it, settings) }
             }
         }
     }

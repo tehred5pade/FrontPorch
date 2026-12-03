@@ -218,27 +218,127 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
     }
 
     /**
+     * Resolves a handle (e.g. "@Emlouisecutie"), channel URL, or UC... ID to a canonical
+     * (channelId, channelTitle) pair.
+     */
+    suspend fun resolveHandleOrUrlToChannel(input: String): Pair<String, String>? =
+        withContext(Dispatchers.IO) {
+            val trimmed = input.trim()
+            if (trimmed.isBlank()) return@withContext null
+
+            val cleanHandle = when {
+                trimmed.startsWith("https://") || trimmed.startsWith("http://") -> {
+                    val path = trimmed.substringAfter("youtube.com/").substringAfter("youtu.be/")
+                    when {
+                        path.contains("@") -> "@" + path.substringAfter("@").substringBefore("/").substringBefore("?")
+                        path.startsWith("channel/") -> path.substringAfter("channel/").substringBefore("/").substringBefore("?")
+                        path.startsWith("c/") -> "@" + path.substringAfter("c/").substringBefore("/").substringBefore("?")
+                        else -> trimmed
+                    }
+                }
+                else -> trimmed
+            }
+
+            if (cleanHandle.startsWith("UC") && cleanHandle.length == 24) {
+                val json = browseChannel(cleanHandle, null)
+                val title = json?.let { extractChannelTitle(it) }.orEmpty().ifBlank { cleanHandle }
+                return@withContext cleanHandle to title
+            }
+
+            val handleQuery = if (cleanHandle.startsWith("@")) cleanHandle else "@$cleanHandle"
+            val json = browseChannel(handleQuery, null)
+            if (json != null) {
+                val resolvedId = json.optJSONObject("header")
+                    ?.optJSONObject("c4TabbedHeaderRenderer")
+                    ?.optString("channelId").orEmpty()
+                    .ifBlank {
+                        json.optJSONObject("metadata")
+                            ?.optJSONObject("channelMetadataRenderer")
+                            ?.optString("externalId").orEmpty()
+                    }
+                val resolvedTitle = extractChannelTitle(json)
+                if (resolvedId.startsWith("UC")) {
+                    return@withContext resolvedId to resolvedTitle.ifBlank { handleQuery }
+                }
+            }
+
+            // Fallback to search
+            val searchResults = runCatching { searchFirstPage(handleQuery, filter = SearchFilter.CHANNELS).items }
+                .getOrDefault(emptyList())
+                .filterIsInstance<YouTubeSearchResult.Channel>()
+            val matched = searchResults.firstOrNull() ?: return@withContext null
+            matched.id to matched.title
+        }
+
+    private fun extractChannelTitle(node: JSONObject): String {
+        val header = node.optJSONObject("header")
+        val c4Header = header?.optJSONObject("c4TabbedHeaderRenderer")
+        val c4Title = c4Header?.optString("title").orEmpty()
+        if (c4Title.isNotBlank()) return c4Title
+
+        val meta = node.optJSONObject("metadata")?.optJSONObject("channelMetadataRenderer")
+        val metaTitle = meta?.optString("title").orEmpty()
+        if (metaTitle.isNotBlank()) return metaTitle
+
+        return readText(header?.optJSONObject("pageHeaderRenderer")?.optJSONObject("pageTitle"))
+    }
+
+    private val handleRegex = Regex("@[A-Za-z0-9._-]{3,30}")
+    private val urlHandleRegex = Regex("""youtube\.com/(@[A-Za-z0-9._-]{3,30}|channel/UC[A-Za-z0-9_-]{22}|c/[A-Za-z0-9._-]{3,30})""")
+    private val ignoredHandles = setOf(
+        "@shorts", "@youtube", "@gmail", "@admin", "@help", "@info", "@support", "@video", "@music"
+    )
+
+    fun extractHandlesFromText(text: String): List<String> {
+        if (text.isBlank()) return emptyList()
+        val found = mutableListOf<String>()
+
+        handleRegex.findAll(text).forEach { match ->
+            val h = match.value.lowercase()
+            if (h !in ignoredHandles && h.length >= 4) {
+                found.add(h)
+            }
+        }
+
+        urlHandleRegex.findAll(text).forEach { match ->
+            val matchVal = match.groupValues[1]
+            if (matchVal.startsWith("@")) {
+                val h = matchVal.lowercase()
+                if (h !in ignoredHandles && h.length >= 4) found.add(h)
+            } else {
+                found.add(matchVal)
+            }
+        }
+
+        return found.distinct()
+    }
+
+    /**
      * Reads the "Channels"/"Following" tab of a channel page. Unlike a name-based channel
      * search this returns the creators the channel actually links to, which is what the Shorts
      * one-hop source is supposed to be.
      */
     suspend fun fetchChannelsFollowedBy(channelId: String): List<YouTubeSearchResult.Channel> =
         withContext(Dispatchers.IO) {
-            if (!channelId.startsWith("UC")) return@withContext emptyList()
-            val cached = synchronized(followedChannelCache) { followedChannelCache[channelId] }
+            val resolvedId = if (channelId.startsWith("UC")) {
+                channelId
+            } else {
+                resolveHandleOrUrlToChannel(channelId)?.first ?: return@withContext emptyList()
+            }
+            val cached = synchronized(followedChannelCache) { followedChannelCache[resolvedId] }
             if (cached != null) return@withContext cached
 
-            val initial = browseChannel(channelId, null) ?: return@withContext emptyList()
+            val initial = browseChannel(resolvedId, null) ?: return@withContext emptyList()
             val params = findChannelsTabParams(initial)
             val root = browseChannel(
-                channelId,
+                resolvedId,
                 params ?: "EgZjaGFubmVscw==" // protobuf field for the channel "channels" tab
             ) ?: initial
 
             val found = LinkedHashMap<String, String>()
             collectBrowseChannels(root, found)
             if (found.isEmpty() && root !== initial) collectBrowseChannels(initial, found)
-            found.remove(channelId) // a channel's own ID is not something it follows
+            found.remove(resolvedId) // a channel's own ID is not something it follows
 
             val result = found.map { (id, title) ->
                 YouTubeSearchResult.Channel(
@@ -249,7 +349,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                     avatarUrl = ""
                 )
             }
-            synchronized(followedChannelCache) { followedChannelCache[channelId] = result }
+            synchronized(followedChannelCache) { followedChannelCache[resolvedId] = result }
             result
         }
 

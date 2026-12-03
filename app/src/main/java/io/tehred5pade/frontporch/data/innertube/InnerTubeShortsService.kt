@@ -28,6 +28,12 @@ private const val WEB_CLIENT_VERSION = "2.20261101.00.00"
 /** InnerTube tab selector for a channel's Shorts grid; the VLUUSH playlist browse ID is gone. */
 private const val CHANNEL_SHORTS_TAB_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
 
+/**
+ * Continuation pages can return more items than the first page. Read the whole page so the
+ * next continuation token never skips items that this response already contained.
+ */
+private const val CHANNEL_SHORTS_PAGE_LIMIT = 200
+
 data class DatedShortItem(
     val item: ShortItem,
     val publishedIso: String
@@ -49,6 +55,27 @@ class InnerTubeShortsService(
 
     override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> =
         searchRepository.fetchChannelsFollowedBy(channelId).map { it.id to it.title }
+
+    override suspend fun fetchRelatedCreators(videoId: String): List<Pair<String, String>> =
+        withContext(Dispatchers.IO) {
+            if (videoId.isBlank()) return@withContext emptyList()
+            val (items, _) = runCatching {
+                fetchReelSequence(
+                    seedVideoId = videoId,
+                    continuation = null,
+                    visitorData = null,
+                    preferredAudioLanguage = "en"
+                )
+            }.getOrDefault(emptyList<ShortItem>() to null)
+
+            items.mapNotNull { item ->
+                val id = item.channelId.trim()
+                val title = item.channelTitle.trim().removePrefix("@")
+                if (id.startsWith("UC") && title.isNotBlank()) {
+                    id to title
+                } else null
+            }.distinctBy { it.first }
+        }
 
     override suspend fun searchShortsByQuery(
         query: String,
@@ -260,6 +287,56 @@ class InnerTubeShortsService(
         }
     }
 
+    /**
+     * One page of the channel's Shorts tab. The recommendation engine keeps the returned
+     * continuation per channel, so each load-more pass reads a deeper page instead of
+     * re-reading the same first page forever.
+     */
+    override suspend fun fetchChannelShortsPage(
+        channelId: String,
+        channelName: String,
+        continuation: String?
+    ): ShortsChannelPage = withContext(Dispatchers.IO) {
+        if (!channelId.startsWith("UC")) {
+            return@withContext ShortsChannelPage(emptyList(), null, success = false)
+        }
+
+        val (rawJson, code) = runCatching {
+            browseChannelShorts(channelId, continuation)
+        }.getOrElse { error ->
+            Log.w(LOGCAT_TAG, "channel shorts page failed for $channelId: ${error.message}")
+            return@withContext ShortsChannelPage(emptyList(), null, success = false)
+        }
+
+        if (code != 200) {
+            Log.w(LOGCAT_TAG, "channel shorts page HTTP $code for $channelId")
+            return@withContext ShortsChannelPage(emptyList(), null, success = false)
+        }
+
+        runCatching {
+            val root = JSONObject(rawJson)
+            val items = mutableListOf<ShortItem>()
+            val seen = mutableSetOf<String>()
+            collectChannelShorts(
+                root,
+                channelId,
+                channelName,
+                items,
+                seen,
+                CHANNEL_SHORTS_PAGE_LIMIT
+            )
+            val next = findBrowseContinuation(root)
+            Log.d(
+                LOGCAT_TAG,
+                "channel shorts page $channelId parsed=${items.size} continuation=${next != null}"
+            )
+            ShortsChannelPage(items, next, success = true)
+        }.getOrElse { error ->
+            Log.w(LOGCAT_TAG, "channel shorts page parse failed for $channelId: ${error.message}")
+            ShortsChannelPage(emptyList(), null, success = false)
+        }
+    }
+
     private fun browseChannelShorts(channelId: String, continuation: String?): Pair<String, Int> {
         val clientObj = JSONObject().apply {
             put("clientName", "WEB")
@@ -289,23 +366,66 @@ class InnerTubeShortsService(
         }
     }
 
-    private fun findBrowseContinuation(node: Any?): String? {
+    private fun findBrowseContinuation(node: Any?): String? =
+        // The page header/description also carries engagement-panel continuation tokens.
+        // Prefer the Shorts grid so those never get sent back as a page cursor.
+        findContinuationUnderRenderer(node, "richGridRenderer")
+            ?: findContinuationUnderRenderer(node, "gridRenderer")
+            ?: findContinuationToken(node)
+
+    private fun findContinuationUnderRenderer(node: Any?, rendererKey: String): String? {
         when (node) {
             is JSONObject -> {
-                val token = node.optJSONObject("continuationItemRenderer")
-                    ?.optJSONObject("continuationEndpoint")
-                    ?.optString("token")
-                    .takeUnless { it.isNullOrBlank() }
-                if (!token.isNullOrBlank()) return token
-
+                node.optJSONObject(rendererKey)?.let { renderer ->
+                    findContinuationToken(renderer)?.let { return it }
+                }
                 val keys = node.keys()
                 while (keys.hasNext()) {
-                    findBrowseContinuation(node.get(keys.next()))?.let { return it }
+                    findContinuationUnderRenderer(node.get(keys.next()), rendererKey)?.let {
+                        return it
+                    }
                 }
             }
             is JSONArray -> {
                 for (i in 0 until node.length()) {
-                    findBrowseContinuation(node.get(i))?.let { return it }
+                    findContinuationUnderRenderer(node.get(i), rendererKey)?.let { return it }
+                }
+            }
+        }
+        return null
+    }
+
+    private fun findContinuationToken(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                // Current WEB responses put the token inside continuationCommand; older
+                // responses exposed it directly on continuationEndpoint, and legacy
+                // renderers used nextContinuationData.continuation.
+                val renderer = node.optJSONObject("continuationItemRenderer")
+                val endpoint = renderer?.optJSONObject("continuationEndpoint")
+                val token = endpoint?.optJSONObject("continuationCommand")
+                    ?.optString("token")
+                    ?.takeUnless { it.isNullOrBlank() }
+                    ?: endpoint?.optString("token")?.takeUnless { it.isNullOrBlank() }
+                    ?: renderer?.optJSONObject("nextContinuationData")
+                        ?.optString("continuation")
+                        ?.takeUnless { it.isNullOrBlank() }
+                    ?: node.optJSONObject("continuationCommand")
+                        ?.optString("token")
+                        ?.takeUnless { it.isNullOrBlank() }
+                    ?: node.optJSONObject("nextContinuationData")
+                        ?.optString("continuation")
+                        ?.takeUnless { it.isNullOrBlank() }
+                if (!token.isNullOrBlank()) return token
+
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findContinuationToken(node.get(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findContinuationToken(node.get(i))?.let { return it }
                 }
             }
         }

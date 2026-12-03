@@ -220,7 +220,9 @@ fun FeedScreen(
     val app = context.applicationContext as FrontPorchApp
     val okHttpClient = app.okHttpClient
 
-    val subscriptions by viewModel.subscriptions.collectAsState()
+    val subscriptionsState by viewModel.subscriptions.collectAsState()
+    // Null until Room emits; see FeedViewModel.subscriptions.
+    val subscriptions = subscriptionsState
     val videos by viewModel.videos.collectAsState()
     val isRefreshing by viewModel.isRefreshing.collectAsState()
     val isLoadingMore by viewModel.isLoadingMore.collectAsState()
@@ -471,7 +473,9 @@ fun FeedScreen(
         modifier = Modifier.fillMaxSize(),
         color = MaterialTheme.colorScheme.background
     ) {
-        if (subscriptions.isEmpty()) {
+        // A null list means Room has not emitted yet. Wait for the real result so the
+        // import prompt never flashes over the feed while the app is starting.
+        if (subscriptions != null && subscriptions.isEmpty()) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
@@ -511,6 +515,16 @@ fun FeedScreen(
                 indicator = {}
             ) {
                 when {
+                    videos.isEmpty() && (subscriptions == null || (isRefreshing && errorMessage == null)) -> {
+                        // Cold start / first refresh: show progress instead of an empty-feed
+                        // message that would be replaced a moment later.
+                        Box(
+                            modifier = Modifier.fillMaxSize(),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator()
+                        }
+                    }
                     videos.isEmpty() -> {
                         Box(
                             modifier = Modifier
@@ -521,7 +535,7 @@ fun FeedScreen(
                             Column(horizontalAlignment = Alignment.CenterHorizontally) {
                                 Text(
                                     text = errorMessage
-                                        ?: "Loaded ${subscriptions.size} channels, but no recent videos appeared.",
+                                        ?: "Loaded ${subscriptions?.size ?: 0} channels, but no recent videos appeared.",
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))

@@ -38,11 +38,15 @@ class FeedViewModel(
     private val cacheStore: FeedCacheStore
 ) : ViewModel() {
 
-    val subscriptions: StateFlow<List<SubscriptionEntity>> =
+    /**
+     * Null until Room emits its first result. The UI uses that to avoid flashing the
+     * "no subscriptions" empty state while the database is still loading at app start.
+     */
+    val subscriptions: StateFlow<List<SubscriptionEntity>?> =
         subscriptionDao.observeAll().stateIn(
             scope = viewModelScope,
             started = SharingStarted.WhileSubscribed(5_000),
-            initialValue = emptyList()
+            initialValue = null
         )
 
     /** How many newest cached rows are visible. Grows as the user scrolls. */
@@ -114,7 +118,7 @@ class FeedViewModel(
         }
     }
 
-    fun refreshFeed(subs: List<SubscriptionEntity> = subscriptions.value) {
+    fun refreshFeed(subs: List<SubscriptionEntity> = subscriptions.value.orEmpty()) {
         if (subs.isEmpty() || _isRefreshing.value) return
         _isRefreshing.value = true
 
@@ -146,7 +150,7 @@ class FeedViewModel(
 
     fun loadNextPage() {
         if (_isLoadingMore.value || isEndReached || _isRefreshing.value) return
-        val subs = subscriptions.value
+        val subs = subscriptions.value.orEmpty()
         if (subs.isEmpty()) return
 
         val currentLimit = pageLimit.value

@@ -9,11 +9,11 @@ import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -27,7 +27,6 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -46,7 +45,6 @@ import androidx.compose.material.icons.automirrored.filled.Sort
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
-import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
@@ -66,7 +64,6 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -81,12 +78,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -104,7 +98,6 @@ import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import io.tehred5pade.frontporch.R
 import io.tehred5pade.frontporch.data.download.VideoDownloadManager
-import io.tehred5pade.frontporch.data.innertube.formatDurationSeconds
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
 import io.tehred5pade.frontporch.data.local.WatchProgressRepository
@@ -118,11 +111,12 @@ import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.common.InlineMenu
 import io.tehred5pade.frontporch.ui.common.frostedGlass
 import io.tehred5pade.frontporch.ui.components.ResumeProgressBar
+import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
 import io.tehred5pade.frontporch.ui.feed.DurationBadge
 import io.tehred5pade.frontporch.ui.feed.WatchProgressBar
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.PlayerGestureOverlay
-import io.tehred5pade.frontporch.ui.player.SegmentedDotScrubber
+import io.tehred5pade.frontporch.ui.player.VideoPlayerControlsOverlay
 import io.tehred5pade.frontporch.ui.playlist.PlaylistDialog
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
@@ -506,6 +500,7 @@ fun DownloadsScreen(
                             isSelectionMode = isSelectionMode,
                             isSelected = item.videoId in selectedVideoIds,
                             isMenuExpanded = menuExpandedForId == item.videoId,
+                            isLandscape = isLandscape,
                             hazeState = hazeState,
                             glassStyle = glassStyle,
                             onClick = {
@@ -593,6 +588,7 @@ fun DownloadsScreen(
                             isSelectionMode = isSelectionMode,
                             isSelected = item.videoId in selectedVideoIds,
                             isMenuExpanded = menuExpandedForId == item.videoId,
+                            isLandscape = isLandscape,
                             hazeState = hazeState,
                             glassStyle = glassStyle,
                             onClick = {
@@ -822,6 +818,7 @@ private fun DownloadedVideoRow(
     isSelectionMode: Boolean,
     isSelected: Boolean,
     isMenuExpanded: Boolean,
+    isLandscape: Boolean = false,
     hazeState: HazeState? = null,
     glassStyle: HazeStyle? = null,
     onClick: () -> Unit,
@@ -869,7 +866,11 @@ private fun DownloadedVideoRow(
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
             Row(
-                verticalAlignment = Alignment.CenterVertically,
+                verticalAlignment = if (isLandscape) {
+                    Alignment.Top
+                } else {
+                    Alignment.CenterVertically
+                },
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(8.dp)
@@ -922,6 +923,7 @@ private fun DownloadedVideoRow(
                         text = item.title,
                         style = MaterialTheme.typography.titleSmall,
                         color = scheme.onSurface,
+                        minLines = if (isLandscape) 2 else 1,
                         maxLines = 2,
                         overflow = TextOverflow.Ellipsis
                     )
@@ -933,7 +935,26 @@ private fun DownloadedVideoRow(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    if (!item.isShort) {
+                    if (isLandscape) {
+                        // Always reserve the resume slot so cells with and without a
+                        // resume point keep the same height and the thumbnails stay
+                        // aligned across the grid row.
+                        Box(
+                            modifier = Modifier
+                                .padding(top = 6.dp)
+                                .fillMaxWidth()
+                                .height(6.dp)
+                        ) {
+                            if (!item.isShort) {
+                                ResumeProgressBar(
+                                    fraction = watchedFraction,
+                                    durationMs = item.durationSeconds.toLong() * 1000L,
+                                    showLabel = false,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                        }
+                    } else if (!item.isShort) {
                         ResumeProgressBar(
                             fraction = watchedFraction,
                             durationMs = item.durationSeconds.toLong() * 1000L,
@@ -983,9 +1004,6 @@ fun OfflineVideoPlayer(
     playerGesturesEnabled: Boolean = true
 ) {
     val context = LocalContext.current
-    val configuration = LocalConfiguration.current
-    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
-    val density = LocalDensity.current
 
     var currentIndex by remember(playlist, startIndex) {
         mutableIntStateOf(startIndex.coerceIn(0, playlist.lastIndex.coerceAtLeast(0)))
@@ -993,11 +1011,11 @@ fun OfflineVideoPlayer(
     val currentVideo = playlist.getOrNull(currentIndex) ?: return
     val markedWatchedIds = remember(playlist) { mutableStateListOf<String>() }
 
-    var dragOffsetX by remember { mutableFloatStateOf(0f) }
     var showControls by remember { mutableStateOf(true) }
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
+    // Horizontal swipe-to-seek comes from PlayerGestureOverlay.
+    var isGestureScrubbing by remember { mutableStateOf(false) }
     var playbackError by remember(currentVideo.videoId) { mutableStateOf<String?>(null) }
+    val latestVideo by rememberUpdatedState(currentVideo)
 
     BackHandler {
         onClose()
@@ -1013,6 +1031,9 @@ fun OfflineVideoPlayer(
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
             .apply {
+                // Local files only, so a local wake lock is enough to keep the decoder alive
+                // when the screen turns off.
+                setWakeMode(C.WAKE_MODE_LOCAL)
                 playWhenReady = true
                 // Downloaded videos play once; reaching the end closes instead of looping.
                 repeatMode = Player.REPEAT_MODE_OFF
@@ -1032,6 +1053,11 @@ fun OfflineVideoPlayer(
             playbackError = "This video's file is missing from storage."
             return@LaunchedEffect
         }
+        // Starting another item from the playlist should behave like opening it fresh.
+        showControls = true
+        isGestureScrubbing = false
+        currentSeconds = 0L
+        durationSeconds = currentVideo.durationSeconds.toLong()
         playbackError = null
         val fileUri = resolveDownloadedMediaUri(currentVideo.localVideoPath)
         exoPlayer.setMediaItem(MediaItem.fromUri(fileUri))
@@ -1049,15 +1075,15 @@ fun OfflineVideoPlayer(
 
     // Button overlays time out after 3 seconds and hand control back to the gesture
     // layer (when the user has gestures enabled in Settings).
-    LaunchedEffect(showControls, isScrubbing) {
-        if (showControls && !isScrubbing) {
+    LaunchedEffect(showControls, isGestureScrubbing) {
+        if (showControls && !isGestureScrubbing) {
             delay(3000L)
             showControls = false
         }
     }
 
     // When the current downloaded video ends, mark watched and close back to downloads tab
-    DisposableEffect(exoPlayer, playlist) {
+    DisposableEffect(exoPlayer) {
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
@@ -1075,9 +1101,10 @@ fun OfflineVideoPlayer(
                     // Freeze at the end so a late recomposition cannot restart the file.
                     exoPlayer.playWhenReady = false
                     exoPlayer.pause()
-                    if (currentVideo.videoId !in markedWatchedIds) {
-                        markedWatchedIds.add(currentVideo.videoId)
-                        onMarkVideoWatched(currentVideo.videoId)
+                    val endedVideo = latestVideo
+                    if (endedVideo.videoId !in markedWatchedIds) {
+                        markedWatchedIds.add(endedVideo.videoId)
+                        onMarkVideoWatched(endedVideo.videoId)
                     }
                     onClose()
                 }
@@ -1116,12 +1143,12 @@ fun OfflineVideoPlayer(
 
     // Poll progress, skip sponsor segments, and trigger the watched checkmark
     val latestShowControls by rememberUpdatedState(showControls)
-    val latestIsScrubbing by rememberUpdatedState(isScrubbing)
+    val latestIsGestureScrubbing by rememberUpdatedState(isGestureScrubbing)
     LaunchedEffect(exoPlayer, currentVideo.videoId, activeOfflineSegments, categoryBehaviors, sponsorBlockEnabled) {
         while (true) {
             val isPlaying = exoPlayer.isPlaying
             val pollDelay = when {
-                latestIsScrubbing -> 200L
+                latestIsGestureScrubbing -> 200L
                 !isPlaying -> 1000L
                 latestShowControls -> 250L
                 else -> 500L
@@ -1129,11 +1156,12 @@ fun OfflineVideoPlayer(
             delay(pollDelay)
             val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
             val durMs = exoPlayer.duration.takeIf { it > 0L } ?: (currentVideo.durationSeconds.toLong() * 1000L)
-            currentSeconds = posMs / 1000L
             durationSeconds = durMs / 1000L
 
-            if ((latestShowControls || latestIsScrubbing) && !latestIsScrubbing && durMs > 0L) {
-                scrubFraction = (posMs.toFloat() / durMs.toFloat()).coerceIn(0f, 1f)
+            // While the user is swipe-scrubbing the player is seeking continuously;
+            // don't overwrite the UI with intermediate samples.
+            if (!latestIsGestureScrubbing) {
+                currentSeconds = posMs / 1000L
             }
 
             if (sponsorBlockEnabled && activeOfflineSegments.isNotEmpty()) {
@@ -1181,33 +1209,17 @@ fun OfflineVideoPlayer(
         }
     }
 
-    val dismissThresholdPx = with(density) { 100.dp.toPx() }
+    // Shared by the swipe gesture and the replay/forward buttons.
+    fun seekBy(deltaMs: Long) {
+        val duration = exoPlayer.duration
+        val maxMs = if (duration > 0L) duration else Long.MAX_VALUE
+        val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, maxMs)
+        exoPlayer.seekTo(target)
+    }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .graphicsLayer {
-                translationX = dragOffsetX
-                alpha = (1f - (dragOffsetX / (dismissThresholdPx * 3.5f))).coerceIn(0.15f, 1f)
-            }
-            .pointerInput(Unit) {
-                detectHorizontalDragGestures(
-                    onDragEnd = {
-                        if (dragOffsetX > dismissThresholdPx) {
-                            onClose()
-                        } else {
-                            dragOffsetX = 0f
-                        }
-                    },
-                    onDragCancel = {
-                        dragOffsetX = 0f
-                    },
-                    onHorizontalDrag = { change, dragAmount ->
-                        change.consume()
-                        dragOffsetX = (dragOffsetX + dragAmount).coerceAtLeast(0f)
-                    }
-                )
-            }
             .background(Color.Black)
     ) {
         AndroidView(
@@ -1233,113 +1245,76 @@ fun OfflineVideoPlayer(
             localThumbnailPath = currentVideo.localThumbnailPath,
             durationMs = durationSeconds * 1000L,
             currentPositionMs = currentSeconds * 1000L,
-            onTogglePlayPause = {
-                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-            },
-            onSeekRelative = { deltaMs: Long ->
-                val target = (exoPlayer.currentPosition + deltaMs).coerceIn(0L, exoPlayer.duration.coerceAtLeast(0L))
-                exoPlayer.seekTo(target)
-            },
+            onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
+            onSeekRelative = { deltaMs: Long -> seekBy(deltaMs) },
             onSeekToMs = { targetMs: Long -> exoPlayer.seekTo(targetMs) },
             // Tapping only opens the overlays; once they are up, a tap does nothing so
             // the 3-second timeout can hand control back to the gesture layer.
             onSingleTap = {
                 if (!showControls) showControls = true
             },
+            onScrubStart = { isGestureScrubbing = true },
+            onScrubEnd = { isGestureScrubbing = false },
             modifier = Modifier.fillMaxSize(),
             // Controls sit above the gesture layer so their buttons receive taps;
             // taps on the video surface fall through to the gesture layer.
             foregroundContent = {
-                if (showControls) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .background(Color.Black.copy(alpha = 0.45f))
-                    ) {
-                        IconButton(
-                            onClick = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                            },
-                            modifier = Modifier
-                                .align(Alignment.Center)
-                                .size(64.dp)
-                        ) {
-                            Icon(
-                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                                contentDescription = if (isPlaying) "Pause" else "Play",
-                                tint = Color.White,
-                                modifier = Modifier.size(36.dp)
-                            )
-                        }
+                VideoPlayerControlsOverlay(
+                    visible = showControls,
+                    isPlaying = isPlaying,
+                    currentSeconds = currentSeconds,
+                    durationSeconds = durationSeconds,
+                    hasPreviousVideo = currentIndex > 0,
+                    hasNextVideo = currentIndex < playlist.lastIndex,
+                    sponsorSegments = activeOfflineSegments,
+                    showQualityButton = false,
+                    showCaptionButton = false,
+                    onPreviousVideo = { if (currentIndex > 0) currentIndex-- },
+                    onReplay10 = { seekBy(-10_000L) },
+                    onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
+                    onForward10 = { seekBy(10_000L) },
+                    onNextVideo = { if (currentIndex < playlist.lastIndex) currentIndex++ },
+                    onSeekToSeconds = { targetSec -> exoPlayer.seekTo(targetSec * 1000L) },
+                    // This player is always full screen (unlike the embedded streaming
+                    // surface), so keep the bottom bar clear of the system nav gesture area.
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .navigationBarsPadding()
+                )
 
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .navigationBarsPadding()
-                                .padding(bottom = if (isLandscape) 0.dp else 76.dp)
-                                .padding(horizontal = 16.dp, vertical = 8.dp)
-                                .align(Alignment.BottomCenter)
-                        ) {
-                            Row(
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text(
-                                    text = formatDurationSeconds(currentSeconds.toInt()),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White
-                                )
-                                Text(
-                                    text = formatDurationSeconds(durationSeconds.toInt()),
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color.White.copy(alpha = 0.7f)
-                                )
-                            }
-                            Spacer(modifier = Modifier.height(4.dp))
-                            SegmentedDotScrubber(
-                                value = scrubFraction,
-                                durationSeconds = durationSeconds,
-                                sponsorSegments = activeOfflineSegments,
-                                onValueChange = { newVal: Float ->
-                                    isScrubbing = true
-                                    scrubFraction = newVal
-                                },
-                                onValueChangeFinished = {
-                                    isScrubbing = false
-                                    val targetMs = (scrubFraction * (durationSeconds * 1000L)).toLong()
-                                    exoPlayer.seekTo(targetMs)
-                                }
-                            )
-                        }
-                    }
+                // Same thin playhead the streaming player shows while its controls are hidden.
+                if (!showControls && durationSeconds > 0L) {
+                    ThemedProgressBar(
+                        progress = (currentSeconds.toFloat() / durationSeconds.toFloat())
+                            .coerceIn(0f, 1f),
+                        isPlaying = isPlaying,
+                        height = 3.dp,
+                        activeColor = MaterialTheme.colorScheme.primary,
+                        trackColor = Color.White.copy(alpha = 0.2f),
+                        enableGyro = true,
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(3.dp)
+                    )
                 }
 
-                if (showControls) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                // Same floating pill the streaming player shows after a sponsor skip.
+                offlineSkipBannerText?.let { banner ->
+                    Surface(
+                        color = Color.Black.copy(alpha = 0.80f),
+                        shape = RoundedCornerShape(20.dp),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.18f)),
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .align(Alignment.TopCenter)
-                            .background(Color.Black.copy(alpha = 0.35f))
-                            .statusBarsPadding()
-                            .padding(horizontal = 16.dp, vertical = 12.dp)
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 14.dp, bottom = 54.dp)
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = currentVideo.title,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = Color.White,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = currentVideo.channelName,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.7f),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
+                        Text(
+                            text = banner,
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelMedium,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
+                        )
                     }
                 }
             }

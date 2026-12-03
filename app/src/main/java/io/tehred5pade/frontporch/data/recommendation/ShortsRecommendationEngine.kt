@@ -1,15 +1,17 @@
 package io.tehred5pade.frontporch.data.recommendation
 
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
-import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.innertube.ShortsFeedSource
 import io.tehred5pade.frontporch.data.local.RecommendationDao
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.prefs.ShortRepeatCooldown
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.util.ShortsLanguageFilter
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
+import io.tehred5pade.frontporch.shorts.PoolChannelEntity
+import io.tehred5pade.frontporch.shorts.TwoHopShortsDao
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -18,6 +20,8 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.concurrent.ConcurrentHashMap
+import kotlin.random.Random
 
 /**
  * Deliberately bounded Shorts feed.
@@ -35,7 +39,12 @@ class ShortsRecommendationEngine(
     private val recommendationDao: RecommendationDao,
     private val subscriptionDao: SubscriptionDao,
     private val shortsService: ShortsFeedSource,
-    private val logFeed: (String) -> Unit = {}
+    private val logFeed: (String) -> Unit = {},
+    private val random: Random = Random.Default,
+    /** Chance per delivered Short to swap in one from a channel the user liked. */
+    private val likedChannelJumpChance: Double = 0.50,
+    private val twoHopDao: TwoHopShortsDao? = null,
+    private val searchRepository: YouTubeSearchRepository? = null
 ) {
     companion object {
         const val WATCH_COMPLETE_PERCENT = 85.0
@@ -50,10 +59,6 @@ class ShortsRecommendationEngine(
         private const val MAX_ONE_HOP_CHANNELS_PER_LIKE = 8
         private const val MAX_ONE_HOP_CHANNELS = 60
 
-        private const val SUBSCRIBED_FETCH_LIMIT = 16
-        private const val LIKED_FETCH_LIMIT = 40
-        private const val ONE_HOP_FETCH_LIMIT = 8
-
         private const val SEEN_RETENTION_MS = 90L * 24 * 60 * 60 * 1000
         private const val MAX_MIX_ITEMS = 256
     }
@@ -61,17 +66,8 @@ class ShortsRecommendationEngine(
     private data class ChannelCandidate(
         val id: String,
         val name: String,
-        val subscribed: Boolean,
-        val liked: Boolean,
-        val oneHop: Boolean
-    ) {
-        val fetchLimit: Int
-            get() = when {
-                liked -> LIKED_FETCH_LIMIT
-                oneHop -> ONE_HOP_FETCH_LIMIT
-                else -> SUBSCRIBED_FETCH_LIMIT
-            }
-    }
+        val liked: Boolean
+    )
 
     private data class ChannelFetch(
         val channel: ChannelCandidate,
@@ -90,6 +86,14 @@ class ShortsRecommendationEngine(
     /** Cached one-hop channels, invalidated when liked/blocked/direct channel sets change. */
     private val oneHopChannels = LinkedHashMap<String, String>()
     private var oneHopSignature: String? = null
+
+    /** True until the first feed fetch of a session; that fetch skips repeat fallback. */
+    private var freshSession = true
+
+    /** Next Shorts-tab continuation per channel, so load-more reads deeper pages. */
+    private val channelContinuations = ConcurrentHashMap<String, String>()
+    /** Channels whose Shorts tab returned its final page this session. */
+    private val exhaustedChannels = ConcurrentHashMap.newKeySet<String>()
 
     suspend fun fetchNextShorts(
         existingIds: Set<String>,
@@ -117,7 +121,7 @@ class ShortsRecommendationEngine(
 
             if (candidatePool.size < count) {
                 val known = candidatePool.mapTo(HashSet()) { it.id }
-                val gathered = gatherCandidates(settings, feedback)
+                val gathered = gatherCandidates(settings, feedback, seenIds)
                     .filterNot { it.id in existingIds || it.id in known }
                 candidatePool.addAll(gathered)
                 logFeed("shorts sources subscribed+liked+likedOneHop fetched=${gathered.size}")
@@ -131,23 +135,40 @@ class ShortsRecommendationEngine(
             val (recentlySeen, unseen) = available.partition { item ->
                 isSeenRecently(item, settings, seenIds, now)
             }
-            val ordered = orderRoundRobin(unseen, lastChannelId, likedIds)
-                .take(count)
-                .toMutableList()
+
+            // Separate unseen items into single-hop channels vs direct subscription/liked channels
+            val (singleHopUnseen, directUnseen) = unseen.partition { item ->
+                item.channelId in oneHopChannels.keys
+            }
+
+            val orderedSingleHop = orderRoundRobin(singleHopUnseen, lastChannelId, likedIds)
+            val orderedDirect = orderRoundRobin(directUnseen, lastChannelId, likedIds)
+
+            val ordered = interleaveProportionally(orderedSingleHop, orderedDirect, count, ratio = 0.04).toMutableList()
+
             var repeatCount = 0
 
             // Never leave the user with a feed that cannot scroll. Once every allowed Short
             // has been seen inside the cooldown window, repeat older Shorts that are not
             // already queued. "Never Repeat" is an explicit choice, so it stays strict.
-            if (ordered.size < count && settings.repeatCooldown != ShortRepeatCooldown.NEVER) {
+            // The first fetch of a session skips the repeat fallback so app starts do not
+            // replay an already-seen list.
+            if (ordered.size < count && !freshSession && settings.repeatCooldown != ShortRepeatCooldown.NEVER) {
                 val alreadyOrdered = ordered.mapTo(HashSet()) { it.id }
-                val repeats = orderRoundRobin(
-                    recentlySeen.filterNot { it.id in alreadyOrdered },
-                    lastChannelId,
-                    likedIds
-                ).take(count - ordered.size)
+                val remainingRecentlySeen = recentlySeen.filterNot { it.id in alreadyOrdered }
+
+                val (singleHopSeen, directSeen) = remainingRecentlySeen.partition { item ->
+                    item.channelId in oneHopChannels.keys
+                }
+
+                val orderedSingleHopSeen = orderRoundRobin(singleHopSeen, lastChannelId, likedIds)
+                val orderedDirectSeen = orderRoundRobin(directSeen, lastChannelId, likedIds)
+
+                val needed = count - ordered.size
+                val repeats = interleaveProportionally(orderedSingleHopSeen, orderedDirectSeen, needed, ratio = 0.04)
+
                 repeatCount = repeats.size
-                ordered += repeats
+                ordered.addAll(repeats)
             }
 
             val handedOut = ordered.mapTo(HashSet()) { it.id }
@@ -155,11 +176,60 @@ class ShortsRecommendationEngine(
 
             logFeed(
                 "shorts feed subscribed+liked+likedOneHop handedOut=${ordered.size} " +
-                    "unseen=${unseen.size} repeats=$repeatCount " +
+                    "unseen=${unseen.size} singleHopUnseen=${singleHopUnseen.size} repeats=$repeatCount " +
                     "pool=${candidatePool.size}"
             )
+            if (ordered.isNotEmpty()) {
+                freshSession = false
+            }
             ordered
         }
+    }
+
+    private fun interleaveProportionally(
+        singleHop: List<ShortItem>,
+        direct: List<ShortItem>,
+        count: Int,
+        ratio: Double = 0.04
+    ): List<ShortItem> {
+        if (count <= 0) return emptyList()
+
+        val targetSingleHop = if (singleHop.isNotEmpty()) {
+            (count * ratio).toInt().coerceAtLeast(1).coerceAtMost(singleHop.size).coerceAtMost(count)
+        } else 0
+
+        val chosenSingleHop = singleHop.take(targetSingleHop).toMutableList()
+        val chosenDirect = direct.take(count - chosenSingleHop.size).toMutableList()
+
+        if (chosenDirect.size < count - chosenSingleHop.size) {
+            val extraNeeded = count - chosenSingleHop.size - chosenDirect.size
+            val extraSingleHop = singleHop.drop(chosenSingleHop.size).take(extraNeeded)
+            chosenSingleHop.addAll(extraSingleHop)
+        }
+
+        if (chosenSingleHop.isEmpty()) return chosenDirect.take(count)
+        if (chosenDirect.isEmpty()) return chosenSingleHop.take(count)
+
+        val result = mutableListOf<ShortItem>()
+        val total = chosenSingleHop.size + chosenDirect.size
+        val step = if (chosenSingleHop.size > 0) (total / chosenSingleHop.size).coerceAtLeast(1) else total
+
+        var sIdx = 0
+        var dIdx = 0
+
+        for (i in 0 until total) {
+            val wantSingleHop = (i + 1) % step == 0 && sIdx < chosenSingleHop.size
+            if (wantSingleHop || dIdx >= chosenDirect.size) {
+                if (sIdx < chosenSingleHop.size) {
+                    result.add(chosenSingleHop[sIdx++])
+                } else if (dIdx < chosenDirect.size) {
+                    result.add(chosenDirect[dIdx++])
+                }
+            } else if (dIdx < chosenDirect.size) {
+                result.add(chosenDirect[dIdx++])
+            }
+        }
+        return result.take(count)
     }
 
     /**
@@ -208,12 +278,27 @@ class ShortsRecommendationEngine(
 
     private suspend fun gatherCandidates(
         settings: UserSettings,
-        feedback: ChannelFeedback
+        feedback: ChannelFeedback,
+        seenIds: Set<String>
     ): List<ShortItem> {
         val subscriptions = runCatching { subscriptionDao.getAllOnce() }
             .getOrDefault(emptyList())
             .filter { it.channelId.isNotBlank() }
-        if (subscriptions.isEmpty() && feedback.likedChannelIds.isEmpty()) return emptyList()
+
+        val manualSeeds = settings.manualSeedChannels.mapNotNull { entry ->
+            val parts = entry.split("|")
+            if (parts.isNotEmpty() && parts[0].isNotBlank()) {
+                val cId = parts[0].trim()
+                val cName = if (parts.size > 1 && parts[1].isNotBlank()) parts[1].trim() else cId
+                ChannelCandidate(id = cId, name = cName, liked = true)
+            } else null
+        }
+
+        val poolChannels = runCatching { twoHopDao?.getActivePoolChannels() }.getOrNull().orEmpty()
+
+        if (subscriptions.isEmpty() && feedback.likedChannelIds.isEmpty() && manualSeeds.isEmpty() && poolChannels.isEmpty()) {
+            return emptyList()
+        }
 
         val blocked = feedback.blockedChannelIds
         val subscribedChannels = subscriptions
@@ -223,9 +308,7 @@ class ShortsRecommendationEngine(
                 ChannelCandidate(
                     id = sub.channelId,
                     name = sub.name,
-                    subscribed = true,
-                    liked = sub.channelId in feedback.likedChannelIds,
-                    oneHop = false
+                    liked = sub.channelId in feedback.likedChannelIds
                 )
             }
 
@@ -239,16 +322,30 @@ class ShortsRecommendationEngine(
                 ChannelCandidate(
                     id = channelId,
                     name = name,
-                    subscribed = false,
-                    liked = true,
-                    oneHop = false
+                    liked = true
                 )
             )
             directIds.add(channelId)
         }
 
+        for (m in manualSeeds) {
+            if (m.id !in directIds && m.id !in blocked && !isPlaceholderCreator(m.name)) {
+                likedChannels.add(m)
+                directIds.add(m.id)
+            }
+        }
+
         val likedSeeds = subscribedChannels.filter { it.liked } + likedChannels
         refreshOneHopChannels(likedSeeds, directIds, blocked)
+
+        // Include channels stored in local Room database (twoHopDao pool channels)
+        for (poolCh in poolChannels) {
+            val cId = poolCh.channelUrl.trim()
+            val cName = poolCh.channelName.trim().removePrefix("@")
+            if (cId.startsWith("UC") && cId !in directIds && cId !in blocked && cName.isNotBlank() && !isPlaceholderCreator(cName)) {
+                oneHopChannels.putIfAbsent(cId, cName)
+            }
+        }
 
         val oneHopChannelList = oneHopChannels
             .filterNot { (id, _) -> id in directIds || id in blocked }
@@ -256,9 +353,7 @@ class ShortsRecommendationEngine(
                 ChannelCandidate(
                     id = id,
                     name = name,
-                    subscribed = false,
-                    liked = false,
-                    oneHop = true
+                    liked = false
                 )
             }
 
@@ -272,17 +367,20 @@ class ShortsRecommendationEngine(
         val fetched = coroutineScope {
             channels.map { channel ->
                 async {
-                    val items = runCatching {
-                        shortsService.fetchChannelShorts(
-                            channelId = channel.id,
-                            channelName = channel.name,
-                            limit = channel.fetchLimit
-                        ).map { it.item }
-                    }.getOrDefault(emptyList())
+                    val items = fetchChannelItemsUntilUnseen(channel, settings, seenIds)
                     ChannelFetch(channel, items)
                 }
             }.awaitAll()
         }
+
+        val oneHopItems = fetched.asSequence()
+            .filter { it.channel.id in oneHopChannels.keys }
+            .flatMap { it.items }
+            .toList()
+        logFeed(
+            "shorts oneHopChannels=${oneHopChannelList.size} " +
+                "oneHopFetched=${oneHopItems.size} allFetched=${fetched.sumOf { it.items.size }}"
+        )
 
         val known = HashSet<String>()
         return fetched.asSequence()
@@ -292,25 +390,107 @@ class ShortsRecommendationEngine(
             .toList()
     }
 
+    private suspend fun fetchChannelItemsUntilUnseen(
+        channel: ChannelCandidate,
+        settings: UserSettings,
+        seenIds: Set<String>,
+        maxPagesPerPass: Int = 4
+    ): List<ShortItem> {
+        val accumulated = mutableListOf<ShortItem>()
+        var pagesFetched = 0
+        val now = System.currentTimeMillis()
+
+        while (pagesFetched < maxPagesPerPass && channel.id !in exhaustedChannels) {
+            val pageItems = fetchNextChannelPage(channel)
+            if (pageItems.isEmpty()) break
+            accumulated.addAll(pageItems)
+            pagesFetched++
+
+            val hasUnseen = pageItems.any { item ->
+                !isSeenRecently(item, settings, seenIds, now)
+            }
+            if (hasUnseen) break
+        }
+        return accumulated
+    }
+
+    /**
+     * Fetches the deepest not-yet-read Shorts page for a channel. The first call reads page
+     * one; later calls follow the stored continuation, which is what lets the feed keep
+     * scrolling instead of returning the same first page as duplicates.
+     */
+    private suspend fun fetchNextChannelPage(channel: ChannelCandidate): List<ShortItem> {
+        if (channel.id in exhaustedChannels) return emptyList()
+
+        val continuation = channelContinuations[channel.id]
+        val page = runCatching {
+            shortsService.fetchChannelShortsPage(
+                channelId = channel.id,
+                channelName = channel.name,
+                continuation = continuation
+            )
+        }.getOrNull()
+
+        // A network failure must not permanently exhaust the channel; retry it next pass.
+        if (page == null || !page.success) return emptyList()
+
+        val next = page.nextContinuation?.takeIf { it.isNotBlank() }
+        if (next != null) {
+            channelContinuations[channel.id] = next
+        } else {
+            channelContinuations.remove(channel.id)
+            // An empty first page can be a transient bot/HTTP-200 error, so do not write
+            // that channel off for the whole session. A real final page has items.
+            if (page.items.isNotEmpty() || continuation != null) {
+                exhaustedChannels.add(channel.id)
+            }
+        }
+        return page.items
+    }
+
     private suspend fun refreshOneHopChannels(
         likedChannels: List<ChannelCandidate>,
         directIds: Set<String>,
         blockedChannels: Set<String>
     ) {
+        val feedbackList = runCatching { recommendationDao.getAllFeedback() }.getOrDefault(emptyList())
+        val likedVideoIdsByChannel = feedbackList
+            .filter { it.feedbackType == FEEDBACK_LIKE }
+            .groupBy({ it.channelId }, { it.videoId })
+        val allLikedVideoIds = feedbackList
+            .filter { it.feedbackType == FEEDBACK_LIKE }
+            .map { it.videoId }
+            .filter { it.isNotBlank() }
+
         val signature = listOf(
             likedChannels.map { it.id }.sorted().joinToString("|"),
             directIds.sorted().joinToString("|"),
-            blockedChannels.sorted().joinToString("|")
+            blockedChannels.sorted().joinToString("|"),
+            allLikedVideoIds.sorted().joinToString("|")
         ).joinToString("#")
         if (signature == oneHopSignature) return
 
         oneHopSignature = signature
         oneHopChannels.clear()
-        // Only liked channels seed a hop. Nothing discovered here is ever used as a seed.
+
         for (liked in likedChannels.take(MAX_LIKED_HOP_SEEDS)) {
-            val followed = runCatching { shortsService.fetchFollowedChannels(liked.id) }
+            var followed = runCatching { shortsService.fetchFollowedChannels(liked.id) }
                 .getOrDefault(emptyList())
                 .take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
+
+            if (followed.isEmpty()) {
+                val videoIds = likedVideoIdsByChannel[liked.id].orEmpty()
+                val relatedList = mutableListOf<Pair<String, String>>()
+                for (videoId in videoIds.take(3)) {
+                    val rel = runCatching { shortsService.fetchRelatedCreators(videoId) }
+                        .getOrDefault(emptyList())
+                    relatedList.addAll(rel)
+                    if (relatedList.size >= MAX_ONE_HOP_CHANNELS_PER_LIKE) break
+                }
+                followed = relatedList.take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
+            }
+
+            logFeed("shorts likedHop seed=${liked.id} followed=${followed.size}")
             for ((id, name) in followed) {
                 val cleanId = id.trim()
                 val cleanName = name.trim().removePrefix("@")
@@ -321,11 +501,130 @@ class ShortsRecommendationEngine(
                     continue
                 }
                 oneHopChannels.putIfAbsent(cleanId, cleanName)
+                twoHopDao?.insertIfAbsent(
+                    PoolChannelEntity(
+                        channelUrl = cleanId,
+                        channelName = cleanName,
+                        sourceTier = 2,
+                        discoveredViaChannelUrl = liked.id,
+                        poolWeight = 3.5
+                    )
+                )
                 if (oneHopChannels.size >= MAX_ONE_HOP_CHANNELS) break
             }
             if (oneHopChannels.size >= MAX_ONE_HOP_CHANNELS) break
         }
+
+        // Fallback: if oneHopChannels is still empty but the user has liked video IDs, fetch related creators for those liked videos directly
+        if (oneHopChannels.isEmpty() && allLikedVideoIds.isNotEmpty()) {
+            for (videoId in allLikedVideoIds.take(MAX_LIKED_HOP_SEEDS)) {
+                val rel = runCatching { shortsService.fetchRelatedCreators(videoId) }
+                    .getOrDefault(emptyList())
+                for ((id, name) in rel) {
+                    val cleanId = id.trim()
+                    val cleanName = name.trim().removePrefix("@")
+                    if (!cleanId.startsWith("UC") || cleanId in directIds ||
+                        cleanId in blockedChannels || cleanName.isBlank() ||
+                        isPlaceholderCreator(cleanName)
+                    ) {
+                        continue
+                    }
+                    oneHopChannels.putIfAbsent(cleanId, cleanName)
+                    twoHopDao?.insertIfAbsent(
+                        PoolChannelEntity(
+                            channelUrl = cleanId,
+                            channelName = cleanName,
+                            sourceTier = 2,
+                            discoveredViaChannelUrl = videoId,
+                            poolWeight = 3.5
+                        )
+                    )
+                    if (oneHopChannels.size >= MAX_ONE_HOP_CHANNELS) break
+                }
+                if (oneHopChannels.size >= MAX_ONE_HOP_CHANNELS) break
+            }
+        }
+
         logFeed("shorts likedOneHop channels=${oneHopChannels.size} from=${likedChannels.size}")
+    }
+
+    suspend fun expandSeedChannel(
+        channelId: String,
+        channelName: String
+    ): Int = withContext(Dispatchers.IO) {
+        var count = 0
+
+        // 1. Scrape Creator's Public "Channels" Tab (Featured Channels)
+        val followed = runCatching { shortsService.fetchFollowedChannels(channelId) }
+            .getOrDefault(emptyList())
+        for ((fId, fName) in followed) {
+            val cleanId = fId.trim()
+            val cleanName = fName.trim().removePrefix("@")
+            if (cleanId.startsWith("UC") && cleanName.isNotBlank() && !isPlaceholderCreator(cleanName)) {
+                oneHopChannels.putIfAbsent(cleanId, cleanName)
+                twoHopDao?.insertIfAbsent(
+                    PoolChannelEntity(
+                        channelUrl = cleanId,
+                        channelName = cleanName,
+                        sourceTier = 2,
+                        discoveredViaChannelUrl = channelId,
+                        poolWeight = 3.5
+                    )
+                )
+                count++
+            }
+        }
+
+        // 2. Collab & Search Expansion: search "<channelName> collab"
+        val collabQuery = "$channelName collab"
+        val searchResults = runCatching { shortsService.searchShortsByQuery(collabQuery, null, null, "en") }
+            .getOrNull()?.getOrNull().orEmpty()
+        for (item in searchResults) {
+            val cId = item.channelId.trim()
+            val cName = item.channelTitle.trim().removePrefix("@")
+            if (cId.startsWith("UC") && cId != channelId && cName.isNotBlank() && !isPlaceholderCreator(cName)) {
+                oneHopChannels.putIfAbsent(cId, cName)
+                twoHopDao?.insertIfAbsent(
+                    PoolChannelEntity(
+                        channelUrl = cId,
+                        channelName = cName,
+                        sourceTier = 2,
+                        discoveredViaChannelUrl = channelId,
+                        poolWeight = 3.5
+                    )
+                )
+                count++
+            }
+        }
+
+        // 3. Audio & Handle Extraction from channel Shorts
+        val channelPage = runCatching { shortsService.fetchChannelShortsPage(channelId, channelName, null) }.getOrNull()
+        if (channelPage != null) {
+            for (short in channelPage.items.take(8)) {
+                val repo = searchRepository
+                if (repo != null) {
+                    val handles = repo.extractHandlesFromText(short.title)
+                    for (handle in handles) {
+                        val resolved = repo.resolveHandleOrUrlToChannel(handle)
+                        if (resolved != null && resolved.first.startsWith("UC") && resolved.first != channelId) {
+                            oneHopChannels.putIfAbsent(resolved.first, resolved.second)
+                            twoHopDao?.insertIfAbsent(
+                                PoolChannelEntity(
+                                    channelUrl = resolved.first,
+                                    channelName = resolved.second,
+                                    sourceTier = 2,
+                                    discoveredViaChannelUrl = channelId,
+                                    poolWeight = 3.5
+                                )
+                            )
+                            count++
+                        }
+                    }
+                }
+            }
+        }
+        logFeed("expandSeedChannel for $channelId found $count neighbor channels")
+        count
     }
 
     private fun isAllowed(
@@ -405,21 +704,24 @@ class ShortsRecommendationEngine(
         }
 
         val ordered = ArrayList<ShortItem>(items.size)
-        var index = 0
+        // A per-channel cursor is required: liked channels take two slots per round, and a
+        // shared round index would add the same item twice instead of advancing.
+        val positions = HashMap<String, Int>()
         while (ordered.size < items.size) {
             var added = false
             for (key in keys) {
                 val group = groups.getValue(key)
                 val perRound = if (key in likedChannelIds) 2 else 1
                 repeat(perRound) {
-                    if (index < group.size) {
-                        ordered.add(group[index])
+                    val position = positions[key] ?: 0
+                    if (position < group.size) {
+                        ordered.add(group[position])
+                        positions[key] = position + 1
                         added = true
                     }
                 }
             }
             if (!added) break
-            index++
         }
         return ordered
     }
@@ -454,6 +756,35 @@ class ShortsRecommendationEngine(
                     timestamp = System.currentTimeMillis()
                 )
             )
+            // Liking a new creator should make its Shorts tab eligible from the top again,
+            // even if an earlier discovery pass had already walked it to the end.
+            if (feedbackType == FEEDBACK_LIKE) {
+                if (short.channelId.isNotBlank()) {
+                    exhaustedChannels.remove(short.channelId)
+                    channelContinuations.remove(short.channelId)
+                }
+                val repo = searchRepository
+                if (repo != null && short.title.isNotBlank()) {
+                    val handles = repo.extractHandlesFromText(short.title)
+                    for (handle in handles) {
+                        val resolved = runCatching { repo.resolveHandleOrUrlToChannel(handle) }.getOrNull()
+                        if (resolved != null && resolved.first.startsWith("UC") && resolved.first != short.channelId) {
+                            val (cId, cTitle) = resolved
+                            oneHopChannels.putIfAbsent(cId, cTitle)
+                            twoHopDao?.insertIfAbsent(
+                                PoolChannelEntity(
+                                    channelUrl = cId,
+                                    channelName = cTitle,
+                                    sourceTier = 2,
+                                    discoveredViaChannelUrl = short.channelId.ifBlank { short.id },
+                                    poolWeight = 3.5
+                                )
+                            )
+                            logFeed("setLike discovered tagged collaborator $cTitle ($cId) from handle $handle")
+                        }
+                    }
+                }
+            }
             recordSeenInternal(short)
         }
 
@@ -537,8 +868,14 @@ class ShortsRecommendationEngine(
         recommendationDao.pruneSeenOlderThan(System.currentTimeMillis() - SEEN_RETENTION_MS)
     }
 
-    /** Drops queued Shorts after the user clears their Shorts profile. */
+    /** Drops queued Shorts and pagination cursors when the user clears their Shorts profile. */
     suspend fun resetFeedback() = withContext(Dispatchers.IO) {
-        poolMutex.withLock { candidatePool.clear() }
+        poolMutex.withLock {
+            candidatePool.clear()
+            channelContinuations.clear()
+            exhaustedChannels.clear()
+            oneHopChannels.clear()
+            oneHopSignature = null
+        }
     }
 }

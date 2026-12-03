@@ -125,6 +125,9 @@ data class ShortLaunchRequest(
 private fun isResumed(lifecycle: Lifecycle?): Boolean =
     lifecycle == null || lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
 
+/** Dislikes required before the Shorts tab offers a channel-block action. */
+private const val SHORTS_BLOCK_DISLIKE_THRESHOLD = 5
+
 @OptIn(UnstableApi::class)
 @Composable
 fun ShortsScreen(
@@ -146,8 +149,11 @@ fun ShortsScreen(
     subscribedChannelIds: Set<String> = emptySet(),
     likedShortIds: Set<String> = emptySet(),
     dislikedShortIds: Set<String> = emptySet(),
+    dislikedChannelCounts: Map<String, Int> = emptyMap(),
+    blockedShortChannelIds: Set<String> = emptySet(),
     onLikeShort: (ShortItem) -> Unit = {},
     onDislikeShort: (ShortItem) -> Unit = {},
+    onBlockChannel: (String, String) -> Unit = { _, _ -> },
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onNavigateToSubscriptions: () -> Unit = {}
@@ -565,11 +571,32 @@ fun ShortsScreen(
 
     // Trigger pagination 10 Shorts before the end for seamless infinite scrolling.
     // Never fetch more while the tab is off-screen — that keeps loading in the background.
-    LaunchedEffect(pagerState.currentPage, shorts.size, isPageActive) {
-        if (!isPageActive) return@LaunchedEffect
-        if (pagerState.currentPage >= shorts.size - 10) {
-            onLoadMore()
+    // A load that overlaps another one used to be dropped on the floor: the trigger only
+    // re-ran when the page or list size changed, which never happens while the user sits on
+    // the last Short. Watching isLoading lets the trigger retry after that pass finishes,
+    // with a small cap so an genuinely exhausted feed cannot spin forever.
+    var loadMoreAttemptedAtSize by remember { mutableStateOf(-1) }
+    var emptyLoadMorePasses by remember { mutableStateOf(0) }
+    LaunchedEffect(pagerState.currentPage, shorts.size, isPageActive, isLoading) {
+        if (!isPageActive || isLoading || shorts.isEmpty()) return@LaunchedEffect
+
+        if (loadMoreAttemptedAtSize >= 0) {
+            if (shorts.size > loadMoreAttemptedAtSize) {
+                emptyLoadMorePasses = 0
+            } else {
+                emptyLoadMorePasses++
+            }
+            loadMoreAttemptedAtSize = -1
         }
+
+        if (pagerState.currentPage < shorts.size - 10) {
+            emptyLoadMorePasses = 0
+            return@LaunchedEffect
+        }
+        if (emptyLoadMorePasses >= 4) return@LaunchedEffect
+
+        loadMoreAttemptedAtSize = shorts.size
+        onLoadMore()
     }
 
     // Resolve only the next couple of Shorts. A 10-Short burst of player requests is what
@@ -661,6 +688,8 @@ fun ShortsScreen(
         if (!isPageActive) return@LaunchedEffect
         val currentIndex = pagerState.currentPage
         val currentShort = shorts.getOrNull(currentIndex) ?: return@LaunchedEffect
+
+        viewModel.recordShortViewed(currentShort.id)
 
         if (lastActiveIndex in shorts.indices && lastActiveIndex != currentIndex) {
             val prevShort = shorts[lastActiveIndex]
@@ -1012,6 +1041,29 @@ fun ShortsScreen(
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelMedium
                             )
+                        }
+
+                        // The user opts out of a creator's Shorts only after a real dislike
+                        // streak on the channel. At that point the block action is offered right
+                        // next to the subscribe pill instead of hidden somewhere else.
+                        val channelDislikes = dislikedChannelCounts[channelId] ?: 0
+                        val canBlockChannel = channelDislikes >= SHORTS_BLOCK_DISLIKE_THRESHOLD &&
+                            channelId !in blockedShortChannelIds
+                        if (canBlockChannel) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.Red.copy(alpha = 0.85f))
+                                    .clickable { onBlockChannel(channelId, channelLabel) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "Block",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
                         }
                     }
                 }

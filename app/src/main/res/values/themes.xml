@@ -1,7 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.FrontPorch" parent="android:Theme.Material.Light.NoActionBar">
-        <item name="android:windowBackground">@android:color/transparent</item>
+    <style name="Theme.FrontPorch.Base" parent="android:Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/splash_background</item>
         <item name="android:windowDisablePreview">true</item>
     </style>
+
+    <style name="Theme.FrontPorch" parent="Theme.FrontPorch.Base" />
 </resources>

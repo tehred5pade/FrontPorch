@@ -84,7 +84,8 @@ data class UserSettings(
     val likedShortChannelIds: Set<String> = emptySet(),
     val dislikedShortIds: Set<String> = emptySet(),
     val dislikedShortChannelCounts: Map<String, Int> = emptyMap(),
-    val blockedShortChannelIds: Set<String> = emptySet()
+    val blockedShortChannelIds: Set<String> = emptySet(),
+    val manualSeedChannels: Set<String> = emptySet()
 )
 
 internal data class ParsedShortFeedback(
@@ -173,6 +174,7 @@ class UserSettingsRepository(private val context: Context) {
         val ALLOW_HIGH_RES_DOWNLOADS_LEGACY = booleanPreferencesKey("allow_high_res_downloads")
         val PLAYER_GESTURES_ENABLED = booleanPreferencesKey("player_gestures_enabled")
         val SHORT_FEEDBACK = stringSetPreferencesKey("short_feedback")
+        val BLOCKED_SHORT_CHANNELS = stringSetPreferencesKey("blocked_short_channels")
         val ENABLED_TABS = stringSetPreferencesKey("enabled_tabs")
         val ENABLED_TRENDING_CATEGORIES = stringSetPreferencesKey("enabled_trending_categories")
         val PODCAST_AUTO_REFRESH = booleanPreferencesKey("podcast_auto_refresh")
@@ -180,6 +182,7 @@ class UserSettingsRepository(private val context: Context) {
         val PODCAST_TAB_ADDED = booleanPreferencesKey("podcast_tab_added")
         val HIDE_PLAYED_PODCAST_EPISODES = booleanPreferencesKey("hide_played_podcast_episodes")
         val PLAYED_PODCAST_EPISODES = stringSetPreferencesKey("played_podcast_episodes")
+        val MANUAL_SEED_CHANNELS = stringSetPreferencesKey("manual_seed_channels")
     }
 
     val settingsFlow: Flow<UserSettings> = UserSettingsDataStore.getInstance(context).data.map { prefs ->
@@ -231,7 +234,8 @@ class UserSettingsRepository(private val context: Context) {
             likedShortChannelIds = feedback.likedChannelIds,
             dislikedShortIds = feedback.dislikedIds,
             dislikedShortChannelCounts = feedback.dislikedChannelCounts,
-            blockedShortChannelIds = feedback.blockedChannelIds
+            blockedShortChannelIds = feedback.blockedChannelIds + (prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()),
+            manualSeedChannels = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet()
         )
     }
 
@@ -427,10 +431,54 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
+    /** Adds a Shorts-tab channel to the explicit block list so it stops appearing in feeds. */
+    suspend fun blockShortChannel(channelId: String) {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()
+            if (channelId.isBlank() || channelId in existing) return@edit
+            prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] = existing + channelId
+        }
+    }
+
+    /** Removes a channel from the explicit Shorts-tab block list. */
+    suspend fun unblockShortChannel(channelId: String) {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()
+            if (channelId.isBlank()) return@edit
+            prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] = existing - channelId
+        }
+    }
+
+    /** Clears every explicit Shorts-tab channel block. */
+    suspend fun clearShortBlockedChannels() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs.remove(PreferencesKeys.BLOCKED_SHORT_CHANNELS)
+        }
+    }
+
     suspend fun updateDownloadUris(videoUri: String?, audioUri: String?) {
         UserSettingsDataStore.getInstance(context).edit { prefs ->
             if (videoUri != null) prefs[PreferencesKeys.VIDEO_DOWNLOAD_URI] = videoUri
             if (audioUri != null) prefs[PreferencesKeys.AUDIO_DOWNLOAD_URI] = audioUri
+        }
+    }
+
+    suspend fun addManualSeedChannel(channelId: String, channelTitle: String, handle: String) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet()
+            val filtered = existing.filterNot { it.startsWith("$cleanId|") }.toSet()
+            prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] = filtered + "$cleanId|$channelTitle|$handle"
+        }
+    }
+
+    suspend fun removeManualSeedChannel(channelId: String) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet()
+            prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] = existing.filterNot { it.startsWith("$cleanId|") }.toSet()
         }
     }
 }

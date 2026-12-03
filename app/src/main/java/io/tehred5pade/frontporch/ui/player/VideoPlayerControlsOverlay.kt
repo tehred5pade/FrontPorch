@@ -77,6 +77,10 @@ fun VideoPlayerControlsOverlay(
     onForward10: () -> Unit,
     onNextVideo: () -> Unit,
     onSeekToSeconds: (Long) -> Unit,
+    // Downloaded files have a fixed quality and no caption tracks, so the offline
+    // player hides these two menus while keeping every other control identical.
+    showQualityButton: Boolean = true,
+    showCaptionButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
@@ -99,81 +103,85 @@ fun VideoPlayerControlsOverlay(
                 modifier = Modifier.fillMaxSize()
             ) {
                 // Top Right Quality Control Overlay
-                var qualityMenuExpanded by remember { mutableStateOf(false) }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(16.dp)
-                ) {
-                    IconButton(
-                        onClick = { qualityMenuExpanded = true },
-                        modifier = Modifier.size(40.dp)
+                if (showQualityButton) {
+                    var qualityMenuExpanded by remember { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(16.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.HighQuality,
-                            contentDescription = "Video Quality",
-                            tint = Color.White,
-                            modifier = Modifier.size(24.dp)
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = qualityMenuExpanded,
-                        onDismissRequest = { qualityMenuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Quality: $currentQuality") },
-                            onClick = {},
-                            enabled = false
-                        )
-                        HorizontalDivider()
-                        availableQualities.forEach { q ->
-                            DropdownMenuItem(
-                                text = { Text(q) },
-                                onClick = {
-                                    qualityMenuExpanded = false
-                                    onQualitySelected(q)
-                                }
+                        IconButton(
+                            onClick = { qualityMenuExpanded = true },
+                            modifier = Modifier.size(40.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.HighQuality,
+                                contentDescription = "Video Quality",
+                                tint = Color.White,
+                                modifier = Modifier.size(24.dp)
                             )
+                        }
+                        DropdownMenu(
+                            expanded = qualityMenuExpanded,
+                            onDismissRequest = { qualityMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Quality: $currentQuality") },
+                                onClick = {},
+                                enabled = false
+                            )
+                            HorizontalDivider()
+                            availableQualities.forEach { q ->
+                                DropdownMenuItem(
+                                    text = { Text(q) },
+                                    onClick = {
+                                        qualityMenuExpanded = false
+                                        onQualitySelected(q)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
 
                 // Bottom Right Closed Caption Overlay (above progress bar)
-                var captionMenuExpanded by remember { mutableStateOf(false) }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomEnd)
-                        .padding(end = 12.dp, bottom = 48.dp)
-                ) {
-                    IconButton(
-                        onClick = { captionMenuExpanded = true },
-                        modifier = Modifier.size(36.dp)
+                if (showCaptionButton) {
+                    var captionMenuExpanded by remember { mutableStateOf(false) }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(end = 12.dp, bottom = 48.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Filled.ClosedCaption,
-                            contentDescription = "Closed Captions",
-                            tint = if (currentCaption != "Off") scheme.primary else Color.White,
-                            modifier = Modifier.size(20.dp)
-                        )
-                    }
-                    DropdownMenu(
-                        expanded = captionMenuExpanded,
-                        onDismissRequest = { captionMenuExpanded = false }
-                    ) {
-                        DropdownMenuItem(
-                            text = { Text("Subtitles / CC") },
-                            onClick = {},
-                            enabled = false
-                        )
-                        HorizontalDivider()
-                        availableCaptions.forEach { cap ->
-                            DropdownMenuItem(
-                                text = { Text(cap) },
-                                onClick = {
-                                    captionMenuExpanded = false
-                                    onCaptionSelected(cap)
-                                }
+                        IconButton(
+                            onClick = { captionMenuExpanded = true },
+                            modifier = Modifier.size(36.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.ClosedCaption,
+                                contentDescription = "Closed Captions",
+                                tint = if (currentCaption != "Off") scheme.primary else Color.White,
+                                modifier = Modifier.size(20.dp)
                             )
+                        }
+                        DropdownMenu(
+                            expanded = captionMenuExpanded,
+                            onDismissRequest = { captionMenuExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Subtitles / CC") },
+                                onClick = {},
+                                enabled = false
+                            )
+                            HorizontalDivider()
+                            availableCaptions.forEach { cap ->
+                                DropdownMenuItem(
+                                    text = { Text(cap) },
+                                    onClick = {
+                                        captionMenuExpanded = false
+                                        onCaptionSelected(cap)
+                                    }
+                                )
+                            }
                         }
                     }
                 }
