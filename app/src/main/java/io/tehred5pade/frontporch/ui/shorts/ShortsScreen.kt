@@ -22,12 +22,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
@@ -66,6 +68,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Velocity
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -88,10 +91,12 @@ import io.tehred5pade.frontporch.R
 import io.tehred5pade.frontporch.ResolvedShortStream
 import io.tehred5pade.frontporch.ResolvedStream
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
+import io.tehred5pade.frontporch.data.innertube.fetchShortsAudioPivot
 import io.tehred5pade.frontporch.data.innertube.resolveShortStreamForPlayback
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
+import io.tehred5pade.frontporch.data.util.ShortsAudio
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.applyCaptionTrackSelection
@@ -104,6 +109,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private const val SHORT_PREPARE_TIMEOUT_MS = 40_000L
 private const val SHORT_RENDER_TIMEOUT_MS = 25_000L
@@ -119,7 +125,8 @@ data class ShortLaunchRequest(
     val title: String,
     val channelId: String = "",
     val channelTitle: String = "",
-    val searchQuery: String = ""
+    val searchQuery: String = "",
+    val audioTitle: String = ""
 )
 
 private fun isResumed(lifecycle: Lifecycle?): Boolean =
@@ -156,10 +163,19 @@ fun ShortsScreen(
     onBlockChannel: (String, String) -> Unit = { _, _ -> },
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
+    onOpenAudioSearch: (videoId: String, audioTitle: String, shortTitle: String) -> Unit = { _, _, _ -> },
     onNavigateToSubscriptions: () -> Unit = {}
 ) {
+    val pagerState = rememberPagerState(pageCount = { shorts.size })
+    val backScope = rememberCoroutineScope()
+
     BackHandler(enabled = isPageActive) {
-        onNavigateToSubscriptions()
+        // Back from Shorts pages through the feed first; only leave the tab past page zero.
+        if (pagerState.currentPage > 0) {
+            backScope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
+        } else {
+            onNavigateToSubscriptions()
+        }
     }
 
     KeepScreenOnEffect(keepScreenOn = isPageActive && shorts.isNotEmpty())
@@ -193,6 +209,7 @@ fun ShortsScreen(
                 title = request.title,
                 channelTitle = request.channelTitle,
                 channelId = request.channelId,
+                audioTrackTitle = request.audioTitle.takeIf { it.isNotBlank() },
                 isShortForm = true
             ),
             request.searchQuery
@@ -236,8 +253,6 @@ fun ShortsScreen(
         }
         return
     }
-
-    val pagerState = rememberPagerState(pageCount = { shorts.size })
 
     // Keep the pager index valid when a batch shrinks (e.g. a broken Short is hidden).
     LaunchedEffect(shorts.size) {
@@ -442,6 +457,31 @@ fun ShortsScreen(
     val availableShortCaptions = listOf("Off", "On", "Auto")
     LaunchedEffect(currentShortId) {
         currentShortCaption = "Off"
+    }
+
+    // The Shorts feed carries no audio metadata, so resolve the real track from the audio-pivot
+    // panel for the Short actually on screen. Without this every sound row stays stuck on the
+    // "Original Sound - @creator" fallback until the user taps it. The pivot lookup is cached, so
+    // re-visiting a Short is free, and the audio title is part of the effect key so feed reloads
+    // that drop the metadata re-run the (now cached) resolution.
+    LaunchedEffect(currentShortId, shorts.getOrNull(pagerState.currentPage)?.audioTrackTitle, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
+        val id = currentShortId ?: return@LaunchedEffect
+        val current = shorts.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        if (!ShortsAudio.needsResolution(current.audioTrackTitle, current.title)) return@LaunchedEffect
+        // Let a quick swipe settle before spending the watch-page + pivot requests on it.
+        delay(350L)
+        val pivot = withContext(Dispatchers.IO) {
+            fetchShortsAudioPivot(app.okHttpClient, id)
+        }
+        pivot?.let { resolved ->
+            val displayLabel = resolved.displayTitle(current.title)
+            android.util.Log.d(
+                "FRONTPORCH_AUDIO",
+                "sound for $id -> \"$displayLabel\" (short=\"${current.title}\" artist=${resolved.artist})"
+            )
+            viewModel.updateAudioTitle(id, displayLabel)
+        }
     }
 
     // Only release a Search/Channel request once its own frame is on screen. Until then the
@@ -907,6 +947,7 @@ fun ShortsScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
                             player = slotPlayer
+                            setShutterBackgroundColor(android.graphics.Color.BLACK)
                         }
                     },
                     update = { view ->
@@ -983,88 +1024,122 @@ fun ShortsScreen(
                 val channelLabel = pageShort.channelTitle.ifBlank { "Creator" }
                 val isSubscribed = channelId.isNotBlank() && channelId in subscribedChannelIds
 
-                Row(
+                Column(
                     modifier = Modifier
                         .align(Alignment.BottomStart)
-                        .padding(start = 16.dp, bottom = 80.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                        .padding(start = 16.dp, bottom = 80.dp)
                 ) {
-                    // Tapping the creator opens their in-app Shorts channel page.
                     Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(50))
-                            .background(Color.Black.copy(alpha = 0.5f))
-                            .clickable {
-                                if (channelId.isNotBlank()) {
-                                    onOpenChannel(channelId, channelLabel)
-                                }
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = channelLabel.take(1).uppercase(),
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = "@$channelLabel",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelMedium,
-                            maxLines = 1
-                        )
-                    }
-
-                    if (channelId.isNotBlank()) {
-                        Spacer(Modifier.width(8.dp))
-                        Box(
+                        // Tapping the creator opens their in-app Shorts channel page.
+                        Row(
                             modifier = Modifier
                                 .clip(RoundedCornerShape(50))
-                                .background(
-                                    if (isSubscribed) Color.White.copy(alpha = 0.2f)
-                                    else MaterialTheme.colorScheme.primary
-                                )
-                                .clickable { onToggleSubscribe(channelId, channelLabel) }
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
+                                .background(Color.Black.copy(alpha = 0.5f))
+                                .clickable {
+                                    if (channelId.isNotBlank()) {
+                                        onOpenChannel(channelId, channelLabel)
+                                    }
+                                }
+                                .padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Text(
-                                text = if (isSubscribed) "Subscribed" else "Subscribe",
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelMedium
-                            )
-                        }
-
-                        // The user opts out of a creator's Shorts only after a real dislike
-                        // streak on the channel. At that point the block action is offered right
-                        // next to the subscribe pill instead of hidden somewhere else.
-                        val channelDislikes = dislikedChannelCounts[channelId] ?: 0
-                        val canBlockChannel = channelDislikes >= SHORTS_BLOCK_DISLIKE_THRESHOLD &&
-                            channelId !in blockedShortChannelIds
-                        if (canBlockChannel) {
-                            Spacer(Modifier.width(8.dp))
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(50))
-                                    .background(Color.Red.copy(alpha = 0.85f))
-                                    .clickable { onBlockChannel(channelId, channelLabel) }
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                                    .size(26.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)),
+                                contentAlignment = Alignment.Center
                             ) {
                                 Text(
-                                    text = "Block",
+                                    text = channelLabel.take(1).uppercase(),
                                     color = Color.White,
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = "@$channelLabel",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelMedium,
+                                maxLines = 1
+                            )
                         }
+
+                        if (channelId.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(
+                                        if (isSubscribed) Color.White.copy(alpha = 0.2f)
+                                        else MaterialTheme.colorScheme.primary
+                                    )
+                                    .clickable { onToggleSubscribe(channelId, channelLabel) }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = if (isSubscribed) "Subscribed" else "Subscribe",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+
+                            // The user opts out of a creator's Shorts only after a real dislike
+                            // streak on the channel. At that point the block action is offered right
+                            // next to the subscribe pill instead of hidden somewhere else.
+                            val channelDislikes = dislikedChannelCounts[channelId] ?: 0
+                            val canBlockChannel = channelDislikes >= SHORTS_BLOCK_DISLIKE_THRESHOLD &&
+                                channelId !in blockedShortChannelIds
+                            if (canBlockChannel) {
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(50))
+                                        .background(Color.Red.copy(alpha = 0.85f))
+                                        .clickable { onBlockChannel(channelId, channelLabel) }
+                                        .padding(horizontal = 12.dp, vertical = 6.dp)
+                                ) {
+                                    Text(
+                                        text = "Block",
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelMedium
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val soundText = ShortsAudio.displayAudioTitle(pageShort.audioTrackTitle, pageShort.channelTitle)
+                    Spacer(Modifier.height(6.dp))
+                    // A pill (not bare text) so the same-audio action is an obvious, reliable tap
+                    // target. Tapping opens the pivot grid of every Short using this sound.
+                    Row(
+                        modifier = Modifier
+                            .widthIn(max = 300.dp)
+                            .clip(RoundedCornerShape(50))
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .clickable {
+                                onOpenAudioSearch(pageShort.id, soundText, pageShort.title)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = soundText,
+                            color = Color.White.copy(alpha = 0.9f),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
                     }
                 }
             }

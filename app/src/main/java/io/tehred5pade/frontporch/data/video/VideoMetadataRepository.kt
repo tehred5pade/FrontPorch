@@ -48,7 +48,7 @@ class VideoMetadataRepository(private val okHttpClient: OkHttpClient) {
                         "client",
                         JSONObject().apply {
                             put("clientName", "WEB")
-                            put("clientVersion", "2.20260101.00.00")
+                            put("clientVersion", "2.20250224.01.00")
                             put("hl", "en")
                             put("gl", "US")
                         }

@@ -28,6 +28,7 @@ import org.junit.Test
 class ShortsFeedEngineTest {
 
     private class FakeRecommendationDao : RecommendationDao {
+
         val feedback = mutableMapOf<String, ShortFeedbackEntity>()
         val affinities = mutableMapOf<String, AffinityScoreEntity>()
         val legacyChannels = mutableMapOf<String, ChannelAffinityEntity>()
@@ -36,18 +37,27 @@ class ShortsFeedEngineTest {
 
         override suspend fun getFeedback(videoId: String) = feedback[videoId]
         override suspend fun getAllFeedback() = feedback.values.toList()
-        override fun observeAllFeedback(): Flow<List<ShortFeedbackEntity>> = flowOf(feedback.values.toList())
+        override fun observeAllFeedback(): Flow<List<ShortFeedbackEntity>> =
+            flowOf(feedback.values.toList())
+
         override suspend fun insertFeedback(feedback: ShortFeedbackEntity) {
             this.feedback[feedback.videoId] = feedback
         }
-        override suspend fun updateFeedbackChannel(videoId: String, channelId: String, channelName: String) {
+
+        override suspend fun updateFeedbackChannel(
+            videoId: String,
+            channelId: String,
+            channelName: String
+        ) {
             feedback[videoId]?.let { existing ->
                 feedback[videoId] = existing.copy(channelId = channelId, channelName = channelName)
             }
         }
+
         override suspend fun deleteFeedback(videoId: String) {
             feedback.remove(videoId)
         }
+
         override suspend fun clearAllFeedback() {
             feedback.clear()
         }
@@ -57,6 +67,7 @@ class ShortsFeedEngineTest {
         override suspend fun upsertChannelAffinity(affinity: ChannelAffinityEntity) {
             legacyChannels[affinity.channelId] = affinity
         }
+
         override suspend fun clearAllChannelAffinities() {
             legacyChannels.clear()
         }
@@ -66,6 +77,7 @@ class ShortsFeedEngineTest {
         override suspend fun upsertTagAffinity(affinity: TagAffinityEntity) {
             legacyTags[affinity.tag] = affinity
         }
+
         override suspend fun clearAllTagAffinities() {
             legacyTags.clear()
         }
@@ -74,11 +86,14 @@ class ShortsFeedEngineTest {
         override suspend fun getAffinity(key: String) = affinities[key]
         override suspend fun getAffinitiesByType(type: String) =
             affinities.values.filter { it.type == type }
+
         override suspend fun getMutedChannelKeys() =
             affinities.values.filter { it.type == "CHANNEL" && it.muted }.map { it.affinityKey }
+
         override suspend fun upsertAffinity(affinity: AffinityScoreEntity) {
             affinities[affinity.affinityKey] = affinity
         }
+
         override suspend fun clearAllAffinities() {
             affinities.clear()
         }
@@ -89,6 +104,7 @@ class ShortsFeedEngineTest {
         override suspend fun insertSeen(seen: SeenShortEntity) {
             this.seen[seen.videoId] = seen
         }
+
         override suspend fun pruneSeenOlderThan(cutoffTimestamp: Long) {
             seen.values.removeAll { it.timestamp < cutoffTimestamp }
         }

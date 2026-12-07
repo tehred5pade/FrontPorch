@@ -14,16 +14,17 @@ android {
 
     defaultConfig {
         applicationId = "io.tehred5pade.frontporch"
-        minSdk = 36
-        targetSdk = 37
+        minSdk = 26
+        targetSdk = 34
         versionCode = 1
-        versionName = "0.1"
+        versionName = "0.1.2"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
 
     buildTypes {
         release {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = true
             isShrinkResources = true
             proguardFiles(
@@ -65,6 +66,7 @@ dependencies {
     implementation(libs.androidx.media3.exoplayer)
     implementation(libs.androidx.media3.exoplayer.dash)
     implementation(libs.androidx.media3.exoplayer.hls)
+    implementation(libs.androidx.media3.datasource.okhttp)
     // B-frame-aware MP4 muxing for downloaded video + audio tracks.
     implementation(libs.androidx.media3.muxer)
     implementation(libs.androidx.media3.ui)
@@ -96,6 +98,8 @@ dependencies {
     implementation(libs.androidx.compose.material.icons.extended)
 
     testImplementation(libs.junit)
+    // Real org.json implementation for parser tests; the Android stub throws on every method.
+    testImplementation("org.json:json:20240303")
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

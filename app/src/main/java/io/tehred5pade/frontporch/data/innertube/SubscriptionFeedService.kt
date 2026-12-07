@@ -5,6 +5,7 @@ import io.tehred5pade.frontporch.data.local.CachedFeedVideoDao
 import io.tehred5pade.frontporch.data.local.CachedFeedVideoEntity
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.toCachedEntity
+import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -129,7 +130,8 @@ class SubscriptionFeedService(
                 isUpcomingLiveStream(
                     videoId = item.videoId,
                     publishedEpochMs = item.publishedEpochMs,
-                    rssViews = item.views
+                    rssViews = item.views,
+                    durationSeconds = item.durationSeconds
                 )
             }
 
@@ -206,6 +208,8 @@ class SubscriptionFeedService(
         return sub.copy(channelId = cleanId)
     }
 
+    private val limitedIoDispatcher = Dispatchers.IO.limitedParallelism(2)
+
     /**
      * Fetches the whole subscription set with conditional RSS requests, persisting results to
      * Room as they arrive. Channels whose XML feed is unavailable fall back to InnerTube.
@@ -216,6 +220,9 @@ class SubscriptionFeedService(
         onFirstBatchReady: (() -> Unit)? = null
     ): Result<Int> = coroutineScope {
         if (subscriptions.isEmpty()) return@coroutineScope Result.success(0)
+        if (PlaybackSessionHolder.nowPlaying.value != null) {
+            return@coroutineScope Result.success(0)
+        }
 
         val dao = feedDao
         val semaphore = Semaphore(12)
@@ -227,7 +234,7 @@ class SubscriptionFeedService(
         var lastError: String? = null
 
         subscriptions.map { sub ->
-            async(Dispatchers.IO) {
+            async(limitedIoDispatcher) {
                 semaphore.withPermit {
                     val entries = runCatching { fetchChannelCachedEntries(sub) }
                         .onFailure { lastError = it.message }
@@ -395,7 +402,8 @@ class SubscriptionFeedService(
         isUpcomingLiveStream(
             videoId = item.videoId,
             publishedEpochMs = item.publishedEpochMs,
-            rssViews = item.views
+            rssViews = item.views,
+            durationSeconds = item.durationSeconds
         )
 
     private fun fetchFromXmlFeed(sub: SubscriptionEntity): Result<List<FeedVideoItem>> = runCatching {
@@ -703,7 +711,8 @@ class SubscriptionFeedService(
     private suspend fun isUpcomingLiveStream(
         videoId: String,
         publishedEpochMs: Long,
-        rssViews: Long
+        rssViews: Long,
+        durationSeconds: Int = 0
     ): Boolean {
         val now = System.currentTimeMillis()
 
@@ -713,7 +722,16 @@ class SubscriptionFeedService(
             return true
         }
 
-        // 2. Return the cached result. "Aired" verdicts are permanent; "upcoming" verdicts
+        // 2. A video published in the past with duration or views is a normal VOD.
+        if (publishedEpochMs <= now && (durationSeconds > 0 || rssViews > 0L)) {
+            upcomingStatusCache[videoId] = UpcomingCacheEntry(
+                isUpcoming = false,
+                checkedAtMs = now
+            )
+            return false
+        }
+
+        // 3. Return the cached result. "Aired" verdicts are permanent; "upcoming" verdicts
         // are re-checked after the TTL so newly started streams are not hidden forever.
         upcomingStatusCache[videoId]?.let { cached ->
             if (!cached.isUpcoming || (now - cached.checkedAtMs) < UPCOMING_CACHE_TTL_MS) {
@@ -722,16 +740,6 @@ class SubscriptionFeedService(
                 }
                 return cached.isUpcoming
             }
-        }
-
-        // 3. Videos older than 14 days with views > 0 are already-aired VODs.
-        val fourteenDaysMs = 14L * 24 * 60 * 60 * 1000
-        if (rssViews > 0L && (now - publishedEpochMs) > fourteenDaysMs) {
-            upcomingStatusCache[videoId] = UpcomingCacheEntry(
-                isUpcoming = false,
-                checkedAtMs = now
-            )
-            return false
         }
 
         val isUpcoming = withContext(Dispatchers.IO) { fetchVideoUpcomingStatus(videoId) }

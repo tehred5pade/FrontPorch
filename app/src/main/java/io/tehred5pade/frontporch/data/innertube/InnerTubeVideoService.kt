@@ -289,7 +289,7 @@ class InnerTubeVideoService(
             videoId = videoId,
             visitorData = visitorData,
             clientName = "WEB",
-            clientVersion = "2.20261101.01.00",
+            clientVersion = "2.20250224.01.00",
             clientId = "1",
             userAgent = webUserAgent
         )

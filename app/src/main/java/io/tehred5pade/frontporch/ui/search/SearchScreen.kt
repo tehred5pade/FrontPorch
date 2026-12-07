@@ -32,11 +32,13 @@ fun SearchScreen(
     okHttpClient: OkHttpClient,
     downloadManager: VideoDownloadManager,
     subscribedChannelIds: Set<String>,
-    hazeState: HazeState,
-    glassStyle: HazeStyle,
+    hazeState: HazeState? = null,
+    glassStyle: HazeStyle? = null,
     isPageActive: Boolean,
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
+    startContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
     preferredAudioLanguage: String = "en",
     defaultDownloadQuality: String = DownloadQuality.BEST_AVAILABLE.name,
     allowHighResDownloads: Boolean = true,
@@ -69,7 +71,7 @@ fun SearchScreen(
             onSubmitSearch = {},
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp)
+                .padding(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding)
                 .padding(top = topContentPadding)
         )
 
@@ -83,6 +85,8 @@ fun SearchScreen(
             glassStyle = glassStyle,
             topContentPadding = 8.dp,
             bottomContentPadding = bottomContentPadding,
+            startContentPadding = startContentPadding,
+            endContentPadding = endContentPadding,
             preferredAudioLanguage = preferredAudioLanguage,
             defaultDownloadQuality = defaultDownloadQuality,
             allowHighResDownloads = allowHighResDownloads,

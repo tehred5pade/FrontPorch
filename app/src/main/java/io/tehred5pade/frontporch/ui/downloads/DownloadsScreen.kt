@@ -1,5 +1,8 @@
 package io.tehred5pade.frontporch.ui.downloads
 
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
+
 import android.content.res.Configuration
 import android.graphics.BitmapFactory
 import android.net.Uri
@@ -92,6 +95,7 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.ui.PlayerView
 import dev.chrisbanes.haze.HazeState
@@ -190,6 +194,8 @@ fun DownloadsScreen(
     glassStyle: HazeStyle? = null,
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
+    startContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
     preferredAudioLanguage: String = "en",
     playerGesturesEnabled: Boolean = true,
     playlistStore: PlaylistStore? = null,
@@ -306,6 +312,7 @@ fun DownloadsScreen(
         OfflineVideoPlayer(
             playlist = activePlaylist,
             startIndex = startIdx,
+            watchProgressRepository = watchProgressRepository,
             playerGesturesEnabled = playerGesturesEnabled,
             sponsorBlockRepo = remember { SponsorBlockRepository(okHttpClient) },
             onMarkVideoWatched = { watchedVideoId ->
@@ -468,8 +475,8 @@ fun DownloadsScreen(
                 state = gridState,
                 columns = GridCells.Fixed(3),
                 contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 96.dp,
+                    start = startContentPadding + 16.dp,
+                    end = 96.dp + endContentPadding,
                     top = topContentPadding.coerceAtLeast(60.dp),
                     bottom = 16.dp
                 ),
@@ -557,8 +564,8 @@ fun DownloadsScreen(
             LazyColumn(
                 state = listState,
                 contentPadding = PaddingValues(
-                    start = 16.dp,
-                    end = 16.dp,
+                    start = startContentPadding + 16.dp,
+                    end = 16.dp + endContentPadding,
                     top = topContentPadding,
                     bottom = bottomContentPadding + 76.dp
                 ),
@@ -705,7 +712,7 @@ fun DownloadsScreen(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(
-                        end = if (isLandscape) 96.dp else 16.dp,
+                        end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
                         top = topContentPadding
                     )
                     .frostedGlass(
@@ -762,7 +769,7 @@ fun DownloadsScreen(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(
-                            end = if (isLandscape) 96.dp else 16.dp,
+                            end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
                             bottom = if (isLandscape) 16.dp else bottomContentPadding
                         )
                         .size(56.dp)
@@ -841,6 +848,9 @@ private fun DownloadedVideoRow(
         }
     }
 
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     Box(modifier = Modifier.fillMaxWidth()) {
         Surface(
             color = if (isSelected) {
@@ -863,6 +873,7 @@ private fun DownloadedVideoRow(
                     }
                 )
                 .clip(RoundedCornerShape(12.dp))
+                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(12.dp)) else Modifier)
                 .combinedClickable(onClick = onClick, onLongClick = onLongClick)
         ) {
             Row(
@@ -997,6 +1008,7 @@ private fun DownloadedVideoRow(
 fun OfflineVideoPlayer(
     playlist: List<DownloadedVideoEntity>,
     startIndex: Int,
+    watchProgressRepository: WatchProgressRepository,
     sponsorBlockRepo: SponsorBlockRepository,
     onMarkVideoWatched: (videoId: String) -> Unit,
     onPlayingStateChanged: (Boolean) -> Unit,
@@ -1026,8 +1038,15 @@ fun OfflineVideoPlayer(
         onDispose { onPlayingStateChanged(false) }
     }
 
+    val loadControl = remember {
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 50_000, 1_500, 3_000)
+            .build()
+    }
+
     val exoPlayer = remember {
         ExoPlayer.Builder(context)
+            .setLoadControl(loadControl)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
             .build()
             .apply {
@@ -1063,6 +1082,14 @@ fun OfflineVideoPlayer(
         exoPlayer.setMediaItem(MediaItem.fromUri(fileUri))
         exoPlayer.repeatMode = Player.REPEAT_MODE_OFF
         exoPlayer.prepare()
+
+        val saved = watchProgressRepository.positionFor(currentVideo.videoId)
+        val startAt = if (saved != null && saved > 3000L) saved else 0L
+        if (startAt > 0L) {
+            exoPlayer.seekTo(startAt)
+            currentSeconds = startAt / 1000L
+        }
+
         exoPlayer.playWhenReady = true
         PlaybackSessionHolder.attachOfflinePlayer(
             context = context,
@@ -1106,12 +1133,32 @@ fun OfflineVideoPlayer(
                         markedWatchedIds.add(endedVideo.videoId)
                         onMarkVideoWatched(endedVideo.videoId)
                     }
+                    watchProgressRepository.save(
+                        videoId = endedVideo.videoId,
+                        title = endedVideo.title,
+                        channelTitle = endedVideo.channelName,
+                        durationMs = exoPlayer.duration.coerceAtLeast(0L),
+                        positionMs = 0L,
+                        isPlaybackEnding = true
+                    )
                     onClose()
                 }
             }
         }
         exoPlayer.addListener(listener)
         onDispose {
+            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val dur = exoPlayer.duration.coerceAtLeast(0L)
+            if (pos > 0L && dur > 0L) {
+                watchProgressRepository.save(
+                    videoId = latestVideo.videoId,
+                    title = latestVideo.title,
+                    channelTitle = latestVideo.channelName,
+                    durationMs = dur,
+                    positionMs = pos,
+                    isPlaybackEnding = true
+                )
+            }
             exoPlayer.removeListener(listener)
             PlaybackSessionHolder.stopAndReleaseAll()
             exoPlayer.release()
@@ -1162,6 +1209,15 @@ fun OfflineVideoPlayer(
             // don't overwrite the UI with intermediate samples.
             if (!latestIsGestureScrubbing) {
                 currentSeconds = posMs / 1000L
+                if (durMs > 0L && posMs > 0L) {
+                    watchProgressRepository.save(
+                        videoId = currentVideo.videoId,
+                        title = currentVideo.title,
+                        channelTitle = currentVideo.channelName,
+                        durationMs = durMs,
+                        positionMs = posMs
+                    )
+                }
             }
 
             if (sponsorBlockEnabled && activeOfflineSegments.isNotEmpty()) {
@@ -1228,6 +1284,7 @@ fun OfflineVideoPlayer(
                     player = exoPlayer
                     useController = false
                     keepScreenOn = true
+                    setShutterBackgroundColor(android.graphics.Color.BLACK)
                 }
             },
             update = { playerView ->
@@ -1237,8 +1294,7 @@ fun OfflineVideoPlayer(
         )
 
         PlayerGestureOverlay(
-            // Button overlays and gesture controls are mutually exclusive.
-            gesturesEnabled = playerGesturesEnabled && !showControls,
+            gesturesEnabled = playerGesturesEnabled,
             isPlaying = isPlaying,
             isControlsVisible = showControls,
             videoId = currentVideo.videoId,
@@ -1248,11 +1304,7 @@ fun OfflineVideoPlayer(
             onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
             onSeekRelative = { deltaMs: Long -> seekBy(deltaMs) },
             onSeekToMs = { targetMs: Long -> exoPlayer.seekTo(targetMs) },
-            // Tapping only opens the overlays; once they are up, a tap does nothing so
-            // the 3-second timeout can hand control back to the gesture layer.
-            onSingleTap = {
-                if (!showControls) showControls = true
-            },
+            onSingleTap = { showControls = !showControls },
             onScrubStart = { isGestureScrubbing = true },
             onScrubEnd = { isGestureScrubbing = false },
             modifier = Modifier.fillMaxSize(),

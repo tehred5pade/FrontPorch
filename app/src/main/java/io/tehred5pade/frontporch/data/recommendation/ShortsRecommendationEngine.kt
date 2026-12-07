@@ -198,21 +198,15 @@ class ShortsRecommendationEngine(
             (count * ratio).toInt().coerceAtLeast(1).coerceAtMost(singleHop.size).coerceAtMost(count)
         } else 0
 
-        val chosenSingleHop = singleHop.take(targetSingleHop).toMutableList()
-        val chosenDirect = direct.take(count - chosenSingleHop.size).toMutableList()
-
-        if (chosenDirect.size < count - chosenSingleHop.size) {
-            val extraNeeded = count - chosenSingleHop.size - chosenDirect.size
-            val extraSingleHop = singleHop.drop(chosenSingleHop.size).take(extraNeeded)
-            chosenSingleHop.addAll(extraSingleHop)
-        }
+        val chosenSingleHop = singleHop.take(targetSingleHop)
+        val chosenDirect = direct.take(count - chosenSingleHop.size)
 
         if (chosenSingleHop.isEmpty()) return chosenDirect.take(count)
         if (chosenDirect.isEmpty()) return chosenSingleHop.take(count)
 
         val result = mutableListOf<ShortItem>()
         val total = chosenSingleHop.size + chosenDirect.size
-        val step = if (chosenSingleHop.size > 0) (total / chosenSingleHop.size).coerceAtLeast(1) else total
+        val step = (total / chosenSingleHop.size).coerceAtLeast(1)
 
         var sIdx = 0
         var dIdx = 0
@@ -282,6 +276,7 @@ class ShortsRecommendationEngine(
         seenIds: Set<String>
     ): List<ShortItem> {
         val subscriptions = runCatching { subscriptionDao.getAllOnce() }
+
             .getOrDefault(emptyList())
             .filter { it.channelId.isNotBlank() }
 
@@ -597,7 +592,7 @@ class ShortsRecommendationEngine(
             }
         }
 
-        // 3. Audio & Handle Extraction from channel Shorts
+        // 3. Handle Extraction from channel Shorts
         val channelPage = runCatching { shortsService.fetchChannelShortsPage(channelId, channelName, null) }.getOrNull()
         if (channelPage != null) {
             for (short in channelPage.items.take(8)) {

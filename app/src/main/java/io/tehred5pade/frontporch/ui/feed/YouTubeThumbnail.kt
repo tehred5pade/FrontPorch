@@ -84,7 +84,26 @@ fun YouTubeThumbnail(
                 }.getOrNull()
 
                 if (bytes != null && bytes.isNotEmpty()) {
-                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    val boundsOpts = BitmapFactory.Options().apply {
+                        inJustDecodeBounds = true
+                    }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+
+                    val maxTargetSize = 480
+                    var sampleSize = 1
+                    if (boundsOpts.outHeight > maxTargetSize || boundsOpts.outWidth > maxTargetSize) {
+                        val halfHeight = boundsOpts.outHeight / 2
+                        val halfWidth = boundsOpts.outWidth / 2
+                        while ((halfHeight / sampleSize) >= maxTargetSize && (halfWidth / sampleSize) >= maxTargetSize) {
+                            sampleSize *= 2
+                        }
+                    }
+
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sampleSize
+                        inPreferredConfig = android.graphics.Bitmap.Config.RGB_565
+                    }
+                    val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
                     if (decoded != null) return@withContext decoded.asImageBitmap()
                 }
             }

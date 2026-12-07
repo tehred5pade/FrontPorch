@@ -67,6 +67,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.datasource.HttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -87,6 +88,8 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
+import io.tehred5pade.frontporch.player.SmartTubeExoPlayerFactory
+import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
 import kotlinx.coroutines.CoroutineScope
@@ -211,6 +214,8 @@ fun VideoPlayerScreen(
     val latestActiveCaptions = rememberUpdatedState(activeCaptions)
     val latestFallbackVttText = rememberUpdatedState(fallbackVttText)
 
+    var lastRoomSaveTimeMs by remember { mutableLongStateOf(0L) }
+
     // Button overlays time out after 3 seconds and hand control back to the gesture
     // layer (when the user has gestures enabled in Settings).
     LaunchedEffect(showControls, isScrubbing) {
@@ -220,7 +225,7 @@ fun VideoPlayerScreen(
         }
     }
 
-    fun saveSnapshotNow() {
+    fun saveSnapshotNow(isPlaybackEnding: Boolean = false) {
         val pos = snapshot.posMs
         val dur = snapshot.durMs
         if (!snapshot.canSave || dur <= 0L || pos <= 0L) return
@@ -230,7 +235,8 @@ fun VideoPlayerScreen(
                 title = details?.title ?: fallbackTitle.orEmpty(),
                 channelTitle = details?.channelName ?: fallbackChannel.orEmpty(),
                 durationMs = dur,
-                positionMs = pos
+                positionMs = pos,
+                isPlaybackEnding = isPlaybackEnding
             )
         }
     }
@@ -238,30 +244,24 @@ fun VideoPlayerScreen(
     // Kept fresh so the long-lived ExoPlayer listener never calls a stale callback.
     val onPlaybackEndedUpdated = rememberUpdatedState(onPlaybackEnded)
 
-    // One player per video. Switching to the next queue item must build a fresh
-    // ExoPlayer; the DisposableEffect below releases the previous one, so reusing a
-    // remembered instance would hand ExoPlayer a released player for the new video.
     val exoPlayer = remember(videoId) {
-        ExoPlayer.Builder(context)
-            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
-            .build()
-            .apply {
-                // Keep the CPU and network awake in the background; otherwise the decoder
-                // stalls once the device dozes and audio silently stops.
-                setWakeMode(C.WAKE_MODE_NETWORK)
-                playWhenReady = true
-                repeatMode = Player.REPEAT_MODE_OFF
-                trackSelectionParameters = trackSelectionParameters
-                    .buildUpon()
-                    .apply {
-                        if (preferredAudioLanguage.isNotBlank() && preferredAudioLanguage != "auto") {
-                            setPreferredAudioLanguage(preferredAudioLanguage)
-                        } else {
-                            setPreferredAudioLanguage(null)
-                        }
+        SmartTubeExoPlayerFactory.create(context, context.isTvDevice()).apply {
+            // Keep the CPU and network awake in the background; otherwise the decoder
+            // stalls once the device dozes and audio silently stops.
+            setWakeMode(C.WAKE_MODE_NETWORK)
+            playWhenReady = true
+            repeatMode = Player.REPEAT_MODE_OFF
+            trackSelectionParameters = trackSelectionParameters
+                .buildUpon()
+                .apply {
+                    if (preferredAudioLanguage.isNotBlank() && preferredAudioLanguage != "auto") {
+                        setPreferredAudioLanguage(preferredAudioLanguage)
+                    } else {
+                        setPreferredAudioLanguage(null)
                     }
-                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                    .build()
+                }
+                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                .build()
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
                         if (playbackState == Player.STATE_ENDED) {
@@ -398,13 +398,13 @@ fun VideoPlayerScreen(
     DisposableEffect(lifecycleOwner, videoId) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
-                saveSnapshotNow()
+                saveSnapshotNow(isPlaybackEnding = false)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
-            saveSnapshotNow()
+            saveSnapshotNow(isPlaybackEnding = true)
         }
     }
 
@@ -447,7 +447,11 @@ fun VideoPlayerScreen(
                 }
 
                 if (snapshot.canSave && videoDurationMs > 0L && watchedPositionMs > 0L) {
-                    saveSnapshotNow()
+                    val nowMs = System.currentTimeMillis()
+                    if (nowMs - lastRoomSaveTimeMs >= 10_000L) {
+                        lastRoomSaveTimeMs = nowMs
+                        saveSnapshotNow()
+                    }
                 }
             }
             delay(if (!useFallbackPlayer && !exoPlayer.isPlaying) 1000L else 250L)
@@ -907,9 +911,7 @@ fun VideoPlayerScreen(
 
     val playerContent: @Composable () -> Unit = {
         PlayerGestureOverlay(
-            // Button overlays and gesture controls are mutually exclusive; the only
-            // gesture that survives while the overlays are up is the pull-down.
-            gesturesEnabled = playerGesturesEnabled && !showControls,
+            gesturesEnabled = playerGesturesEnabled,
             pullDownEnabled = playerGesturesEnabled,
             isPlaying = localIsPlaying,
             isControlsVisible = showControls,
@@ -919,9 +921,7 @@ fun VideoPlayerScreen(
             onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
             onSeekRelative = { deltaMs -> seekRelativeSeconds(deltaMs / 1000L) },
             onSeekToMs = { targetMs -> jumpToSeconds((targetMs / 1000L).toFloat()) },
-            // Tapping only opens the overlays; once they are up, a tap does nothing so
-            // the 3-second timeout can hand control back to the gesture layer.
-            onSingleTap = { if (!showControls && showExpandedControls) showControls = true },
+            onSingleTap = { if (showExpandedControls) showControls = !showControls },
             onPullDown = onPullDown,
             onPullDownEnd = onPullDownEnd,
             onScrubStart = { isGestureScrubbing = true },
@@ -1056,6 +1056,7 @@ fun VideoPlayerScreen(
                                 useController = false
                                 player = exoPlayer
                                 keepScreenOn = true
+                                setShutterBackgroundColor(android.graphics.Color.BLACK)
                             }
                         },
                         update = { playerView ->

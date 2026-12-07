@@ -19,14 +19,18 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
 import io.tehred5pade.frontporch.ui.common.frostedGlass
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
 
 enum class VideoMenuAction(val label: String, val icon: ImageVector) {
     BACKGROUND("Play in background (audio stream)", Icons.Outlined.Headphones),
@@ -54,6 +58,12 @@ fun VideoOptionsPopup(
 
     BackHandler { onDismiss() }
 
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val menuActions = remember(isTv) {
+        VideoMenuAction.entries.filter { if (isTv) it != VideoMenuAction.DOWNLOAD else true }
+    }
+
     val menuShape = RoundedCornerShape(12.dp)
     Surface(
         shape = menuShape,
@@ -68,7 +78,7 @@ fun VideoOptionsPopup(
             )
     ) {
         Column {
-            VideoMenuAction.entries.forEach { action ->
+            menuActions.forEach { action ->
                 DropdownMenuItem(
                     text = {
                         Text(
@@ -87,7 +97,9 @@ fun VideoOptionsPopup(
                         )
                     },
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp),
-                    modifier = Modifier.height(44.dp),
+                    modifier = Modifier
+                        .height(44.dp)
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = menuShape) else Modifier),
                     onClick = {
                         onDismiss()
                         onActionSelected(action)

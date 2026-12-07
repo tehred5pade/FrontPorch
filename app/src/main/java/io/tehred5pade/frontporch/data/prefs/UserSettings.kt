@@ -33,7 +33,7 @@ private val DEFAULT_ENABLED_TABS = setOf(
 data class UserSettings(
     val mobileStreamMaxHeight: Int = 480,
     val mobileStreamTargetFps: Int = 0,
-    val wifiStreamMaxHeight: Int = 1080,
+    val wifiStreamMaxHeight: Int = 2160,
     val wifiStreamTargetFps: Int = 0,
     val mobileDownloadMaxHeight: Int = 480,
     val mobileDownloadTargetFps: Int = 0,
@@ -67,7 +67,7 @@ data class UserSettings(
     val seenShortsTimestamps: Map<String, Long> = emptyMap(),
     val preferredAudioLanguage: String = "en",
     val allowHighResContent: Boolean = true,
-    val playerGesturesEnabled: Boolean = true,
+    val playerGesturesEnabled: Boolean = false,
     val enabledTabs: Set<String> = DEFAULT_ENABLED_TABS,
     val podcastAutoRefreshEnabled: Boolean = true,
     val podcastAutoDownloadEnabled: Boolean = false,
@@ -197,7 +197,7 @@ class UserSettingsRepository(private val context: Context) {
         UserSettings(
             mobileStreamMaxHeight = prefs[PreferencesKeys.MOBILE_STREAM_HEIGHT] ?: 480,
             mobileStreamTargetFps = prefs[PreferencesKeys.MOBILE_STREAM_FPS] ?: 0,
-            wifiStreamMaxHeight = prefs[PreferencesKeys.WIFI_STREAM_HEIGHT] ?: 1080,
+            wifiStreamMaxHeight = prefs[PreferencesKeys.WIFI_STREAM_HEIGHT] ?: 2160,
             wifiStreamTargetFps = prefs[PreferencesKeys.WIFI_STREAM_FPS] ?: 0,
             mobileDownloadMaxHeight = prefs[PreferencesKeys.MOBILE_DOWNLOAD_HEIGHT] ?: 480,
             mobileDownloadTargetFps = prefs[PreferencesKeys.MOBILE_DOWNLOAD_FPS] ?: 0,
@@ -220,7 +220,7 @@ class UserSettingsRepository(private val context: Context) {
             allowHighResContent = prefs[PreferencesKeys.ALLOW_HIGH_RES_CONTENT]
                 ?: prefs[PreferencesKeys.ALLOW_HIGH_RES_DOWNLOADS_LEGACY]
                 ?: true,
-            playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: true,
+            playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
             enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("PODCASTS", "DOWNLOADS"),
             podcastAutoRefreshEnabled = prefs[PreferencesKeys.PODCAST_AUTO_REFRESH] ?: true,
             podcastAutoDownloadEnabled = prefs[PreferencesKeys.PODCAST_AUTO_DOWNLOAD] ?: false,

@@ -20,6 +20,16 @@ import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.TimeUnit
 
+import android.graphics.Bitmap
+import coil3.ImageLoader
+import coil3.PlatformContext
+import coil3.SingletonImageLoader
+import coil3.memory.MemoryCache
+import coil3.network.okhttp.OkHttpNetworkFetcherFactory
+import coil3.request.bitmapConfig
+import coil3.request.crossfade
+import io.tehred5pade.frontporch.util.isTvDevice
+
 sealed interface ResolvedStream {
     data class Single(val url: String) : ResolvedStream
     data class Adaptive(val videoUrl: String, val audioUrl: String) : ResolvedStream
@@ -33,7 +43,22 @@ data class ResolvedShortStream(
     val channelTitle: String = ""
 )
 
-class FrontPorchApp : Application() {
+class FrontPorchApp : Application(), SingletonImageLoader.Factory {
+    override fun newImageLoader(context: PlatformContext): ImageLoader {
+        val isTv = context.isTvDevice()
+        return ImageLoader.Builder(context)
+            .components {
+                add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
+            }
+            .memoryCache {
+                MemoryCache.Builder()
+                    .maxSizePercent(context, if (isTv) 0.15 else 0.25)
+                    .build()
+            }
+            .bitmapConfig(Bitmap.Config.RGB_565)
+            .crossfade(!isTv)
+            .build()
+    }
     val okHttpClient = OkHttpClient.Builder()
         .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
         // Parallel ranged chunk downloads issue several requests to the same media host at
@@ -59,6 +84,13 @@ class FrontPorchApp : Application() {
     }
 
     override fun onCreate() {
+        super.onCreate()
+        if (isTvDevice()) {
+            runCatching {
+                SingletonImageLoader.get(this).memoryCache?.clear()
+                System.gc()
+            }
+        }
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
             val stackTrace = throwable.stackTraceToString()

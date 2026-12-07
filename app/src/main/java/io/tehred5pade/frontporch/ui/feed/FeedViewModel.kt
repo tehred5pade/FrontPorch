@@ -59,6 +59,7 @@ class FeedViewModel(
         entities.asSequence()
             .filter { !it.isShort }
             .map { it.toFeedVideoItem() }
+            .sortedByDescending { it.publishedEpochMs }
             .take(limit)
             .toList()
     }
@@ -84,6 +85,9 @@ class FeedViewModel(
     private var isEndReached = false
 
     init {
+        var isFirstEmission = true
+        var previousChannelIds = emptySet<String>()
+
         viewModelScope.launch {
             subscriptionDao.observeAll()
                 .distinctUntilChangedBy { list -> list.map { it.channelId } }
@@ -94,13 +98,25 @@ class FeedViewModel(
                         _newVideosAvailable.value = false
                         pageLimit.value = PAGE_SIZE
                         isEndReached = false
+                        previousChannelIds = emptySet()
+                        isFirstEmission = false
                         return@collect
                     }
+
+                    val currentChannelIds = subs.mapTo(HashSet()) { it.channelId }
+                    val hasNewChannels = !previousChannelIds.containsAll(currentChannelIds)
 
                     // Remove videos belonging to channels the user no longer follows.
                     feedDao.deleteChannelsNotIn(subs.map { it.channelId })
                     seedFromLegacyCacheIfNeeded(subs)
-                    refreshFeed(subs)
+
+                    // Auto-scan for new videos on app launch (first emission) OR when channels are added/imported
+                    if (isFirstEmission || hasNewChannels || feedDao.count() == 0) {
+                        refreshFeed(subs)
+                    }
+
+                    previousChannelIds = currentChannelIds
+                    isFirstEmission = false
                 }
         }
 

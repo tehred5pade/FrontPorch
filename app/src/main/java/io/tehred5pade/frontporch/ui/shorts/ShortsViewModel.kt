@@ -170,6 +170,21 @@ class ShortsViewModel(
     }
 
     /**
+     * Writes the audio label resolved from the Shorts audio-pivot panel back into the feed, so the
+     * sound row shows the real track instead of the "Original Sound - <creator>" fallback.
+     */
+    fun updateAudioTitle(videoId: String, audioTitle: String) {
+        val cleanTitle = audioTitle.trim()
+        if (videoId.isBlank() || cleanTitle.isBlank()) return
+        _shorts.update { list ->
+            list.map { if (it.id == videoId) it.copy(audioTrackTitle = cleanTitle) else it }
+        }
+        if (requestedShortPin?.id == videoId) {
+            requestedShortPin = requestedShortPin?.copy(audioTrackTitle = cleanTitle)
+        }
+    }
+
+    /**
      * Resolve a creator before recording feedback. A Like stored with a blank channel cannot
      * enter the liked-channel bucket, and a Dislike stored that way cannot help mute a channel.
      */
@@ -625,9 +640,10 @@ class ShortsViewModel(
     }
 
     fun hideBrokenShort(videoId: String, reason: String = "unknown") {
+
         val throttled = reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
-            reason.contains("UNPLAYABLE", ignoreCase = true) ||
-            reason.contains("bot", ignoreCase = true)
+                reason.contains("UNPLAYABLE", ignoreCase = true) ||
+                reason.contains("bot", ignoreCase = true)
         // A bot-check response is transient. Remove it from the current pager, but leave it
         // eligible for a later retry instead of permanently blocking a valid Short.
         if (!throttled) blockedShortIds.add(videoId)

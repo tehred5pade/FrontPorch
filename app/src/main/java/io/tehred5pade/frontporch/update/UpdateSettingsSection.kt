@@ -1,5 +1,6 @@
 package io.tehred5pade.frontporch.update
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -8,6 +9,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -27,8 +29,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
 import kotlinx.coroutines.launch
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -38,6 +43,7 @@ import java.util.Locale
 fun UpdateSettingsSection(modifier: Modifier = Modifier) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val isTv = remember(context) { context.isTvDevice() }
 
     var autoCheckEnabled by remember { mutableStateOf(AppUpdater.isAutoCheckEnabled(context)) }
     var isChecking by remember { mutableStateOf(false) }
@@ -75,7 +81,16 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
         )
 
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable {
+                    val newValue = !autoCheckEnabled
+                    autoCheckEnabled = newValue
+                    AppUpdater.setAutoCheckEnabled(context, newValue)
+                }
+                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                .padding(vertical = 4.dp, horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -92,10 +107,7 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
             }
             Switch(
                 checked = autoCheckEnabled,
-                onCheckedChange = { enabled ->
-                    autoCheckEnabled = enabled
-                    AppUpdater.setAutoCheckEnabled(context, enabled)
-                }
+                onCheckedChange = null
             )
         }
 
@@ -132,7 +144,8 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
                         }
                         isChecking = false
                     }
-                }
+                },
+                modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
             ) {
                 if (isChecking) {
                     CircularProgressIndicator(
@@ -193,7 +206,8 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
                             res.onFailure { installError = it.message }
                             res.onSuccess { availableRelease = null }
                         }
-                    }
+                    },
+                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
                 ) {
                     Text(if (isDownloading) "Downloading..." else "Download & Install")
                 }
@@ -201,7 +215,8 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
             dismissButton = {
                 TextButton(
                     enabled = !isDownloading,
-                    onClick = { availableRelease = null }
+                    onClick = { availableRelease = null },
+                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
                 ) {
                     Text("Later")
                 }
@@ -220,7 +235,12 @@ fun UpdateSettingsSection(modifier: Modifier = Modifier) {
                 )
             },
             confirmButton = {
-                TextButton(onClick = { upToDateVersion = null }) { Text("OK") }
+                TextButton(
+                    onClick = { upToDateVersion = null },
+                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
+                ) {
+                    Text("OK")
+                }
             }
         )
     }

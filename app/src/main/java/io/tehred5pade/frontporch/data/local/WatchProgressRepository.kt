@@ -62,7 +62,8 @@ class WatchProgressRepository(
         channelTitle: String,
         durationMs: Long,
         positionMs: Long,
-        thumbnailUrl: String = if (videoId.length == 11) "https://img.youtube.com/vi/$videoId/0.jpg" else ""
+        thumbnailUrl: String = if (videoId.length == 11) "https://img.youtube.com/vi/$videoId/0.jpg" else "",
+        isPlaybackEnding: Boolean = false
     ) {
         if (videoId.isBlank()) return
 
@@ -88,7 +89,9 @@ class WatchProgressRepository(
                     watchedTimestamp = System.currentTimeMillis()
                 )
             )
-            if (safeDuration > 0L && (safePosition.toFloat() / safeDuration.toFloat() >= 0.90f || positionToStore == 0L)) {
+            // Auto-delete the downloaded file ONLY when playback is stopping/exiting
+            // AND watch progress reached >= 90% or completed. Never delete while actively watching!
+            if (isPlaybackEnding && safeDuration > 0L && (safePosition.toFloat() / safeDuration.toFloat() >= 0.90f || positionToStore == 0L)) {
                 downloadedVideoDao?.setWatched(videoId, true)
                 downloadedVideoDao?.getDownloadedVideo(videoId)?.let { entity ->
                     runCatching {

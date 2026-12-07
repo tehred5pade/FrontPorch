@@ -5,6 +5,9 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
+import androidx.compose.ui.text.font.FontWeight
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -22,6 +25,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.asPaddingValues
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -282,9 +286,19 @@ class MainActivity : ComponentActivity() {
             // Raw 0f..1f drag progress of the video overlay, used to cross-fade the tab bar
             var playerCollapseProgress by remember { mutableFloatStateOf(0f) }
 
-            val tabs = remember(userSettings.enabledTabs) {
+            // Check if current device is Google TV (for tab customization)
+            // Using remember with a derived State ensures the tab setup
+            // updates if the device type changes during app usage
+            val isTvByConfig = remember(applicationContext) {
+                applicationContext.isTvDevice()
+            }
+            val tabs = remember(userSettings.enabledTabs, isTvByConfig) {
                 AppTab.entries.filter { tab ->
-                    tab == AppTab.SETTINGS || userSettings.enabledTabs.contains(tab.name)
+                    if (isTvByConfig && (tab == AppTab.SHORTS || tab == AppTab.DOWNLOADS)) {
+                        false
+                    } else {
+                        tab == AppTab.SETTINGS || userSettings.enabledTabs.contains(tab.name)
+                    }
                 }
             }
             // Index of each tab within the filtered tabs list. The pager's currentPage is an
@@ -455,7 +469,11 @@ class MainActivity : ComponentActivity() {
                 // The pager is detached while another route owns the screen, so defer the
                 // page change until "tabs" is composed again. This also handles same-tab
                 // taps, where the route is already "tabs" and no navigation happens.
-                pendingTabIndex = index
+                // Only set pendingTabIndex if we're not already on the target tab to avoid
+                // unwanted tab switches (e.g., clicking settings then switching to podcast after delay).
+                if (pagerState.currentPage != index) {
+                    pendingTabIndex = index
+                }
             }
 
             fun selectTabByAppTab(targetTab: AppTab) {
@@ -466,7 +484,13 @@ class MainActivity : ComponentActivity() {
             }
 
             LaunchedEffect(pendingTabIndex, currentRoute) {
-                if (pendingTabIndex >= 0 && currentRoute == "tabs") {
+                // Only scroll to the pending tab when we're definitely on the tabs route.
+                // This prevents unwanted tab switches (e.g., clicking settings then
+                // switching to podcast after a delay) when the route hasn't fully
+                // updated yet or when coming from a detail screen.
+                if (pendingTabIndex >= 0 && currentRoute == "tabs" &&
+                    pendingTabIndex != pagerState.currentPage
+                ) {
                     val target = pendingTabIndex
                     pendingTabIndex = -1
                     pagerState.scrollToPage(target)
@@ -727,18 +751,27 @@ class MainActivity : ComponentActivity() {
                     val screenWidth = maxWidth
                     val podcastLandscapePlaying = isLandscape && activeVideo?.isPodcast == true
                     val landscapePlayerWidth = screenWidth * 0.35f
-                    val feedEndClearance = when {
-                        podcastLandscapePlaying -> landscapePlayerWidth + measuredTabBarDp + 12.dp
-                        isLandscape -> measuredTabBarDp
+                    val railStartClearance = when {
+                        isLandscape && isTvByConfig -> measuredTabBarDp
                         else -> 0.dp
                     }
+                    val railEndClearance = when {
+                        podcastLandscapePlaying -> landscapePlayerWidth + measuredTabBarDp + 12.dp
+                        isLandscape && !isTvByConfig -> measuredTabBarDp
+                        else -> 0.dp
+                    }
+
+                    val activeHazeState = if (isTvByConfig) null else hazeState
+                    val activeGlassStyle = if (isTvByConfig) null else sharedGlassStyle
 
                     // 1. Full-bleed scrolling content; hazeSource covers the whole screen
                     //    behind the pinned search bar, mini-player, and bottom tab bar.
                     Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .hazeSource(state = hazeState)
+                        modifier = if (isTvByConfig) {
+                            Modifier.fillMaxSize().background(Color(0xFF0E0E10))
+                        } else {
+                            Modifier.fillMaxSize().hazeSource(state = hazeState)
+                        }
                     ) {
                             NavHost(
                                 navController = navController,
@@ -748,20 +781,22 @@ class MainActivity : ComponentActivity() {
                                 composable("tabs") {
                                     HorizontalPager(
                                         state = pagerState,
-                                        // Keep every tab mounted so returning to Shorts restores the
-                                        // exact Short and its already-buffered player.
-                                        beyondViewportPageCount = tabs.size - 1,
-                                        userScrollEnabled = (!hasVisiblePlayer || isPlayerMinimized) && !hasOfflineFullscreenPlayer,
+                                        // On TV keep only current tab mounted to save RAM and CPU
+                                        beyondViewportPageCount = if (isTvByConfig) 0 else tabs.size - 1,
+                                        userScrollEnabled = if (isTvByConfig) false else ((!hasVisiblePlayer || isPlayerMinimized) && !hasOfflineFullscreenPlayer),
                                         modifier = Modifier.fillMaxSize()
                                     ) { pageIndex ->
-                                        when (tabs[pageIndex]) {
+                                        if (isTvByConfig && pageIndex != pagerState.currentPage) {
+                                            Spacer(modifier = Modifier.fillMaxSize())
+                                        } else {
+                                            when (tabs[pageIndex]) {
                                             AppTab.SUBSCRIPTIONS -> FeedScreen(
                                                 viewModel = feedViewModel,
                                                 reloadTick = tabReloadTicks[subscriptionsIndex],
                                                 downloadManager = downloadManager,
                                                 watchProgressRepository = watchProgressRepository,
-                                                hazeState = hazeState,
-                                                glassStyle = sharedGlassStyle,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
                                                 onVideoClick = { video ->
                                                     openQueueVideo(
                                                         QueueVideoItem(video.videoId, video.title, video.channelName),
@@ -774,6 +809,8 @@ class MainActivity : ComponentActivity() {
                                                 topContentPadding = feedTopClearance +
                                                     if (feedSelectionBar != null) 64.dp else 0.dp,
                                                 bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = railStartClearance,
+                                                endContentPadding = railEndClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                                 defaultDownloadQuality = DownloadQuality.fromSettings(
                                                     context.currentDownloadMaxHeight(userSettings),
@@ -818,10 +855,12 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                 },
                                                 okHttpClient = app.okHttpClient,
-                                                hazeState = hazeState,
-                                                glassStyle = sharedGlassStyle,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                endContentPadding = railEndClearance,
                                                 reloadTick = tabReloadTicks[trendingIndex]
                                             )
 
@@ -831,12 +870,13 @@ class MainActivity : ComponentActivity() {
                                                     subscriptions = podcastSubscriptions,
                                                     episodes = podcastEpisodes,
                                                     autoRefreshEnabled = userSettings.podcastAutoRefreshEnabled,
-                                                    hazeState = hazeState,
-                                                    glassStyle = sharedGlassStyle,
+                                                    hazeState = activeHazeState,
+                                                    glassStyle = activeGlassStyle,
                                                     isPageActive = pagerState.currentPage == podcastIndex,
                                                     topContentPadding = feedTopClearance,
                                                     bottomContentPadding = feedBottomClearance,
-                                                    endContentPadding = feedEndClearance,
+                                                    startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                    endContentPadding = railEndClearance,
                                                     reloadTick = tabReloadTicks[podcastIndex],
                                                     watchProgressRepository = watchProgressRepository,
                                                     settingsRepository = settingsRepository,
@@ -917,11 +957,13 @@ class MainActivity : ComponentActivity() {
                                                 okHttpClient = app.okHttpClient,
                                                 downloadManager = downloadManager,
                                                 subscribedChannelIds = subscriptions.map { it.channelId }.toSet(),
-                                                hazeState = hazeState,
-                                                glassStyle = sharedGlassStyle,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
                                                 isPageActive = pagerState.currentPage == searchIndex,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                endContentPadding = railEndClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                                 defaultDownloadQuality = DownloadQuality.fromSettings(
                                                     context.currentDownloadMaxHeight(userSettings),
@@ -969,8 +1011,8 @@ class MainActivity : ComponentActivity() {
                                                 watchProgressRepository = watchProgressRepository,
                                                 okHttpClient = app.okHttpClient,
                                                 sortNewestFirst = downloadSortNewestFirst,
-                                                hazeState = hazeState,
-                                                glassStyle = sharedGlassStyle,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
@@ -1051,6 +1093,7 @@ class MainActivity : ComponentActivity() {
                                                 reloadTick = tabReloadTicks[settingsIndex],
                                                 userSettings = userSettings,
                                                 subscriptions = subscriptions,
+                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
                                                 onNavigateToChannels = { navController.navigate("channels") },
                                                 playlistStore = playlistStore,
                                                 backgroundTheme = backgroundTheme,
@@ -1141,14 +1184,15 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 topContentPadding = settingsTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
-                                                endContentPadding = feedEndClearance,
+                                                endContentPadding = railEndClearance,
                                                 onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) }
                                             )
                                         }
                                     }
                                 }
+                            }
 
-                                composable("channels") {
+                            composable("channels") {
                                     Box(
                                         modifier = Modifier
                                             .fillMaxSize()
@@ -1371,15 +1415,19 @@ class MainActivity : ComponentActivity() {
                     if (isLandscape) {
                         val hideTabBar = (activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer
                         val tabBarAlpha = if (hideTabBar) 0f else 1f
+                        val tabBarAlignment = if (isTvByConfig) Alignment.CenterStart else Alignment.CenterEnd
                         Box(
                             modifier = Modifier
-                                .align(Alignment.CenterEnd)
+                                .align(tabBarAlignment)
                                 .fillMaxHeight()
                                 .width(measuredTabBarDp)
                                 .zIndex(if (hideTabBar) -10f else 3f)
                                 .graphicsLayer { alpha = tabBarAlpha }
-                                .hazeEffect(state = hazeState, style = sharedGlassStyle)
-                                .background(scheme.surfaceContainer.copy(alpha = 0.62f))
+                                .frostedGlass(
+                                    hazeState = if (isTvByConfig) null else hazeState,
+                                    glassStyle = if (isTvByConfig) null else sharedGlassStyle,
+                                    shape = androidx.compose.ui.graphics.RectangleShape
+                                )
                         ) {
                             Column(
                                 verticalArrangement = Arrangement.SpaceEvenly,
@@ -1391,8 +1439,9 @@ class MainActivity : ComponentActivity() {
                                     .padding(vertical = 16.dp)
                             ) {
                                 tabs.forEachIndexed { index, tab ->
+                                    val isSelected = pagerState.currentPage == index
                                     NavigationRailItem(
-                                        selected = pagerState.currentPage == index,
+                                        selected = isSelected,
                                         onClick = { selectTab(index, fromTabBar = true) },
                                         icon = {
                                             Icon(
@@ -1400,13 +1449,13 @@ class MainActivity : ComponentActivity() {
                                                 contentDescription = tab.label
                                             )
                                         },
+                                        alwaysShowLabel = false,
                                         colors = NavigationRailItemDefaults.colors(
-                                            selectedIconColor = scheme.onSurface,
-                                            selectedTextColor = scheme.onSurface,
-                                            indicatorColor = scheme.primary.copy(alpha = 0.25f),
-                                            unselectedIconColor = scheme.onSurfaceVariant,
-                                            unselectedTextColor = scheme.onSurfaceVariant
-                                        )
+                                            selectedIconColor = scheme.primary,
+                                            unselectedIconColor = scheme.onSurface,
+                                            indicatorColor = scheme.primaryContainer
+                                        ),
+                                        modifier = if (isTvByConfig) Modifier.tvFocusHighlight(shape = RoundedCornerShape(12.dp)) else Modifier
                                     )
                                 }
                             }
@@ -1442,8 +1491,8 @@ class MainActivity : ComponentActivity() {
                                     if (size.height > 0) bottomBarHeightPx = size.height
                                 }
                                 .frostedGlass(
-                                    hazeState = hazeState,
-                                    glassStyle = sharedGlassStyle,
+                                    hazeState = if (isTvByConfig) null else hazeState,
+                                    glassStyle = if (isTvByConfig) null else sharedGlassStyle,
                                     shape = tabBarShape,
                                     elevation = 10.dp * (1f - mergeProgress)
                                 )
@@ -1458,8 +1507,9 @@ class MainActivity : ComponentActivity() {
                                     .padding(bottom = tabBarBottomPadding)
                             ) {
                                 tabs.forEachIndexed { index, tab ->
+                                    val isSelected = pagerState.currentPage == index
                                     NavigationBarItem(
-                                        selected = pagerState.currentPage == index,
+                                        selected = isSelected,
                                         onClick = { selectTab(index, fromTabBar = true) },
                                         icon = {
                                             Icon(
@@ -1467,13 +1517,13 @@ class MainActivity : ComponentActivity() {
                                                 contentDescription = tab.label
                                             )
                                         },
+                                        alwaysShowLabel = false,
                                         colors = NavigationBarItemDefaults.colors(
-                                            selectedIconColor = scheme.onSurface,
-                                            selectedTextColor = scheme.onSurface,
-                                            indicatorColor = scheme.primary.copy(alpha = 0.25f),
-                                            unselectedIconColor = scheme.onSurfaceVariant,
-                                            unselectedTextColor = scheme.onSurfaceVariant
-                                        )
+                                            selectedIconColor = scheme.primary,
+                                            indicatorColor = scheme.primaryContainer,
+                                            unselectedIconColor = scheme.onSurface
+                                        ),
+                                        modifier = if (isTvByConfig) Modifier.tvFocusHighlight(shape = RoundedCornerShape(12.dp)) else Modifier
                                     )
                                 }
                             }

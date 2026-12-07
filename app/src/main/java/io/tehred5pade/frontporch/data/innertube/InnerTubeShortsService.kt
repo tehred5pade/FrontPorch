@@ -15,15 +15,13 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
 
-private const val ANTI_SLOP_OPERATORS =
-    """-ai -sora -kling -midjourney -runway -veo -luma -"ai generated" -"ai art" -"ai video" -prank -fake"""
 
 private const val LOGCAT_TAG = "FRONTPORCH_SHORTS"
 
 private const val WEB_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-private const val WEB_CLIENT_VERSION = "2.20261101.00.00"
+private const val WEB_CLIENT_VERSION = "2.20250224.01.00"
 
 /** InnerTube tab selector for a channel's Shorts grid; the VLUUSH playlist browse ID is gone. */
 private const val CHANNEL_SHORTS_TAB_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
@@ -48,6 +46,16 @@ sealed interface ShortsFeedFilter {
 class InnerTubeShortsService(
     private val okHttpClient: OkHttpClient
 ) : ShortsFeedSource {
+    companion object {
+        /**
+         * YouTube search selector that restricts results to Shorts. Without it, audio-name
+         * searches also surface long-form videos and loosely-related clips that merely mention
+         * the audio in their title/hashtags, which is what made the "Shorts using this audio"
+         * grid show unrelated content.
+         */
+        const val SHORTS_SEARCH_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
+    }
+
     private val androidUserAgent =
         "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip"
 
@@ -84,7 +92,7 @@ class InnerTubeShortsService(
         preferredAudioLanguage: String
     ): Result<List<ShortItem>> = withContext(Dispatchers.IO) {
         val direct = runCatching {
-            val cleanQuery = "$query $ANTI_SLOP_OPERATORS"
+            val cleanQuery = if (query.contains("#shorts", ignoreCase = true)) query.trim() else "${query.trim()} #shorts"
             val hlCode = if (preferredAudioLanguage.isNotBlank() && !preferredAudioLanguage.equals("auto", ignoreCase = true)) {
                 preferredAudioLanguage.lowercase()
             } else {
@@ -570,6 +578,8 @@ class InnerTubeShortsService(
         when (node) {
             is JSONObject -> {
                 val endpoint = node.optJSONObject("reelWatchEndpoint")
+                    ?: node.optJSONObject("navigationEndpoint")?.optJSONObject("reelWatchEndpoint")
+                    ?: node.optJSONObject("onTap")?.optJSONObject("innertubeCommand")?.optJSONObject("reelWatchEndpoint")
 
                 if (endpoint != null) {
                     val videoId = endpoint.optString("videoId").takeIf { it.length == 11 }.orEmpty()
@@ -594,6 +604,9 @@ class InnerTubeShortsService(
                                 ?.optJSONObject("navigationEndpoint")
                                 ?.optJSONObject("browseEndpoint")
                                 ?.optString("browseId").orEmpty()
+
+                        val audioTitle = firstAudioTitle(node)
+
                         if (!SlopAndClickbaitFilter.isSlopOrClickbait(title, channelName)) {
                             out.add(
                                 ShortItem(
@@ -602,7 +615,39 @@ class InnerTubeShortsService(
                                     channelTitle = channelName.ifBlank { "YouTube Creator" },
                                     channelId = channelId,
                                     durationSeconds = parseDurationSeconds(node),
-                                    isShortForm = true
+                                    isShortForm = true,
+                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() }
+                                )
+                            )
+                        }
+                    }
+                }
+
+                val shortsLockup = node.optJSONObject("shortsLockupViewModel")
+                if (shortsLockup != null) {
+                    val videoId = shortsLockup.optJSONObject("onTap")
+                        ?.optJSONObject("innertubeCommand")
+                        ?.optJSONObject("reelWatchEndpoint")
+                        ?.optString("videoId")
+                        ?.takeIf { it.length == 11 }
+                        ?: shortsLockup.optString("entityId").removePrefix("shorts-lockup-").takeIf { it.length == 11 }
+                    if (!videoId.isNullOrBlank() && seenIds.add(videoId)) {
+                        val title = shortsLockup.optJSONObject("overlayMetadata")
+                            ?.optJSONObject("title")
+                            ?.optString("content")
+                            .orEmpty()
+                            .ifBlank { "YouTube Short" }
+                        val audioTitle = firstAudioTitle(shortsLockup)
+                        if (!SlopAndClickbaitFilter.isSlopOrClickbait(title)) {
+                            out.add(
+                                ShortItem(
+                                    id = videoId,
+                                    title = title,
+                                    channelTitle = "YouTube Creator",
+                                    channelId = "",
+                                    durationSeconds = 0,
+                                    isShortForm = true,
+                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() }
                                 )
                             )
                         }
@@ -643,5 +688,56 @@ class InnerTubeShortsService(
             3 -> parts[0] * 3600 + parts[1] * 60 + parts[2]
             else -> 0
         }
+    }
+
+    /** Audio/sound renderer keys worth reading a title from, including the current-reel container. */
+    private val audioRendererKeys: List<String> = listOf(
+        "reelWatchEndpoint",
+        "soundAttributionTitle",
+        "audioTrack",
+        "musicTrack",
+        "soundMetadata",
+        "pivotButtonRenderer",
+        "pivotButtonViewModel",
+        "audioButton",
+        "audioAttribution"
+    )
+
+    /**
+     * Walks the known audio/sound renderer shapes and returns the first non-blank title found.
+     * Audio labels live under different keys depending on the renderer shape ("soundAttributionTitle",
+     * "audioTrack", "musicTrack", ...), and any of them can be absent, so candidates are checked with
+     * explicit null/blank handling instead of a bare elvis chain (whose empty strings would stop the
+     * walk early and fall through to the generic "Original Sound" label).
+     */
+    private fun firstAudioTitle(node: Any?): String? {
+        if (node is JSONObject) {
+            for (key in audioRendererKeys) {
+                val candidate = node.opt(key) ?: continue
+                if (candidate is JSONObject) {
+                    firstAudioTitleFrom(candidate)?.let { return it }
+                }
+            }
+            val keys = node.keys()
+            while (keys.hasNext()) {
+                firstAudioTitle(node.get(keys.next()))?.let { return it }
+            }
+        } else if (node is JSONArray) {
+            for (index in 0 until node.length()) {
+                firstAudioTitle(node.optJSONObject(index))?.let { return it }
+            }
+        }
+        return null
+    }
+
+    /** Reads the visible audio label out of a sound/audio renderer, one or two levels deep. */
+    private fun firstAudioTitleFrom(node: JSONObject): String? {
+        for (key in listOf("content", "title", "displayName", "simpleText")) {
+            node.optString(key).takeIf { it.isNotBlank() }?.let { return it.trim() }
+        }
+        for (key in listOf("soundAttributionTitle", "audioAttribution", "attribution")) {
+            node.optJSONObject(key)?.let { firstAudioTitleFrom(it)?.let { return it } }
+        }
+        return null
     }
 }

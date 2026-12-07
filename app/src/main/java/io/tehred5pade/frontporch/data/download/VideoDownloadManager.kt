@@ -380,6 +380,8 @@ class VideoDownloadManager(
             if (newPipeReady) return true
             return runCatching {
                 NewPipe.init(NewPipeOkHttpDownloader(okHttpClient), Localization.DEFAULT)
+
+
                 newPipeReady = true
                 true
             }.getOrDefault(false)

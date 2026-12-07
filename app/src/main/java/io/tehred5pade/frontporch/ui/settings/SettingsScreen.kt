@@ -21,6 +21,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.text.font.FontWeight
 import io.tehred5pade.frontporch.AppTab
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
@@ -172,11 +174,13 @@ fun SettingsScreen(
     onRemoveManualSeedChannel: (String) -> Unit = {},
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
+    startContentPadding: Dp = 0.dp,
     endContentPadding: Dp = 0.dp,
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
+    val isTv = remember(context) { context.isTvDevice() }
 
     LaunchedEffect(reloadTick) {
         if (reloadTick > 0) listState.scrollToItem(0)
@@ -187,7 +191,7 @@ fun SettingsScreen(
     LazyColumn(
         state = listState,
         contentPadding = PaddingValues(
-            start = 16.dp,
+            start = 16.dp + startContentPadding,
             end = 16.dp + endContentPadding,
             top = topContentPadding,
             bottom = bottomContentPadding
@@ -253,7 +257,12 @@ fun SettingsScreen(
                     Spacer(modifier = Modifier.height(8.dp))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { onPodcastAutoRefreshChanged(!userSettings.podcastAutoRefreshEnabled) }
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                            .padding(vertical = 4.dp, horizontal = 4.dp)
                     ) {
                         SettingsText(
                             text = "Auto-update every 12 hours",
@@ -262,23 +271,30 @@ fun SettingsScreen(
                         )
                         Switch(
                             checked = userSettings.podcastAutoRefreshEnabled,
-                            onCheckedChange = onPodcastAutoRefreshChanged
+                            onCheckedChange = null
                         )
                     }
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        SettingsText(
-                            text = "Auto-download new episodes",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
-                        )
-                        Switch(
-                            checked = userSettings.podcastAutoDownloadEnabled,
-                            onCheckedChange = onPodcastAutoDownloadChanged
-                        )
+                    if (!isTv) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onPodcastAutoDownloadChanged(!userSettings.podcastAutoDownloadEnabled) }
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                                .padding(vertical = 4.dp, horizontal = 4.dp)
+                        ) {
+                            SettingsText(
+                                text = "Auto-download new episodes",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = userSettings.podcastAutoDownloadEnabled,
+                                onCheckedChange = null
+                            )
+                        }
                     }
                 }
             }
@@ -329,38 +345,44 @@ fun SettingsScreen(
             )
         }
 
-        // 7. Player Gesture Controls Section
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    SettingsText(
-                        text = "Player & Gesture Controls",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    SettingsText(
-                        text = "Enable touch gestures during playback (brightness, 1% volume steps, double-tap seek & play/pause, progressive swipe seeking).",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
+        // 7. Player Gesture Controls Section (Mobile only)
+        if (!isTv) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
                         SettingsText(
-                            text = "Enable Player Gestures",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
+                            text = "Player & Gesture Controls",
+                            style = MaterialTheme.typography.titleMedium
                         )
-                        Switch(
-                            checked = userSettings.playerGesturesEnabled,
-                            onCheckedChange = onPlayerGesturesChanged
+                        Spacer(modifier = Modifier.height(4.dp))
+                        SettingsText(
+                            text = "Enable touch gestures during playback (brightness, 1% volume steps, double-tap seek & play/pause, progressive swipe seeking).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { onPlayerGesturesChanged(!userSettings.playerGesturesEnabled) }
+                                .padding(vertical = 4.dp, horizontal = 4.dp)
+                        ) {
+                            SettingsText(
+                                text = "Enable Player Gestures",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = userSettings.playerGesturesEnabled,
+                                onCheckedChange = null
+                            )
+                        }
                     }
                 }
             }
@@ -407,6 +429,9 @@ fun AudioLanguageCard(
     }
     val currentLabel = languages.firstOrNull { it.first == selectedLanguage }?.second ?: selectedLanguage
 
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(14.dp),
@@ -428,7 +453,9 @@ fun AudioLanguageCard(
             Box(modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(
                     onClick = { expanded = true },
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -456,6 +483,7 @@ fun AudioLanguageCard(
                                     onLanguageSelected(code)
                                     expanded = false
                                 },
+                                modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier,
                                 trailingIcon = {
                                     if (code == selectedLanguage) {
                                         Icon(Icons.Default.Check, contentDescription = "Selected")
@@ -524,6 +552,9 @@ fun QualitySettingsCard(
     onMobileDownloadSelected: (Int, Int) -> Unit,
     onAllowHighResContentChanged: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     val streamOptions = streamQualityOptions(allowHighResContent)
     val downloadOptions = downloadQualityOptions(allowHighResContent)
 
@@ -531,6 +562,7 @@ fun QualitySettingsCard(
     var wifiDownloadExpanded by remember { mutableStateOf(false) }
     var mobileStreamExpanded by remember { mutableStateOf(false) }
     var mobileDownloadExpanded by remember { mutableStateOf(false) }
+    var tvStreamExpanded by remember { mutableStateOf(false) }
 
     fun labelFor(options: List<QualityOption>, height: Int, fps: Int): String {
         val normalizedHeight = if (!allowHighResContent && height > 1080) 1080 else height
@@ -545,6 +577,7 @@ fun QualitySettingsCard(
     val wifiDownloadLabel = labelFor(downloadOptions, wifiDownloadHeight, wifiDownloadTargetFps)
     val mobileStreamLabel = labelFor(streamOptions, mobileQualityHeight, mobileStreamTargetFps)
     val mobileDownloadLabel = labelFor(downloadOptions, mobileDownloadHeight, mobileDownloadTargetFps)
+    val tvStreamLabel = labelFor(streamOptions, wifiQualityHeight, wifiStreamTargetFps)
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -556,18 +589,23 @@ fun QualitySettingsCard(
             modifier = Modifier.padding(16.dp)
         ) {
             SettingsText(
-                text = "Stream & Download Quality",
+                text = if (isTv) "Stream Quality" else "Stream & Download Quality",
                 style = MaterialTheme.typography.titleMedium
             )
             SettingsText(
-                text = "Stream supports Auto based on connection speed. Downloads use the exact resolution and frame rate selected.",
+                text = if (isTv) "Select stream resolution and frame rate." else "Stream supports Auto based on connection speed. Downloads use the exact resolution and frame rate selected.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { onAllowHighResContentChanged(!allowHighResContent) }
+                    .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                    .padding(vertical = 4.dp, horizontal = 4.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     SettingsText(
@@ -575,162 +613,215 @@ fun QualitySettingsCard(
                         style = MaterialTheme.typography.titleSmall
                     )
                     SettingsText(
-                        text = "Offer 1440p and 2160p options for streams and downloads",
+                        text = if (isTv) "Offer 1440p and 2160p options for streams" else "Offer 1440p and 2160p options for streams and downloads",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
                 }
                 Switch(
                     checked = allowHighResContent,
-                    onCheckedChange = onAllowHighResContentChanged
+                    onCheckedChange = null
                 )
             }
 
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                // Column 1: Wi-Fi
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    SettingsText(
-                        text = "Wi-Fi",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
-                    // Wi-Fi Stream
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        SettingsText(text = "Stream", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = { wifiStreamExpanded = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    SettingsText(text = wifiStreamLabel, style = MaterialTheme.typography.bodySmall)
-                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                            Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
-                                InlineMenu(expanded = wifiStreamExpanded, onDismiss = { wifiStreamExpanded = false }) {
-                                    streamOptions.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
-                                            onClick = {
-                                                onWifiQualitySelected(option.height, option.fps)
-                                                wifiStreamExpanded = false
-                                            },
-                                            trailingIcon = {
-                                                if (option.height == wifiQualityHeight && option.fps == wifiStreamTargetFps) {
-                                                    Icon(Icons.Default.Check, contentDescription = null)
-                                                }
-                                            }
-                                        )
-                                    }
-                                }
+            if (isTv) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    SettingsText(text = "Stream Quality", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { tvStreamExpanded = true },
+                            modifier = Modifier.fillMaxWidth().then(Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp))),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp)
+                        ) {
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                SettingsText(text = tvStreamLabel, style = MaterialTheme.typography.bodyMedium)
+                                Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(20.dp))
                             }
                         }
-                    }
-
-                    // Wi-Fi Download
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        SettingsText(text = "Download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = { wifiDownloadExpanded = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    SettingsText(text = wifiDownloadLabel, style = MaterialTheme.typography.bodySmall)
-                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
-                                }
-                            }
-                            Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
-                                InlineMenu(expanded = wifiDownloadExpanded, onDismiss = { wifiDownloadExpanded = false }) {
-                                    downloadOptions.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
-                                            onClick = {
-                                                onWifiDownloadSelected(option.height, option.fps)
-                                                wifiDownloadExpanded = false
-                                            },
-                                            trailingIcon = {
-                                                if (option.height == wifiDownloadHeight && option.fps == wifiDownloadTargetFps) {
-                                                    Icon(Icons.Default.Check, contentDescription = null)
-                                                }
+                        Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 48.dp).zIndex(2f)) {
+                            InlineMenu(expanded = tvStreamExpanded, onDismiss = { tvStreamExpanded = false }) {
+                                streamOptions.forEach { option ->
+                                    DropdownMenuItem(
+                                        text = { SettingsText(option.label, style = MaterialTheme.typography.bodyMedium) },
+                                        onClick = {
+                                            onWifiQualitySelected(option.height, option.fps)
+                                            tvStreamExpanded = false
+                                        },
+                                        modifier = Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)),
+                                        trailingIcon = {
+                                            if (option.height == wifiQualityHeight && option.fps == wifiStreamTargetFps) {
+                                                Icon(Icons.Default.Check, contentDescription = null)
                                             }
-                                        )
-                                    }
+                                        }
+                                    )
                                 }
                             }
                         }
                     }
                 }
-
-                // Column 2: Mobile Data
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    SettingsText(
-                        text = "Mobile Data",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    // Column 1: Wi-Fi
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Wi-Fi",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
 
-                    // Mobile Stream
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        SettingsText(text = "Stream", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = { mobileStreamExpanded = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    SettingsText(text = mobileStreamLabel, style = MaterialTheme.typography.bodySmall)
-                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                        // Wi-Fi Stream
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            SettingsText(text = "Stream", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = { wifiStreamExpanded = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        SettingsText(text = wifiStreamLabel, style = MaterialTheme.typography.bodySmall)
+                                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
+                                    InlineMenu(expanded = wifiStreamExpanded, onDismiss = { wifiStreamExpanded = false }) {
+                                        streamOptions.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
+                                                onClick = {
+                                                    onWifiQualitySelected(option.height, option.fps)
+                                                    wifiStreamExpanded = false
+                                                },
+                                                trailingIcon = {
+                                                    if (option.height == wifiQualityHeight && option.fps == wifiStreamTargetFps) {
+                                                        Icon(Icons.Default.Check, contentDescription = null)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
-                                InlineMenu(expanded = mobileStreamExpanded, onDismiss = { mobileStreamExpanded = false }) {
-                                    streamOptions.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
-                                            onClick = {
-                                                onMobileQualitySelected(option.height, option.fps)
-                                                mobileStreamExpanded = false
-                                            },
-                                            trailingIcon = {
-                                                if (option.height == mobileQualityHeight && option.fps == mobileStreamTargetFps) {
-                                                    Icon(Icons.Default.Check, contentDescription = null)
+                        }
+
+                        // Wi-Fi Download
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            SettingsText(text = "Download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = { wifiDownloadExpanded = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        SettingsText(text = wifiDownloadLabel, style = MaterialTheme.typography.bodySmall)
+                                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
+                                    InlineMenu(expanded = wifiDownloadExpanded, onDismiss = { wifiDownloadExpanded = false }) {
+                                        downloadOptions.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
+                                                onClick = {
+                                                    onWifiDownloadSelected(option.height, option.fps)
+                                                    wifiDownloadExpanded = false
+                                                },
+                                                trailingIcon = {
+                                                    if (option.height == wifiDownloadHeight && option.fps == wifiDownloadTargetFps) {
+                                                        Icon(Icons.Default.Check, contentDescription = null)
+                                                    }
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                 }
                             }
                         }
                     }
 
-                    // Mobile Download
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        SettingsText(text = "Download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                        Box(modifier = Modifier.fillMaxWidth()) {
-                            OutlinedButton(onClick = { mobileDownloadExpanded = true }, modifier = Modifier.fillMaxWidth(), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
-                                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                                    SettingsText(text = mobileDownloadLabel, style = MaterialTheme.typography.bodySmall)
-                                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                    // Column 2: Mobile Data
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Mobile Data",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
+                        // Mobile Stream
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            SettingsText(text = "Stream", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = { mobileStreamExpanded = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        SettingsText(text = mobileStreamLabel, style = MaterialTheme.typography.bodySmall)
+                                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
+                                    InlineMenu(expanded = mobileStreamExpanded, onDismiss = { mobileStreamExpanded = false }) {
+                                        streamOptions.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
+                                                onClick = {
+                                                    onMobileQualitySelected(option.height, option.fps)
+                                                    mobileStreamExpanded = false
+                                                },
+                                                trailingIcon = {
+                                                    if (option.height == mobileQualityHeight && option.fps == mobileStreamTargetFps) {
+                                                        Icon(Icons.Default.Check, contentDescription = null)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                    }
                                 }
                             }
-                            Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
-                                InlineMenu(expanded = mobileDownloadExpanded, onDismiss = { mobileDownloadExpanded = false }) {
-                                    downloadOptions.forEach { option ->
-                                        DropdownMenuItem(
-                                            text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
-                                            onClick = {
-                                                onMobileDownloadSelected(option.height, option.fps)
-                                                mobileDownloadExpanded = false
-                                            },
-                                            trailingIcon = {
-                                                if (option.height == mobileDownloadHeight && option.fps == mobileDownloadTargetFps) {
-                                                    Icon(Icons.Default.Check, contentDescription = null)
+                        }
+
+                        // Mobile Download
+                        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            SettingsText(text = "Download", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Box(modifier = Modifier.fillMaxWidth()) {
+                                OutlinedButton(
+                                    onClick = { mobileDownloadExpanded = true },
+                                    modifier = Modifier.fillMaxWidth(),
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                ) {
+                                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                        SettingsText(text = mobileDownloadLabel, style = MaterialTheme.typography.bodySmall)
+                                        Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    }
+                                }
+                                Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
+                                    InlineMenu(expanded = mobileDownloadExpanded, onDismiss = { mobileDownloadExpanded = false }) {
+                                        downloadOptions.forEach { option ->
+                                            DropdownMenuItem(
+                                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodySmall) },
+                                                onClick = {
+                                                    onMobileDownloadSelected(option.height, option.fps)
+                                                    mobileDownloadExpanded = false
+                                                },
+                                                trailingIcon = {
+                                                    if (option.height == mobileDownloadHeight && option.fps == mobileDownloadTargetFps) {
+                                                        Icon(Icons.Default.Check, contentDescription = null)
+                                                    }
                                                 }
-                                            }
-                                        )
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -748,6 +839,7 @@ fun SponsorBlockMainCard(
     onClickMakeAdjustments: () -> Unit
 ) {
     val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
     val scheme = MaterialTheme.colorScheme
     val sbEnabled by SponsorBlockPreferences.isEnabled.collectAsState()
 
@@ -762,7 +854,16 @@ fun SponsorBlockMainCard(
         ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        val enabled = !sbEnabled
+                        SponsorBlockPreferences.setEnabled(context, enabled)
+                        onSponsorBlockChanged(enabled)
+                    }
+                    .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                    .padding(vertical = 4.dp, horizontal = 4.dp)
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     SettingsText(
@@ -778,10 +879,7 @@ fun SponsorBlockMainCard(
                 }
                 Switch(
                     checked = sbEnabled,
-                    onCheckedChange = { enabled ->
-                        SponsorBlockPreferences.setEnabled(context, enabled)
-                        onSponsorBlockChanged(enabled)
-                    },
+                    onCheckedChange = null,
                     colors = SwitchDefaults.colors(
                         checkedThumbColor = scheme.onPrimary,
                         checkedTrackColor = scheme.primary
@@ -792,7 +890,9 @@ fun SponsorBlockMainCard(
             if (sbEnabled) {
                 OutlinedButton(
                     onClick = onClickMakeAdjustments,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     SettingsText("Make Adjustments")
                 }
@@ -806,6 +906,7 @@ fun SponsorBlockSubMenuDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
     val scheme = MaterialTheme.colorScheme
     val behaviors by SponsorBlockPreferences.categoryBehaviors.collectAsState()
 
@@ -828,7 +929,9 @@ fun SponsorBlockSubMenuDialog(
                         OutlinedButton(
                             onClick = { SponsorBlockPreferences.setAllCategories(context, preset) },
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier
+                                .weight(1f)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                         ) {
                             SettingsText(
                                 text = "All: ${preset.label}",
@@ -922,6 +1025,8 @@ fun ThemeSelectorCard(
     onHighlightSelected: (AppHighlightColor) -> Unit,
     onProgressBarThemeSelected: (AppProgressBarTheme) -> Unit
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
     val scheme = MaterialTheme.colorScheme
     Surface(
         color = scheme.surfaceVariant,
@@ -950,11 +1055,12 @@ fun ThemeSelectorCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .clickable { onBackgroundSelected(theme) }
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
                         .padding(vertical = 6.dp, horizontal = 4.dp)
                 ) {
                     RadioButton(
                         selected = isSelected,
-                        onClick = { onBackgroundSelected(theme) },
+                        onClick = null,
                         colors = RadioButtonDefaults.colors(
                             selectedColor = selectedHighlight.color,
                             unselectedColor = scheme.onSurfaceVariant
@@ -992,87 +1098,139 @@ fun ThemeSelectorCard(
                     textAlign = TextAlign.Center
                 )
                 Spacer(modifier = Modifier.height(8.dp))
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    AppHighlightColor.entries.forEach { highlight ->
-                        val isSelected = highlight == selectedHighlight
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier
-                                .width(76.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .clickable { onHighlightSelected(highlight) }
-                                .padding(vertical = 6.dp, horizontal = 2.dp)
-                        ) {
-                            Box(
+
+                if (isTv) {
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+                        AppHighlightColor.entries.chunked(6).forEach { rowColors ->
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                rowColors.forEach { highlight ->
+                                    val isSelected = highlight == selectedHighlight
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = Modifier
+                                            .width(62.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .clickable { onHighlightSelected(highlight) }
+                                            .then(Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)))
+                                            .padding(vertical = 4.dp, horizontal = 2.dp)
+                                    ) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(26.dp)
+                                                .clip(CircleShape)
+                                                .background(if (isSelected) scheme.onSurface else Color.Transparent)
+                                                .padding(3.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .clip(CircleShape)
+                                                    .background(highlight.color)
+                                            )
+                                        }
+                                        SettingsText(
+                                            text = highlight.label,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        AppHighlightColor.entries.forEach { highlight ->
+                            val isSelected = highlight == selectedHighlight
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
                                 modifier = Modifier
-                                    .size(30.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isSelected) scheme.onSurface else Color.Transparent)
-                                    .padding(3.dp)
+                                    .width(76.dp)
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .clickable { onHighlightSelected(highlight) }
+                                    .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
+                                    .padding(vertical = 6.dp, horizontal = 2.dp)
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .fillMaxSize()
+                                        .size(30.dp)
                                         .clip(CircleShape)
-                                        .background(highlight.color)
+                                        .background(if (isSelected) scheme.onSurface else Color.Transparent)
+                                        .padding(3.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .clip(CircleShape)
+                                            .background(highlight.color)
+                                    )
+                                }
+                                SettingsText(
+                                    text = highlight.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
                                 )
                             }
-                            SettingsText(
-                                text = highlight.label,
-                                style = MaterialTheme.typography.labelSmall,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                textAlign = TextAlign.Center
-                            )
                         }
                     }
                 }
             }
 
-            HorizontalDivider(color = scheme.outlineVariant)
+            if (!isTv) {
+                HorizontalDivider(color = scheme.outlineVariant)
 
-            SettingsText(
-                text = "Progress bar theme",
-                style = MaterialTheme.typography.labelMedium
-            )
-            SettingsText(
-                text = "Choose between animated wavy lines or gyro water wave progress",
-                style = MaterialTheme.typography.bodySmall
-            )
+                SettingsText(
+                    text = "Progress bar theme",
+                    style = MaterialTheme.typography.labelMedium
+                )
+                SettingsText(
+                    text = "Choose between animated wavy lines or gyro water wave progress",
+                    style = MaterialTheme.typography.bodySmall
+                )
 
-            AppProgressBarTheme.entries.forEach { barTheme ->
-                val isSelected = barTheme == selectedProgressBarTheme
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onProgressBarThemeSelected(barTheme) }
-                        .padding(vertical = 6.dp, horizontal = 4.dp)
-                ) {
-                    RadioButton(
-                        selected = isSelected,
-                        onClick = { onProgressBarThemeSelected(barTheme) },
-                        colors = RadioButtonDefaults.colors(
-                            selectedColor = selectedHighlight.color,
-                            unselectedColor = scheme.onSurfaceVariant
+                AppProgressBarTheme.entries.forEach { barTheme ->
+                    val isSelected = barTheme == selectedProgressBarTheme
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .clickable { onProgressBarThemeSelected(barTheme) }
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
+                            .padding(vertical = 6.dp, horizontal = 4.dp)
+                    ) {
+                        RadioButton(
+                            selected = isSelected,
+                            onClick = null,
+                            colors = RadioButtonDefaults.colors(
+                                selectedColor = selectedHighlight.color,
+                                unselectedColor = scheme.onSurfaceVariant
+                            )
                         )
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        SettingsText(
-                            text = barTheme.label,
-                            style = MaterialTheme.typography.bodyLarge
-                        )
-                        SettingsText(
-                            text = barTheme.description,
-                            style = MaterialTheme.typography.bodySmall
-                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            SettingsText(
+                                text = barTheme.label,
+                                style = MaterialTheme.typography.bodyLarge
+                            )
+                            SettingsText(
+                                text = barTheme.description,
+                                style = MaterialTheme.typography.bodySmall
+                            )
+                        }
                     }
                 }
             }
@@ -1091,6 +1249,32 @@ fun NewPipeImportSettingsSection(
     val scope = rememberCoroutineScope()
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showTakeoutInstructions by remember { mutableStateOf(false) }
+    var showBuiltInImporter by remember { mutableStateOf(false) }
+
+    if (showBuiltInImporter) {
+        BuiltInBackupImportDialog(
+            onDismiss = { showBuiltInImporter = false },
+            onFileSelected = { file ->
+                showBuiltInImporter = false
+                scope.launch {
+                    val uri = Uri.fromFile(file)
+                    onImportUri(uri)
+                        .onSuccess { counts ->
+                            statusMessage = when {
+                                counts.channels > 0 && counts.playlists > 0 ->
+                                    "Imported ${counts.channels} YouTube channels and ${counts.playlists} playlists."
+                                counts.channels > 0 -> "Imported ${counts.channels} YouTube channels."
+                                counts.playlists > 0 -> "Imported ${counts.playlists} playlists."
+                                else -> "Nothing to import."
+                            }
+                        }
+                        .onFailure { err ->
+                            statusMessage = "Import failed: ${err.message}"
+                        }
+                }
+            }
+        )
+    }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -1133,6 +1317,8 @@ fun NewPipeImportSettingsSection(
         }
     }
 
+    val isTv = remember(context) { context.isTvDevice() }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(14.dp),
@@ -1158,7 +1344,8 @@ fun NewPipeImportSettingsSection(
                 }
 
                 TextButton(
-                    onClick = { showTakeoutInstructions = true }
+                    onClick = { showTakeoutInstructions = true },
+                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
                 ) {
                     SettingsText(
                         text = "Google Takeout",
@@ -1186,7 +1373,7 @@ fun NewPipeImportSettingsSection(
                             )
                         )
                     },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     SettingsText(
                         text = "Import Subscriptions",
@@ -1199,7 +1386,7 @@ fun NewPipeImportSettingsSection(
 
                 OutlinedButton(
                     onClick = { exportLauncher.launch("frontporch_subscriptions.json") },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     SettingsText(
                         text = "Export Subscriptions",
@@ -1213,8 +1400,16 @@ fun NewPipeImportSettingsSection(
 
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(
+                onClick = { showBuiltInImporter = true },
+                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+            ) {
+                SettingsText("Import Subscriptions (In-App File Browser)", maxLines = 1)
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
                 onClick = onNavigateToChannels,
-                modifier = Modifier.fillMaxWidth()
+                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
             ) {
                 SettingsText("Manage Channels", maxLines = 1)
             }
@@ -1341,6 +1536,28 @@ fun FullBackupSettingsSection(
         }
     }
 
+    var showBuiltInImporter by remember { mutableStateOf(false) }
+    val isTv = remember(context) { context.isTvDevice() }
+
+    if (showBuiltInImporter) {
+        BuiltInBackupImportDialog(
+            onDismiss = { showBuiltInImporter = false },
+            onFileSelected = { file ->
+                showBuiltInImporter = false
+                scope.launch {
+                    runCatching {
+                        val json = file.readText()
+                        FrontPorchBackupManager.importBackup(context, db, subscriptionDao, playlistStore, json).getOrThrow()
+                    }.onSuccess { summary ->
+                        statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.podcastsImported} podcasts, ${summary.playlistsImported} playlists, ${summary.algorithmEntriesImported} shorts algorithm entries."
+                    }.onFailure { err ->
+                        statusMessage = "Backup import failed: ${err.message}"
+                    }
+                }
+            }
+        )
+    }
+
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
         shape = RoundedCornerShape(14.dp),
@@ -1365,7 +1582,7 @@ fun FullBackupSettingsSection(
             ) {
                 OutlinedButton(
                     onClick = { importFullLauncher.launch(arrayOf("application/json", "*/*")) },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     SettingsText(
                         text = "Import Backup",
@@ -1378,7 +1595,7 @@ fun FullBackupSettingsSection(
 
                 OutlinedButton(
                     onClick = { exportFullLauncher.launch("frontporch_full_backup.json") },
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                 ) {
                     SettingsText(
                         text = "Export Backup",
@@ -1390,156 +1607,173 @@ fun FullBackupSettingsSection(
                 }
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
-
-            SettingsText(
-                text = "Shorts Feedback & Recommendations",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            SettingsText(
-                text = "Manage or delete individual Shorts you've liked or disliked, or reset your learned Shorts recommendation profile ($feedbackCount item${if (feedbackCount == 1) "" else "s"}).",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                OutlinedButton(
-                    onClick = { showManageShortsDialog = true },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    SettingsText(
-                        text = "Manage Likes & Dislikes",
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
-                    )
-                }
-
-                OutlinedButton(
-                    onClick = { showClearShortsConfirmation = true },
-                    modifier = Modifier.weight(1f)
-                ) {
-                    SettingsText(
-                        text = "Clear All Feedback",
-                        modifier = Modifier.fillMaxWidth(),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        textAlign = TextAlign.Center
-                    )
-                }
-            }
-
-            Spacer(modifier = Modifier.height(16.dp))
-            SettingsText(
-                text = "Add Seed Channel (@handle or URL)",
-                style = MaterialTheme.typography.titleSmall
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            SettingsText(
-                text = "Manually add a creator handle (e.g. @Emlouisecutie or @emmaxllouise) to seed 1-hop recommendations.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
             Spacer(modifier = Modifier.height(8.dp))
-
-            var seedInput by remember { mutableStateOf("") }
-            var isAddingSeed by remember { mutableStateOf(false) }
-
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
+            OutlinedButton(
+                onClick = { showBuiltInImporter = true },
+                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
             ) {
-                OutlinedTextField(
-                    value = seedInput,
-                    onValueChange = { seedInput = it },
-                    placeholder = { Text("@Emlouisecutie or URL") },
-                    singleLine = true,
-                    modifier = Modifier.weight(1f)
-                )
-
-                Button(
-                    enabled = seedInput.isNotBlank() && !isAddingSeed,
-                    onClick = {
-                        val input = seedInput.trim()
-                        if (input.isNotBlank()) {
-                            isAddingSeed = true
-                            onAddManualSeedChannel(input) { resultMsg ->
-                                isAddingSeed = false
-                                statusMessage = resultMsg
-                                seedInput = ""
-                            }
-                        }
-                    }
-                ) {
-                    Text(if (isAddingSeed) "Adding..." else "Add Seed")
-                }
+                SettingsText("Import Backup (In-App File Browser)", maxLines = 1)
             }
+        }
+    }
 
-            val seedChannels = userSettings.manualSeedChannels
-            if (seedChannels.isNotEmpty()) {
-                Spacer(modifier = Modifier.height(12.dp))
+    if (!isTv) {
+        Spacer(modifier = Modifier.height(16.dp))
+        Surface(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            shape = RoundedCornerShape(14.dp),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
                 SettingsText(
-                    text = "Active Seed Channels:",
+                    text = "Shorts Feedback & Recommendations",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingsText(
+                    text = "Manage or delete individual Shorts you've liked or disliked, or reset your learned Shorts recommendation profile ($feedbackCount item${if (feedbackCount == 1) "" else "s"}).",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
-                Spacer(modifier = Modifier.height(4.dp))
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    seedChannels.forEach { entry ->
-                        val parts = entry.split("|")
-                        val channelId = parts.getOrNull(0).orEmpty()
-                        val channelTitle = parts.getOrNull(1).orEmpty().ifBlank { channelId }
-                        val handle = parts.getOrNull(2).orEmpty().ifBlank { channelTitle }
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(
-                                    MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                    shape = RoundedCornerShape(8.dp)
-                                )
-                                .padding(horizontal = 12.dp, vertical = 6.dp)
-                        ) {
-                            Text(
-                                text = "$channelTitle ($handle)",
-                                style = MaterialTheme.typography.bodyMedium,
-                                modifier = Modifier.weight(1f)
-                            )
-                            IconButton(
-                                onClick = { onRemoveManualSeedChannel(channelId) },
-                                modifier = Modifier.size(28.dp)
+                    OutlinedButton(
+                        onClick = { showManageShortsDialog = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Manage Likes & Dislikes",
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+
+                    OutlinedButton(
+                        onClick = { showClearShortsConfirmation = true },
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Clear All Feedback",
+                            modifier = Modifier.fillMaxWidth(),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            textAlign = TextAlign.Center
+                        )
+                    }
+                }
+
+                Spacer(modifier = Modifier.height(16.dp))
+                SettingsText(
+                    text = "Add Seed Channel (@handle or URL)",
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingsText(
+                    text = "Manually add a creator handle or URL to seed 1-hop recommendations.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                var seedInput by remember { mutableStateOf("") }
+                var isAddingSeed by remember { mutableStateOf(false) }
+
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    OutlinedTextField(
+                        value = seedInput,
+                        onValueChange = { seedInput = it },
+                        placeholder = { Text("@handle or URL") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Button(
+                        enabled = seedInput.isNotBlank() && !isAddingSeed,
+                        onClick = {
+                            val input = seedInput.trim()
+                            if (input.isNotBlank()) {
+                                isAddingSeed = true
+                                onAddManualSeedChannel(input) { resultMsg ->
+                                    isAddingSeed = false
+                                    statusMessage = resultMsg
+                                    seedInput = ""
+                                }
+                            }
+                        }
+                    ) {
+                        Text(if (isAddingSeed) "Adding..." else "Add Seed")
+                    }
+                }
+
+                val seedChannels = userSettings.manualSeedChannels
+                if (seedChannels.isNotEmpty()) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    SettingsText(
+                        text = "Active Seed Channels:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        seedChannels.forEach { entry ->
+                            val parts = entry.split("|")
+                            val channelId = parts.getOrNull(0).orEmpty()
+                            val channelTitle = parts.getOrNull(1).orEmpty().ifBlank { channelId }
+                            val handle = parts.getOrNull(2).orEmpty().ifBlank { channelTitle }
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .background(
+                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                        shape = RoundedCornerShape(8.dp)
+                                    )
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Remove seed",
-                                    tint = MaterialTheme.colorScheme.error
+                                Text(
+                                    text = "$channelTitle ($handle)",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    modifier = Modifier.weight(1f)
                                 )
+                                IconButton(
+                                    onClick = { onRemoveManualSeedChannel(channelId) },
+                                    modifier = Modifier.size(28.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Close,
+                                        contentDescription = "Remove seed",
+                                        tint = MaterialTheme.colorScheme.error
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
-
-            if (statusMessage != null) {
-                Spacer(modifier = Modifier.height(8.dp))
-                SettingsText(
-                    text = statusMessage!!,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
-            }
         }
+    }
+
+    if (statusMessage != null) {
+        Spacer(modifier = Modifier.height(8.dp))
+        SettingsText(
+            text = statusMessage!!,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.primary
+        )
     }
 
     if (showManageShortsDialog) {
@@ -1906,6 +2140,9 @@ fun TabBarSettingsCard(
     enabledTabs: Set<String>,
     onEnabledTabsChanged: (Set<String>) -> Unit
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     Surface(
         shape = RoundedCornerShape(16.dp),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1925,34 +2162,48 @@ fun TabBarSettingsCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            val configurableTabs = listOf(
-                AppTab.SUBSCRIPTIONS to "Subscriptions",
-                AppTab.TRENDING to "Trending",
-                AppTab.PODCASTS to "Podcasts",
-                AppTab.SEARCH to "Search",
-                AppTab.DOWNLOADS to "Downloads",
-                AppTab.SHORTS to "Shorts"
-            )
+            val configurableTabs = if (isTv) {
+                listOf(
+                    AppTab.SUBSCRIPTIONS to "Subscriptions",
+                    AppTab.TRENDING to "Trending",
+                    AppTab.PODCASTS to "Podcasts",
+                    AppTab.SEARCH to "Search"
+                )
+            } else {
+                listOf(
+                    AppTab.SUBSCRIPTIONS to "Subscriptions",
+                    AppTab.TRENDING to "Trending",
+                    AppTab.PODCASTS to "Podcasts",
+                    AppTab.SEARCH to "Search",
+                    AppTab.DOWNLOADS to "Downloads",
+                    AppTab.SHORTS to "Shorts"
+                )
+            }
 
             configurableTabs.forEach { (tab, label) ->
                 val isEnabled = enabledTabs.contains(tab.name)
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    SettingsText(text = label, style = MaterialTheme.typography.bodyMedium)
-                    Switch(
-                        checked = isEnabled,
-                        onCheckedChange = { checked ->
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .clickable {
                             val updated = enabledTabs.toMutableSet()
-                            if (checked) {
+                            if (!isEnabled) {
                                 updated.add(tab.name)
                             } else {
                                 updated.remove(tab.name)
                             }
                             onEnabledTabsChanged(updated)
                         }
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                        .padding(vertical = 4.dp, horizontal = 4.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingsText(text = label, style = MaterialTheme.typography.bodyMedium)
+                    Switch(
+                        checked = isEnabled,
+                        onCheckedChange = null
                     )
                 }
             }

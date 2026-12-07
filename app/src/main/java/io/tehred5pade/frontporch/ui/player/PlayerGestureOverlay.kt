@@ -3,6 +3,7 @@ package io.tehred5pade.frontporch.ui.player
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.view.KeyEvent
 import android.view.WindowManager
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -10,6 +11,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,6 +56,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.platform.LocalContext
@@ -195,8 +200,50 @@ fun PlayerGestureOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { gestureCoords.value = it }
-                // Not keyed on gesturesEnabled: toggling it (controls showing/hiding)
-                // must not cancel an in-flight pull-down drag.
+                .focusable()
+                .onKeyEvent { keyEvent ->
+                    if (keyEvent.type == KeyEventType.KeyDown) {
+                        when (keyEvent.nativeKeyEvent.keyCode) {
+                            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                latestOnSeekRelative(-10_000L)
+                                showIndicator(IndicatorType.REWIND, autoDismissMs = 800L)
+                                true
+                            }
+                            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                latestOnSeekRelative(10_000L)
+                                showIndicator(IndicatorType.FAST_FORWARD, autoDismissMs = 800L)
+                                true
+                            }
+                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                                if (isControlsVisible) {
+                                    latestOnTogglePlayPause()
+                                } else {
+                                    latestOnSingleTap()
+                                }
+                                true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                latestOnTogglePlayPause()
+                                true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                                if (!isPlaying) latestOnTogglePlayPause()
+                                true
+                            }
+                            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                                if (isPlaying) latestOnTogglePlayPause()
+                                true
+                            }
+                            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
+                                if (!isControlsVisible) {
+                                    latestOnSingleTap()
+                                    true
+                                } else false
+                            }
+                            else -> false
+                        }
+                    } else false
+                }
                 .pointerInput(Unit) {
                     awaitPointerEventScope {
                         while (true) {

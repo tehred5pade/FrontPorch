@@ -66,6 +66,7 @@ interface ShortsFeedSource {
     /** Channels actually linked from a channel's "Channels"/"Following" tab: (id, name). */
     suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> = emptyList()
 
+
     /** Related creators discovered from a liked Short: (id, name). */
     suspend fun fetchRelatedCreators(videoId: String): List<Pair<String, String>> = emptyList()
 }

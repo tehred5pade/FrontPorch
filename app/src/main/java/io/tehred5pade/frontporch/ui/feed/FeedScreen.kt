@@ -27,10 +27,12 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.outlined.Download
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material3.Button
@@ -79,6 +81,11 @@ import io.tehred5pade.frontporch.ui.components.ResumeProgressBar
 import io.tehred5pade.frontporch.ui.downloads.DownloadQuality
 import io.tehred5pade.frontporch.ui.downloads.DownloadQualityDialog
 import io.tehred5pade.frontporch.ui.playlist.PlaylistDialog
+import io.tehred5pade.frontporch.util.isTvDevice
+import androidx.compose.material3.Button
+import androidx.compose.material3.Text
+import androidx.compose.runtime.getValue
+import io.tehred5pade.frontporch.util.tvFocusHighlight
 import kotlinx.coroutines.launch
 import okhttp3.OkHttpClient
 
@@ -204,6 +211,8 @@ fun FeedScreen(
     onNavigateToSettings: () -> Unit,
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
+    startContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
     preferredAudioLanguage: String = "en",
     defaultDownloadQuality: String = "BEST_AVAILABLE",
     allowHighResDownloads: Boolean = true,
@@ -219,6 +228,7 @@ fun FeedScreen(
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
     val okHttpClient = app.okHttpClient
+    val isTv = remember(context) { context.isTvDevice() }
 
     val subscriptionsState by viewModel.subscriptions.collectAsState()
     // Null until Room emits; see FeedViewModel.subscriptions.
@@ -539,7 +549,10 @@ fun FeedScreen(
                                     style = MaterialTheme.typography.bodyMedium
                                 )
                                 Spacer(modifier = Modifier.height(12.dp))
-                                Button(onClick = { viewModel.refreshFeed() }) {
+                                Button(
+                                    onClick = { viewModel.refreshFeed() },
+                                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier
+                                ) {
                                     Text("Refresh Feed")
                                 }
                             }
@@ -553,9 +566,9 @@ fun FeedScreen(
                                 LazyVerticalGrid(
                                     columns = GridCells.Fixed(3),
                                     contentPadding = PaddingValues(
-                                        start = 16.dp,
-                                        end = 96.dp,
-                                        top = topContentPadding.coerceAtLeast(60.dp),
+                                        start = startContentPadding + 16.dp,
+                                        end = 24.dp + endContentPadding,
+                                        top = topContentPadding.coerceAtLeast(16.dp),
                                         bottom = 16.dp
                                     ),
                                     horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -618,7 +631,7 @@ fun FeedScreen(
                                 LazyColumn(
                                     state = listState,
                                     contentPadding = PaddingValues(
-                                        start = 12.dp,
+                                        start = startContentPadding + 12.dp,
                                         end = 12.dp,
                                         top = topContentPadding,
                                         bottom = bottomContentPadding
@@ -679,6 +692,51 @@ fun FeedScreen(
                                     }
                                 }
                             }
+
+                            // Top-Right Refresh Button
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(
+                                        top = topContentPadding.coerceAtLeast(12.dp),
+                                        end = if (isLandscape) 24.dp else 16.dp
+                                    )
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                                    shadowElevation = 6.dp,
+                                    modifier = Modifier
+                                        .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                                        .clickable(
+                                            enabled = !isRefreshing,
+                                            onClick = {
+                                                keepAtTop = !isScrolledDown
+                                                viewModel.refreshFeed()
+                                            }
+                                        )
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(10.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isRefreshing) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(22.dp),
+                                                strokeWidth = 2.5.dp,
+                                                color = MaterialTheme.colorScheme.primary
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.Default.Refresh,
+                                                contentDescription = "Refresh feed",
+                                                tint = MaterialTheme.colorScheme.onSurface,
+                                                modifier = Modifier.size(22.dp)
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -703,11 +761,14 @@ private fun SubscriptionVideoCard(
     onClick: () -> Unit,
     onLongPress: () -> Unit
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
     val haptics = LocalHapticFeedback.current
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(12.dp)) else Modifier)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = {

@@ -104,8 +104,8 @@ fun FrostedTopSearchBar(
     isSearchActive: Boolean,
     // A dedicated Search tab keeps the field editable but has no back affordance.
     showBackButton: Boolean = true,
-    hazeState: HazeState,
-    glassStyle: HazeStyle,
+    hazeState: HazeState? = null,
+    glassStyle: HazeStyle? = null,
     onQueryChange: (String) -> Unit,
     onActivateSearch: () -> Unit,
     onCloseSearch: () -> Unit,
@@ -322,6 +322,8 @@ fun YouTubeSearchResultsScreen(
     glassStyle: HazeStyle? = null,
     topContentPadding: Dp = 0.dp,
     bottomContentPadding: Dp = 0.dp,
+    startContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
     preferredAudioLanguage: String = "en",
     defaultDownloadQuality: String = DownloadQuality.BEST_AVAILABLE.name,
     allowHighResDownloads: Boolean = true,
@@ -533,7 +535,7 @@ fun YouTubeSearchResultsScreen(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 12.dp)
+                .padding(start = 12.dp + startContentPadding, end = 12.dp + endContentPadding)
                 .frostedGlass(
                     hazeState = hazeState,
                     glassStyle = glassStyle,
@@ -644,8 +646,8 @@ fun YouTubeSearchResultsScreen(
                 LazyColumn(
                     state = listState,
                     contentPadding = PaddingValues(
-                        start = 12.dp,
-                        end = 12.dp,
+                        start = 12.dp + startContentPadding,
+                        end = 12.dp + endContentPadding,
                         top = 6.dp,
                         bottom = bottomContentPadding
                     ),

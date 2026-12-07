@@ -64,8 +64,8 @@ fun ChannelListScreen(
     searchRepo: YouTubeSearchRepository,
     onChannelClick: (SubscriptionEntity) -> Unit,
     onToggleSubscribe: (SubscriptionEntity) -> Unit,
-    hazeState: HazeState,
-    glassStyle: HazeStyle,
+    hazeState: HazeState? = null,
+    glassStyle: HazeStyle? = null,
     onAvatarResolved: (channelId: String, thumbnailUrl: String) -> Unit = { _, _ -> }
 ) {
     var searchQuery by rememberSaveable { mutableStateOf("") }

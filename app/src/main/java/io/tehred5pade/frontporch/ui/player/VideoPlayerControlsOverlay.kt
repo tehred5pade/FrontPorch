@@ -30,7 +30,9 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -39,9 +41,15 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
+import io.tehred5pade.frontporch.util.isTvDevice
+import io.tehred5pade.frontporch.util.tvFocusHighlight
+import kotlinx.coroutines.delay
 
 private fun formatDuration(totalSeconds: Long): String {
     if (totalSeconds <= 0L) return "0:00"
@@ -83,13 +91,20 @@ fun VideoPlayerControlsOverlay(
     showCaptionButton: Boolean = true,
     modifier: Modifier = Modifier
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val scrubberFocusRequester = remember { FocusRequester() }
     val scheme = MaterialTheme.colorScheme
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
-    // PlayerGestureOverlay already owns tap-to-show/hide controls. Adding another
-    // full-screen tap handler here intercepted taps on the CC/quality buttons and
-    // immediately dismissed their dropdowns.
+    LaunchedEffect(visible) {
+        if (visible && isTv) {
+            delay(120L)
+            runCatching { scrubberFocusRequester.requestFocus() }
+        }
+    }
+
     Box(
         modifier = modifier.fillMaxSize()
     ) {
@@ -112,7 +127,9 @@ fun VideoPlayerControlsOverlay(
                     ) {
                         IconButton(
                             onClick = { qualityMenuExpanded = true },
-                            modifier = Modifier.size(40.dp)
+                            modifier = Modifier
+                                .size(40.dp)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.HighQuality,
@@ -137,7 +154,8 @@ fun VideoPlayerControlsOverlay(
                                     onClick = {
                                         qualityMenuExpanded = false
                                         onQualitySelected(q)
-                                    }
+                                    },
+                                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier
                                 )
                             }
                         }
@@ -154,7 +172,9 @@ fun VideoPlayerControlsOverlay(
                     ) {
                         IconButton(
                             onClick = { captionMenuExpanded = true },
-                            modifier = Modifier.size(36.dp)
+                            modifier = Modifier
+                                .size(36.dp)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.ClosedCaption,
@@ -179,15 +199,14 @@ fun VideoPlayerControlsOverlay(
                                     onClick = {
                                         captionMenuExpanded = false
                                         onCaptionSelected(cap)
-                                    }
+                                    },
+                                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier
                                 )
                             }
                         }
                     }
                 }
-                // Centered transport controls. Play/Pause is pinned to the exact
-                // center; the rest occupy fixed slots so it never shifts when
-                // Previous/Next are unavailable.
+
                 val centerButton = 58.dp
                 val sideButton = 44.dp
                 val gap = 18.dp
@@ -207,6 +226,7 @@ fun VideoPlayerControlsOverlay(
                             modifier = Modifier
                                 .size(sideButton)
                                 .offset(x = -farSlot)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.SkipPrevious,
@@ -222,6 +242,7 @@ fun VideoPlayerControlsOverlay(
                         modifier = Modifier
                             .size(sideButton)
                             .offset(x = -nearSlot)
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Replay10,
@@ -233,7 +254,9 @@ fun VideoPlayerControlsOverlay(
 
                     IconButton(
                         onClick = onTogglePlayPause,
-                        modifier = Modifier.size(centerButton)
+                        modifier = Modifier
+                            .size(centerButton)
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
                             imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -248,6 +271,7 @@ fun VideoPlayerControlsOverlay(
                         modifier = Modifier
                             .size(sideButton)
                             .offset(x = nearSlot)
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
                             imageVector = Icons.Filled.Forward10,
@@ -263,6 +287,7 @@ fun VideoPlayerControlsOverlay(
                             modifier = Modifier
                                 .size(sideButton)
                                 .offset(x = farSlot)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.SkipNext,
@@ -318,6 +343,8 @@ fun VideoPlayerControlsOverlay(
                         modifier = Modifier
                             .weight(1f)
                             .padding(horizontal = 10.dp)
+                            .focusRequester(scrubberFocusRequester)
+                            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
                     )
 
                     Text(

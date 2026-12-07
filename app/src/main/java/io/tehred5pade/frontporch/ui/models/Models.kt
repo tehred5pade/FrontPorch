@@ -32,7 +32,10 @@ data class ShortItem(
      * channel Shorts tab, or reel watch sequence). Shorts validity accepts this as an
      * alternative to a measured duration.
      */
-    val isShortForm: Boolean = false
+    val isShortForm: Boolean = false,
+    val audioTrackTitle: String? = null,
+    /** "1.8M views" style overlay text from the pivot grid, used to rank same-audio Shorts. */
+    val overlayViews: String? = null
 )
 
 data class CommentItem(
