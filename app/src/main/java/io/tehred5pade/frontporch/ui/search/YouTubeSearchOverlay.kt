@@ -436,8 +436,8 @@ fun YouTubeSearchResultsScreen(
         }
     }
 
-    // Queue the next page once the user is within four items of the bottom, or once the
-    // revealed prefix is close to the fetched edge so chunks keep flowing ahead of scroll.
+    // Queue the next page once the user is within four items of the bottom, once the
+    // revealed prefix is close to the fetched edge, or when filtering left too few items.
     val shouldLoadMore by remember {
         derivedStateOf {
             val layoutInfo = listState.layoutInfo
@@ -446,7 +446,8 @@ fun YouTubeSearchResultsScreen(
             val nearBottom = totalItems > 0 && lastVisible >= totalItems - 4
             val nearFetchedEdge = allResults.isNotEmpty() &&
                 visibleCount >= allResults.size - SEARCH_PREFETCH_THRESHOLD
-            nearBottom || nearFetchedEdge
+            val tooFewResults = allResults.isNotEmpty() && allResults.size < 20
+            nearBottom || nearFetchedEdge || tooFewResults
         }
     }
 
@@ -479,7 +480,7 @@ fun YouTubeSearchResultsScreen(
             // If nothing visibly extended the list but more pages exist (e.g. a shelf-only
             // continuation or an all-duplicate batch), loop immediately while still near
             // the bottom so results keep flowing without a scroll-back nudge.
-            if (continuationToken != null && allResults.size == seenBefore) {
+            if (continuationToken != null && (allResults.size == seenBefore || allResults.size < 20)) {
                 loadMoreTick++
             }
         } finally {

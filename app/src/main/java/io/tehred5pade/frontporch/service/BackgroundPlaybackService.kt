@@ -30,7 +30,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import java.net.URL
+import io.tehred5pade.frontporch.FrontPorchApp
+import okhttp3.Request
 
 class BackgroundPlaybackService : Service() {
 
@@ -269,9 +270,15 @@ class BackgroundPlaybackService : Service() {
 
     private fun loadArtworkAsync(meta: PlaybackSessionHolder.NowPlayingMeta) {
         serviceScope.launch(Dispatchers.IO) {
+            val app = application as? FrontPorchApp
             val bmp = runCatching {
-                URL("https://i.ytimg.com/vi/${meta.videoId}/hqdefault.jpg").openStream().use { stream ->
-                    BitmapFactory.decodeStream(stream)
+                val req = Request.Builder()
+                    .url("https://i.ytimg.com/vi/${meta.videoId}/hqdefault.jpg")
+                    .build()
+                val client = app?.okHttpClient ?: return@runCatching null
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) return@use null
+                    resp.body?.byteStream()?.use { stream -> BitmapFactory.decodeStream(stream) }
                 }
             }.getOrNull()
 

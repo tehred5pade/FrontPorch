@@ -46,7 +46,7 @@ object WebViewPool {
         runCatching {
             (webView.parent as? ViewGroup)?.removeView(webView)
             webView.stopLoading()
-            webView.loadUrl("about:blank")
+            webView.loadData("<html><body style='background:black;'></body></html>", "text/html", "UTF-8")
             webView.clearHistory()
         }
         if (pooledWebView == null) {
@@ -68,6 +68,7 @@ class BackgroundWebView(context: Context) : WebView(context) {
 
     init {
         setLayerType(LAYER_TYPE_HARDWARE, null)
+        setBackgroundColor(android.graphics.Color.BLACK)
     }
 
     override fun onWindowVisibilityChanged(visibility: Int) {

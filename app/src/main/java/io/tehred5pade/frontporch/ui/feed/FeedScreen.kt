@@ -693,46 +693,48 @@ fun FeedScreen(
                                 }
                             }
 
-                            // Top-Right Refresh Button
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(
-                                        top = topContentPadding.coerceAtLeast(12.dp),
-                                        end = if (isLandscape) 24.dp else 16.dp
-                                    )
-                            ) {
-                                Surface(
-                                    shape = CircleShape,
-                                    color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
-                                    shadowElevation = 6.dp,
+                            // Top-Right Refresh Button (Google TV only)
+                            if (isTv) {
+                                Box(
                                     modifier = Modifier
-                                        .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
-                                        .clickable(
-                                            enabled = !isRefreshing,
-                                            onClick = {
-                                                keepAtTop = !isScrolledDown
-                                                viewModel.refreshFeed()
-                                            }
+                                        .align(Alignment.TopEnd)
+                                        .padding(
+                                            top = topContentPadding.coerceAtLeast(12.dp),
+                                            end = if (isLandscape) 24.dp else 16.dp
                                         )
                                 ) {
-                                    Box(
-                                        modifier = Modifier.padding(10.dp),
-                                        contentAlignment = Alignment.Center
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = MaterialTheme.colorScheme.surfaceContainerHigh.copy(alpha = 0.88f),
+                                        shadowElevation = 6.dp,
+                                        modifier = Modifier
+                                            .then(Modifier.tvFocusHighlight(shape = CircleShape))
+                                            .clickable(
+                                                enabled = !isRefreshing,
+                                                onClick = {
+                                                    keepAtTop = !isScrolledDown
+                                                    viewModel.refreshFeed()
+                                                }
+                                            )
                                     ) {
-                                        if (isRefreshing) {
-                                            CircularProgressIndicator(
-                                                modifier = Modifier.size(22.dp),
-                                                strokeWidth = 2.5.dp,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                        } else {
-                                            Icon(
-                                                imageVector = Icons.Default.Refresh,
-                                                contentDescription = "Refresh feed",
-                                                tint = MaterialTheme.colorScheme.onSurface,
-                                                modifier = Modifier.size(22.dp)
-                                            )
+                                        Box(
+                                            modifier = Modifier.padding(10.dp),
+                                            contentAlignment = Alignment.Center
+                                        ) {
+                                            if (isRefreshing) {
+                                                CircularProgressIndicator(
+                                                    modifier = Modifier.size(22.dp),
+                                                    strokeWidth = 2.5.dp,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                            } else {
+                                                Icon(
+                                                    imageVector = Icons.Default.Refresh,
+                                                    contentDescription = "Refresh feed",
+                                                    tint = MaterialTheme.colorScheme.onSurface,
+                                                    modifier = Modifier.size(22.dp)
+                                                )
+                                            }
                                         }
                                     }
                                 }

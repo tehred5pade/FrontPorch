@@ -47,8 +47,10 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import android.app.Activity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
@@ -72,6 +74,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import io.tehred5pade.frontporch.R
 import io.tehred5pade.frontporch.ResolvedStream
@@ -174,6 +177,19 @@ fun VideoPlayerScreen(
     var useFallbackPlayer by remember(videoId) { mutableStateOf(false) }
     var fallbackTitle by remember(videoId) { mutableStateOf<String?>(null) }
     var fallbackChannel by remember(videoId) { mutableStateOf<String?>(null) }
+
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = (view.context as? Activity)?.window
+        val previousBackground = window?.decorView?.background
+        window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+
+        onDispose {
+            if (previousBackground != null) {
+                window.setBackgroundDrawable(previousBackground)
+            }
+        }
+    }
 
     // Mutable snapshot holder immune to Compose lambda/DisposableEffect closure capture
     val snapshot = remember(videoId) { PlaybackSnapshot() }
@@ -1043,39 +1059,47 @@ fun VideoPlayerScreen(
                         modifier = Modifier.fillMaxSize()
                     )
                 } else {
-                    AndroidView(
-                        factory = { ctx ->
-                            (LayoutInflater.from(ctx).inflate(R.layout.view_video_player, null) as PlayerView).apply {
-                                layoutParams = ViewGroup.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black)
+                    ) {
+                        AndroidView(
+                            factory = { ctx ->
+                                (LayoutInflater.from(ctx).inflate(R.layout.view_video_player, null) as PlayerView).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    useController = false
+                                    player = exoPlayer
+                                    keepScreenOn = true
+                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                    setBackgroundColor(android.graphics.Color.BLACK)
+                                    setKeepContentOnPlayerReset(true)
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    (videoSurfaceView as? android.view.SurfaceView)?.setBackgroundColor(android.graphics.Color.BLACK)
+                                }
+                            },
+                            update = { playerView ->
+                                if (playerView.player !== exoPlayer) {
+                                    playerView.player = exoPlayer
+                                }
+                                playerView.keepScreenOn = isPlaying
+                                playerView.subtitleView?.setStyle(
+                                    androidx.media3.ui.CaptionStyleCompat(
+                                        android.graphics.Color.WHITE,
+                                        android.graphics.Color.TRANSPARENT,
+                                        android.graphics.Color.TRANSPARENT,
+                                        androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                        android.graphics.Color.BLACK,
+                                        null
+                                    )
                                 )
-                                // The app draws its own VideoPlayerControlsOverlay on top of
-                                // this surface. ExoPlayer's built-in controller would render a
-                                // second, duplicate set of controls (play/pause, seek, next...).
-                                useController = false
-                                player = exoPlayer
-                                keepScreenOn = true
-                                setShutterBackgroundColor(android.graphics.Color.BLACK)
-                            }
-                        },
-                        update = { playerView ->
-                            playerView.keepScreenOn = isPlaying
-                            // PlayerView owns subtitleView visibility. Only style the view here;
-                            // forcing visibility fights its internal cue-based show/hide logic.
-                            playerView.subtitleView?.setStyle(
-                                androidx.media3.ui.CaptionStyleCompat(
-                                    android.graphics.Color.WHITE,
-                                    android.graphics.Color.TRANSPARENT,
-                                    android.graphics.Color.TRANSPARENT,
-                                    androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                    android.graphics.Color.BLACK,
-                                    null
-                                )
-                            )
-                        },
-                        modifier = Modifier.fillMaxSize()
-                    )
+                            },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
                 }
             }
 
@@ -1170,7 +1194,7 @@ fun VideoPlayerScreen(
                 VideoPlayerControlsOverlay(
                     visible = showControls && controlsVisible,
                     isPlaying = isPlaying,
-                    currentSeconds = watchedPositionMs / 1000L,
+                    getCurrentPositionMs = { watchedPositionMs },
                     durationSeconds = durationSeconds,
                     hasPreviousVideo = hasPreviousVideo,
                     hasNextVideo = hasNextVideo,

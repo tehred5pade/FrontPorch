@@ -150,17 +150,26 @@ class ShortsViewModel(
         }
     }
 
+    private fun isBadChannelLabel(value: String): Boolean {
+        val clean = value.trim().removePrefix("@")
+        if (clean.isBlank()) return true
+        if (clean.equals("YouTube Creator", ignoreCase = true)) return true
+        if (clean.equals("Creator", ignoreCase = true)) return true
+        // Channel IDs / opaque handles sometimes leak into the title field.
+        if (clean.startsWith("UC") && clean.length >= 20) return true
+        val looksLikeOpaqueId = clean.length >= 18 && clean.none { it == ' ' } && clean.any { it.isDigit() }
+        return looksLikeOpaqueId
+    }
+
     private fun enrichWithIdentity(short: ShortItem, channelId: String, channelTitle: String): ShortItem {
         val cleanId = channelId.trim()
         val cleanTitle = channelTitle.trim().removePrefix("@")
         if (cleanId.isBlank() && cleanTitle.isBlank()) return short
+        val currentTitle = short.channelTitle
+        val shouldReplaceTitle = isBadChannelLabel(currentTitle) || isBlockedCreator(short)
         return short.copy(
             channelId = short.channelId.ifBlank { cleanId },
-            channelTitle = if (short.channelTitle.isBlank() || isBlockedCreator(short)) {
-                cleanTitle.ifBlank { short.channelTitle }
-            } else {
-                short.channelTitle
-            }
+            channelTitle = if (shouldReplaceTitle) cleanTitle.ifBlank { currentTitle } else currentTitle
         )
     }
 

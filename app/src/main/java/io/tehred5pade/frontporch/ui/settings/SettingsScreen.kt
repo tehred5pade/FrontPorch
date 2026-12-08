@@ -85,6 +85,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.compose.foundation.lazy.items
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
+import io.tehred5pade.frontporch.subscriptions.ChannelSyncMeta
+import io.tehred5pade.frontporch.subscriptions.SubscriptionFeedGenerator
+import io.tehred5pade.frontporch.subscriptions.SubscriptionRepository
+import kotlinx.coroutines.Dispatchers
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
 import io.tehred5pade.frontporch.data.importexport.ImportCounts
@@ -1249,51 +1253,26 @@ fun NewPipeImportSettingsSection(
     val scope = rememberCoroutineScope()
     var statusMessage by remember { mutableStateOf<String?>(null) }
     var showTakeoutInstructions by remember { mutableStateOf(false) }
-    var showBuiltInImporter by remember { mutableStateOf(false) }
-
-    if (showBuiltInImporter) {
-        BuiltInBackupImportDialog(
-            onDismiss = { showBuiltInImporter = false },
-            onFileSelected = { file ->
-                showBuiltInImporter = false
-                scope.launch {
-                    val uri = Uri.fromFile(file)
-                    onImportUri(uri)
-                        .onSuccess { counts ->
-                            statusMessage = when {
-                                counts.channels > 0 && counts.playlists > 0 ->
-                                    "Imported ${counts.channels} YouTube channels and ${counts.playlists} playlists."
-                                counts.channels > 0 -> "Imported ${counts.channels} YouTube channels."
-                                counts.playlists > 0 -> "Imported ${counts.playlists} playlists."
-                                else -> "Nothing to import."
-                            }
-                        }
-                        .onFailure { err ->
-                            statusMessage = "Import failed: ${err.message}"
-                        }
-                }
-            }
-        )
-    }
 
     val filePickerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
         if (uri != null) {
+            val displayName = uri.lastPathSegment.orEmpty()
             scope.launch {
-                onImportUri(uri)
-                    .onSuccess { counts ->
-                        statusMessage = when {
-                            counts.channels > 0 && counts.playlists > 0 ->
-                                "Imported ${counts.channels} YouTube channels and ${counts.playlists} playlists."
-                            counts.channels > 0 -> "Imported ${counts.channels} YouTube channels."
-                            counts.playlists > 0 -> "Imported ${counts.playlists} playlists."
-                            else -> "Nothing to import."
-                        }
-                    }
-                    .onFailure { err ->
-                        statusMessage = "Import failed: ${err.message}"
-                    }
+                runCatching {
+                    val db = FrontPorchDatabase.getDatabase(context)
+                    val feedGenerator = SubscriptionFeedGenerator(context)
+                    val subscriptionRepo = SubscriptionRepository(db.subscriptionsDao(), feedGenerator)
+                    val count = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        subscriptionRepo.importSubscriptions(displayName, stream)
+                    } ?: 0
+                    "Imported $count YouTube channels."
+                }.onSuccess { msg ->
+                    statusMessage = msg
+                }.onFailure { err ->
+                    statusMessage = "Import failed: ${err.message}"
+                }
             }
         }
     }
@@ -1313,6 +1292,27 @@ fun NewPipeImportSettingsSection(
                 }.onFailure { err ->
                     statusMessage = "Export failed: ${err.message}"
                 }
+            }
+        }
+    }
+
+    fun regenerateOpml() {
+        scope.launch {
+            val result = runCatching {
+                kotlinx.coroutines.withContext(Dispatchers.IO) {
+                    val db = FrontPorchDatabase.getDatabase(context)
+                    val feedGenerator = SubscriptionFeedGenerator(context)
+                    val allChannels = db.subscriptionsDao().getAllOnce().map { ChannelSyncMeta(it.channelId, it.name) }
+                    feedGenerator.updateOnDeviceOpmlFeed(
+                        channels = allChannels,
+                        notifyUser = true
+                    )
+                }
+            }
+            result.onSuccess {
+                statusMessage = "OPML regenerated."
+            }.onFailure { err ->
+                statusMessage = "OPML regenerate failed: ${err.message}"
             }
         }
     }
@@ -1398,13 +1398,7 @@ fun NewPipeImportSettingsSection(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { showBuiltInImporter = true },
-                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
-            ) {
-                SettingsText("Import Subscriptions (In-App File Browser)", maxLines = 1)
-            }
+
 
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedButton(
@@ -1412,6 +1406,14 @@ fun NewPipeImportSettingsSection(
                 modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
             ) {
                 SettingsText("Manage Channels", maxLines = 1)
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+                onClick = { regenerateOpml() },
+                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+            ) {
+                SettingsText("Regenerate OPML", maxLines = 1)
             }
 
             if (statusMessage != null) {
@@ -1536,27 +1538,7 @@ fun FullBackupSettingsSection(
         }
     }
 
-    var showBuiltInImporter by remember { mutableStateOf(false) }
     val isTv = remember(context) { context.isTvDevice() }
-
-    if (showBuiltInImporter) {
-        BuiltInBackupImportDialog(
-            onDismiss = { showBuiltInImporter = false },
-            onFileSelected = { file ->
-                showBuiltInImporter = false
-                scope.launch {
-                    runCatching {
-                        val json = file.readText()
-                        FrontPorchBackupManager.importBackup(context, db, subscriptionDao, playlistStore, json).getOrThrow()
-                    }.onSuccess { summary ->
-                        statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.podcastsImported} podcasts, ${summary.playlistsImported} playlists, ${summary.algorithmEntriesImported} shorts algorithm entries."
-                    }.onFailure { err ->
-                        statusMessage = "Backup import failed: ${err.message}"
-                    }
-                }
-            }
-        )
-    }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1607,13 +1589,7 @@ fun FullBackupSettingsSection(
                 }
             }
 
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { showBuiltInImporter = true },
-                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
-            ) {
-                SettingsText("Import Backup (In-App File Browser)", maxLines = 1)
-            }
+
         }
     }
 
@@ -2162,23 +2138,14 @@ fun TabBarSettingsCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            val configurableTabs = if (isTv) {
-                listOf(
-                    AppTab.SUBSCRIPTIONS to "Subscriptions",
-                    AppTab.TRENDING to "Trending",
-                    AppTab.PODCASTS to "Podcasts",
-                    AppTab.SEARCH to "Search"
-                )
-            } else {
-                listOf(
-                    AppTab.SUBSCRIPTIONS to "Subscriptions",
-                    AppTab.TRENDING to "Trending",
-                    AppTab.PODCASTS to "Podcasts",
-                    AppTab.SEARCH to "Search",
-                    AppTab.DOWNLOADS to "Downloads",
-                    AppTab.SHORTS to "Shorts"
-                )
-            }
+            val configurableTabs = listOf(
+                AppTab.SUBSCRIPTIONS to "Subscriptions",
+                AppTab.TRENDING to "Trending",
+                AppTab.DOWNLOADS to "Downloads",
+                AppTab.SHORTS to "Shorts",
+                AppTab.SEARCH to "Search",
+                AppTab.PODCASTS to "Podcasts"
+            )
 
             configurableTabs.forEach { (tab, label) ->
                 val isEnabled = enabledTabs.contains(tab.name)
@@ -2193,6 +2160,8 @@ fun TabBarSettingsCard(
                             } else {
                                 updated.remove(tab.name)
                             }
+                            // Settings must always remain available.
+                            updated.add(AppTab.SETTINGS.name)
                             onEnabledTabsChanged(updated)
                         }
                         .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)

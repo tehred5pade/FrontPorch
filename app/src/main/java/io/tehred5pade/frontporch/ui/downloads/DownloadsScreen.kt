@@ -82,8 +82,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
+import android.app.Activity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -97,6 +99,7 @@ import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import dev.chrisbanes.haze.HazeState
 import dev.chrisbanes.haze.HazeStyle
@@ -1029,6 +1032,19 @@ fun OfflineVideoPlayer(
     var playbackError by remember(currentVideo.videoId) { mutableStateOf<String?>(null) }
     val latestVideo by rememberUpdatedState(currentVideo)
 
+    val view = LocalView.current
+    DisposableEffect(view) {
+        val window = (view.context as? Activity)?.window
+        val previousBackground = window?.decorView?.background
+        window?.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(android.graphics.Color.BLACK))
+
+        onDispose {
+            if (previousBackground != null) {
+                window.setBackgroundDrawable(previousBackground)
+            }
+        }
+    }
+
     BackHandler {
         onClose()
     }
@@ -1285,9 +1301,16 @@ fun OfflineVideoPlayer(
                     useController = false
                     keepScreenOn = true
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
+                    setBackgroundColor(android.graphics.Color.BLACK)
+                    setKeepContentOnPlayerReset(true)
+                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                    (videoSurfaceView as? android.view.SurfaceView)?.setBackgroundColor(android.graphics.Color.BLACK)
                 }
             },
             update = { playerView ->
+                if (playerView.player !== exoPlayer) {
+                    playerView.player = exoPlayer
+                }
                 playerView.keepScreenOn = isPlaying
             },
             modifier = Modifier.fillMaxSize()
@@ -1314,7 +1337,7 @@ fun OfflineVideoPlayer(
                 VideoPlayerControlsOverlay(
                     visible = showControls,
                     isPlaying = isPlaying,
-                    currentSeconds = currentSeconds,
+                    getCurrentPositionMs = { currentSeconds * 1000L },
                     durationSeconds = durationSeconds,
                     hasPreviousVideo = currentIndex > 0,
                     hasNextVideo = currentIndex < playlist.lastIndex,

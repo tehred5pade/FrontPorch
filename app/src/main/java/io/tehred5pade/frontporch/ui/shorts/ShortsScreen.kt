@@ -84,6 +84,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil3.compose.AsyncImage
 import io.tehred5pade.frontporch.FrontPorchApp
@@ -93,6 +94,7 @@ import io.tehred5pade.frontporch.ResolvedStream
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
 import io.tehred5pade.frontporch.data.innertube.fetchShortsAudioPivot
 import io.tehred5pade.frontporch.data.innertube.resolveShortStreamForPlayback
+import io.tehred5pade.frontporch.data.innertube.resolveShortChannelIdentityForPlayback
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
@@ -126,7 +128,8 @@ data class ShortLaunchRequest(
     val channelId: String = "",
     val channelTitle: String = "",
     val searchQuery: String = "",
-    val audioTitle: String = ""
+    val audioTitle: String = "",
+    val fromSearch: Boolean = false
 )
 
 private fun isResumed(lifecycle: Lifecycle?): Boolean =
@@ -164,17 +167,34 @@ fun ShortsScreen(
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onOpenAudioSearch: (videoId: String, audioTitle: String, shortTitle: String) -> Unit = { _, _, _ -> },
-    onNavigateToSubscriptions: () -> Unit = {}
+    onNavigateToSubscriptions: () -> Unit = {},
+    onReturnToSearch: () -> Unit = {}
 ) {
     val pagerState = rememberPagerState(pageCount = { shorts.size })
     val backScope = rememberCoroutineScope()
 
+    // Keep the request alive until the exact video has painted a frame. Clearing it as soon
+    // as the pager is told to scroll lets a background reload swap in a random Short first.
+    var activeRequest by remember { mutableStateOf<ShortLaunchRequest?>(null) }
+    // Preserve search-origin across request completion so back still returns to Search results.
+    var returnToSearchOnBack by remember { mutableStateOf(false) }
+
     BackHandler(enabled = isPageActive) {
+        // If this Short came from Search, back should return to Search results.
         // Back from Shorts pages through the feed first; only leave the tab past page zero.
         if (pagerState.currentPage > 0) {
             backScope.launch { pagerState.animateScrollToPage(pagerState.currentPage - 1) }
         } else {
-            onNavigateToSubscriptions()
+            if (returnToSearchOnBack) {
+                activeRequest?.let { onRequestedShortHandled(it.token) }
+                activeRequest = null
+                returnToSearchOnBack = false
+                onReturnToSearch()
+            } else {
+                // Refresh the Shorts tab/feed when backing out from the Shorts experience.
+                backScope.launch { pagerState.scrollToPage(0) }
+                viewModel.reloadFeed()
+            }
         }
     }
 
@@ -182,10 +202,6 @@ fun ShortsScreen(
 
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
-
-    // Keep the request alive until the exact video has painted a frame. Clearing it as soon
-    // as the pager is told to scroll lets a background reload swap in a random Short first.
-    var activeRequest by remember { mutableStateOf<ShortLaunchRequest?>(null) }
 
     // A Short opened from Search or a Channel page stays pending until this tab is visible.
     // This effect must run even while the feed is empty: otherwise a cold-start Search tap
@@ -195,11 +211,13 @@ fun ShortsScreen(
         if (!isPageActive) return@LaunchedEffect
         if (activeRequest?.token == request.token) return@LaunchedEffect
         activeRequest = request
+        if (request.fromSearch) returnToSearchOnBack = true
         android.util.Log.d("FRONTPORCH_SHORTS", "launch request token=${request.token} id=${request.videoId}")
 
         if (!viewModel.canOpenRequestedShort(request.videoId, request.channelId)) {
             onRequestedShortHandled(request.token)
             activeRequest = null
+            if (request.fromSearch) returnToSearchOnBack = false
             return@LaunchedEffect
         }
 
@@ -261,14 +279,18 @@ fun ShortsScreen(
         }
     }
 
-    // A Shorts tab-icon tap restarts the feed at the first Short. The handled tick is
-    // remembered so ordinary recompositions (or returning to a restored tab) leave the
-    // user's place alone; only an actual new tap scrolls back to the top.
+    // A Shorts tab-icon tap/reselection restarts the feed at the first Short and refreshes it.
+    // The handled tick is remembered so ordinary recompositions (or returning to a restored tab)
+    // leave the user's place alone; only an actual new tap triggers reload+refresh.
     var handledReloadTick by rememberSaveable { mutableStateOf(reloadTick) }
     LaunchedEffect(reloadTick) {
         if (reloadTick == handledReloadTick) return@LaunchedEffect
         handledReloadTick = reloadTick
+        returnToSearchOnBack = false
+        activeRequest?.let { onRequestedShortHandled(it.token) }
+        activeRequest = null
         pagerState.scrollToPage(0)
+        viewModel.reloadFeed()
     }
 
     // Keep the pager aimed at the requested Short while it loads. The request is only
@@ -293,7 +315,7 @@ fun ShortsScreen(
     // Write it back once so liking a Search Short grows the liked-channel scope.
     fun cacheResolvedShort(id: String, resolved: ResolvedShortStream) {
         streamCache[id] = resolved
-        if (resolved.channelId.isNotBlank() && identityEnrichedIds.add(id)) {
+        if ((resolved.channelId.isNotBlank() || resolved.channelTitle.isNotBlank()) && identityEnrichedIds.add(id)) {
             viewModel.updateShortIdentity(id, resolved.channelId, resolved.channelTitle)
         }
     }
@@ -302,8 +324,10 @@ fun ShortsScreen(
     // or continue through the feed instead of leaving the launch stuck forever.
     fun failShort(id: String, reason: String) {
         if (activeRequest?.videoId == id) {
+            val fromSearch = activeRequest?.fromSearch == true
             activeRequest?.let { onRequestedShortHandled(it.token) }
             activeRequest = null
+            if (fromSearch) returnToSearchOnBack = false
         }
         if (reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
             reason.contains("UNPLAYABLE", ignoreCase = true) ||
@@ -326,6 +350,14 @@ fun ShortsScreen(
     LaunchedEffect(isPageActive) {
         if (!isPageActive) {
             prefetchRootJob.cancelChildren()
+            prefetchInFlight.clear()
+        }
+    }
+
+    // Ensure prefetch work cannot outlive this screen when it leaves composition.
+    DisposableEffect(Unit) {
+        onDispose {
+            prefetchRootJob.cancel()
             prefetchInFlight.clear()
         }
     }
@@ -382,7 +414,7 @@ fun ShortsScreen(
 
     val mediaSourceFactory = remember {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip")
+            .setUserAgent("Mozilla/5.0 (Linux; Android 15; mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
         DefaultMediaSourceFactory(httpFactory)
     }
@@ -484,6 +516,30 @@ fun ShortsScreen(
         }
     }
 
+    // Some feed sources (notably shorts lockup grids) omit creator identity. Resolve it for the
+    // visible Short so the overlay shows a real channel name instead of a placeholder/ID.
+    LaunchedEffect(currentShortId, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
+        val id = currentShortId ?: return@LaunchedEffect
+        val current = shorts.getOrNull(pagerState.currentPage) ?: return@LaunchedEffect
+        val label = current.channelTitle.trim()
+        val needsIdentity = current.channelId.isBlank() ||
+            label.isBlank() ||
+            label.equals("YouTube Creator", ignoreCase = true) ||
+            label.equals("Creator", ignoreCase = true) ||
+            (label.startsWith("UC") && label.length >= 20)
+        if (!needsIdentity || !identityEnrichedIds.add("identity:$id")) return@LaunchedEffect
+        val resolved = withContext(Dispatchers.IO) {
+            resolveShortChannelIdentityForPlayback(app, id, app.cachedVisitorData)
+        }
+        if (resolved != null) {
+            viewModel.updateShortIdentity(id, resolved.first, resolved.second)
+        } else {
+            // Allow a later retry if lookup failed transiently.
+            identityEnrichedIds.remove("identity:$id")
+        }
+    }
+
     // Only release a Search/Channel request once its own frame is on screen. Until then the
     // parent keeps the request alive and the ViewModel keeps the Short pinned at page 0.
     LaunchedEffect(activeRequest?.token, currentShortId, isPageActive) {
@@ -510,6 +566,8 @@ fun ShortsScreen(
             viewModel.clearRequestedShortPin(request.videoId)
             onRequestedShortHandled(request.token)
             activeRequest = null
+            // Keep returnToSearchOnBack flag set when this launch came from Search,
+            // so backing out later returns to Search results.
         }
     }
 
@@ -590,20 +648,29 @@ fun ShortsScreen(
 
     // HorizontalPager keeps adjacent pages mounted, so pause Shorts as soon as the
     // user swipes away and resume only when this tab is visible again.
-    LaunchedEffect(isPageActive) {
-        if (!isPageActive) {
+    // Only bind ExoPlayer to the settled page to prevent surface conflicts between
+    // adjacent PlayerViews. playerPool slot = pagerState.currentPage % 2.
+    LaunchedEffect(pagerState.currentPage, isPageActive) {
+        val currentIndex = pagerState.currentPage
+        val isCurrentTab = isPageActive && currentIndex in shorts.indices
+
+        if (!isCurrentTab) {
+            // User left the Shorts tab or tab is disposed - release all players
             playerPool.forEach { player ->
                 player.playWhenReady = false
                 player.pause()
             }
         } else {
-            val index = pagerState.currentPage
-            val shortId = shorts.getOrNull(index)?.id
-            val slot = index % 2
-            if (shortId != null && preparedVideoIds.getOrNull(slot) == shortId) {
-                playerPool.getOrNull(slot)?.let { player ->
+            val activeSlot = currentIndex % 2
+            val shortId = shorts.getOrNull(currentIndex)?.id
+            playerPool.forEachIndexed { slot, player ->
+                val shouldPlay = slot == activeSlot && shortId != null && preparedVideoIds.getOrNull(slot) == shortId
+                if (shouldPlay) {
                     player.playWhenReady = true
                     player.play()
+                } else {
+                    player.playWhenReady = false
+                    player.pause()
                 }
             }
         }
@@ -915,15 +982,13 @@ fun ShortsScreen(
         val isCurrentPage = (page == pagerState.currentPage)
         val pageShort = shorts.getOrNull(page)
         // Keep the loading indicator visible until the player actually paints a frame so a
-        // buffering Short never looks like a dead black screen.
-        val showSpinner = isCurrentPage && isPageActive &&
-            (isResolvingCurrent || slotBuffering[activeSlot] || (!renderedFirstFrame[activeSlot] && !slotReady[activeSlot] && slotPlayer.playbackState != Player.STATE_READY))
-
-        // ExoPlayer's surface paints black until the first frame arrives, so a poster has to be
-        // drawn ABOVE the PlayerView, not behind it, or every buffer shows as a black screen.
+        // ExoPlayer's surface paints black until the first frame arrives, so keep the poster
+        // above the PlayerView until this exact Short has actually rendered its first frame.
         val hasRenderedFrame = pageShort != null &&
             preparedVideoIds.getOrNull(activeSlot) == pageShort.id &&
-            (renderedFirstFrame[activeSlot] || slotReady[activeSlot] || slotPlayer.playbackState == Player.STATE_READY)
+            renderedFirstFrame[activeSlot]
+        val showSpinner = isCurrentPage && isPageActive &&
+            (isResolvingCurrent || slotBuffering[activeSlot] || (!hasRenderedFrame && preparedVideoIds.getOrNull(activeSlot) == pageShort?.id))
         val showPoster = !isCurrentPage || !isPageActive || !hasRenderedFrame
 
         Box(
@@ -937,6 +1002,7 @@ fun ShortsScreen(
             // Only attach a surface while Shorts is the visible tab. This keeps video from
             // bleeding into neighbouring tabs while the screen itself stays mounted, so the
             // pager position and buffered players survive tab switches.
+            val isSettledPage = page == pagerState.currentPage
             if (isCurrentPage && isPageActive) {
                 AndroidView(
                     factory = { ctx ->
@@ -946,17 +1012,24 @@ fun ShortsScreen(
                                 ViewGroup.LayoutParams.MATCH_PARENT,
                                 ViewGroup.LayoutParams.MATCH_PARENT
                             )
-                            player = slotPlayer
+                            player = null
                             setShutterBackgroundColor(android.graphics.Color.BLACK)
+                            setKeepContentOnPlayerReset(true)
+                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
                         }
                     },
                     update = { view ->
-                        if (view.player !== slotPlayer) {
-                            view.player = slotPlayer
-                            if (slotPlayer.playbackState == Player.STATE_READY) {
-                                slotPlayer.seekTo(slotPlayer.currentPosition)
+                        // Bind ExoPlayer only to the settled current page's slot.
+                        // Detach off-screen pages to prevent two PlayerViews fighting over one surface.
+                        val targetPlayer = if (isSettledPage) slotPlayer else null
+                        if (view.player != targetPlayer) {
+                            view.player = targetPlayer
+                            if (targetPlayer != null && targetPlayer.playbackState == Player.STATE_READY) {
+                                // Nudge the surface to render the current frame after (re)binding.
+                                targetPlayer.seekTo(targetPlayer.currentPosition)
                             }
                         }
+                        view.setKeepContentOnPlayerReset(true)
                         // PlayerView owns subtitleView visibility; only style the view.
                         view.subtitleView?.setStyle(
                             androidx.media3.ui.CaptionStyleCompat(
@@ -972,7 +1045,7 @@ fun ShortsScreen(
                     onRelease = { view ->
                         view.player = null
                     },
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier.fillMaxSize().background(Color.Black)
                 )
             }
 

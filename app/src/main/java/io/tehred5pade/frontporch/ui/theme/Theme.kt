@@ -37,11 +37,12 @@ enum class AppBackgroundTheme(
 val LocalEffectiveBackgroundTheme = compositionLocalOf { AppBackgroundTheme.SYSTEM }
 
 enum class AppProgressBarTheme(val label: String, val description: String) {
+    MINIMAL("Minimal", "Simple flat progress bar with no animation"),
     WAVY("Animated Wavy", "Smooth animated sine wave progress bar"),
     WATER("Gyro Water Wave", "Interactive liquid wave progress with device tilt simulation")
 }
 
-val LocalEffectiveProgressBarTheme = compositionLocalOf { AppProgressBarTheme.WAVY }
+val LocalEffectiveProgressBarTheme = compositionLocalOf { AppProgressBarTheme.MINIMAL }
 
 enum class AppHighlightColor(val label: String, val color: Color) {
     RED("Red", Color(0xFFE53935)),
@@ -206,9 +207,9 @@ class ThemePreferences(context: Context) {
         private const val KEY_PROGRESS_BAR_THEME = "progress_bar_theme"
         private const val LEGACY_THEME_MODE = "theme_mode"
 
-        private val DEFAULT_BACKGROUND = AppBackgroundTheme.DARK
-        private val DEFAULT_HIGHLIGHT = AppHighlightColor.RED
-        private val DEFAULT_PROGRESS_BAR_THEME = AppProgressBarTheme.WAVY
+        private val DEFAULT_BACKGROUND = AppBackgroundTheme.AMOLED
+        private val DEFAULT_HIGHLIGHT = AppHighlightColor.SLATE
+        private val DEFAULT_PROGRESS_BAR_THEME = AppProgressBarTheme.MINIMAL
     }
 
     fun getBackgroundTheme(): AppBackgroundTheme {
@@ -251,17 +252,19 @@ class ThemePreferences(context: Context) {
     }
 
     private fun migrateLegacyBackground(): AppBackgroundTheme {
-        val legacy = prefs.getString(LEGACY_THEME_MODE, null) ?: return DEFAULT_BACKGROUND
+        val legacy = prefs.getString(LEGACY_THEME_MODE, null)
         val migrated = when (legacy) {
             "PORCH_LIGHT" -> AppBackgroundTheme.LIGHT
             "AMOLED_DARK" -> AppBackgroundTheme.AMOLED
             "MIDNIGHT_BLUE" -> AppBackgroundTheme.DARK
             "SYSTEM" -> AppBackgroundTheme.SYSTEM
+            null -> DEFAULT_BACKGROUND
             else -> DEFAULT_BACKGROUND
         }
         prefs.edit()
             .putString(KEY_BACKGROUND, migrated.name)
             .putString(KEY_HIGHLIGHT, DEFAULT_HIGHLIGHT.name)
+            .putString(KEY_PROGRESS_BAR_THEME, DEFAULT_PROGRESS_BAR_THEME.name)
             .apply()
         return migrated
     }

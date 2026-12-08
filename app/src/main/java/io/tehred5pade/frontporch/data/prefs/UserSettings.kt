@@ -221,7 +221,7 @@ class UserSettingsRepository(private val context: Context) {
                 ?: prefs[PreferencesKeys.ALLOW_HIGH_RES_DOWNLOADS_LEGACY]
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
-            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("PODCASTS", "DOWNLOADS"),
+            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("PODCASTS", "DOWNLOADS", "SETTINGS"),
             podcastAutoRefreshEnabled = prefs[PreferencesKeys.PODCAST_AUTO_REFRESH] ?: true,
             podcastAutoDownloadEnabled = prefs[PreferencesKeys.PODCAST_AUTO_DOWNLOAD] ?: false,
             hidePlayedPodcastEpisodes = prefs[PreferencesKeys.HIDE_PLAYED_PODCAST_EPISODES] ?: false,
@@ -240,7 +240,9 @@ class UserSettingsRepository(private val context: Context) {
     }
 
     suspend fun updateEnabledTabs(tabs: Set<String>) {
-        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.ENABLED_TABS] = tabs }
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.ENABLED_TABS] = tabs + "SETTINGS"
+        }
     }
 
     /** Adds the new Podcasts tab once for installs that saved tabs before it existed. */

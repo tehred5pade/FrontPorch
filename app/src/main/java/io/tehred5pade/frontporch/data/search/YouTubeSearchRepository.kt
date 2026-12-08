@@ -120,12 +120,18 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
             trimmed
         }
 
-        // Relevance keeps the category filter's spParam. Explicit sort params replace it,
-        // matching YouTube's own ordering requests.
-        val effectiveParams = if (sort == SearchSort.RELEVANCE) {
-            filter.spParam
-        } else {
-            sort.spParam
+        // Match YouTube behavior: keep the selected content filter, but when a sort is chosen
+        // also apply the sort param (non-ALL filters need a combined filter+sort param).
+        val effectiveParams = when {
+            sort == SearchSort.RELEVANCE -> filter.spParam
+            filter == SearchFilter.ALL -> sort.spParam
+            filter == SearchFilter.VIDEOS && sort == SearchSort.UPLOAD_DATE -> "CAISAhAB"
+            filter == SearchFilter.VIDEOS && sort == SearchSort.POPULARITY -> "CAMSAhAB"
+            filter == SearchFilter.SHORTS && sort == SearchSort.UPLOAD_DATE -> "CAISBAgDEAE%3D"
+            filter == SearchFilter.SHORTS && sort == SearchSort.POPULARITY -> "CAMSBggDEAE%3D"
+            filter == SearchFilter.CHANNELS && sort == SearchSort.UPLOAD_DATE -> "CAISBAgCEAE%3D"
+            filter == SearchFilter.CHANNELS && sort == SearchSort.POPULARITY -> "CAMSBggCEAE%3D"
+            else -> filter.spParam ?: sort.spParam
         }
 
         val payload = JSONObject().apply {
@@ -468,6 +474,9 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
             put("clientVersion", "2.20250224.01.00")
             put("hl", "en")
             put("gl", "US")
+            put("originalUrl", "https://www.youtube.com")
+            put("platform", "DESKTOP")
+            put("clientFormFactor", "UNKNOWN_FORM_FACTOR")
         }
     )
 
@@ -476,9 +485,11 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         filter: SearchFilter
     ): SearchPage {
         val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
+            .url("https://www.youtube.com/youtubei/v1/search?prettyPrint=false&hl=en&gl=US")
             .header("User-Agent", webUa)
             .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Origin", "https://www.youtube.com")
+            .header("Referer", "https://www.youtube.com/")
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -543,7 +554,42 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         seenIds: MutableSet<String>
     ) {
         for (i in 0 until sections.length()) {
-            parseNodeRecursive(sections.opt(i), out, seenIds)
+            val section = sections.opt(i)
+            // Some YouTube responses nest actual results inside shelf renderers
+            // (including reel shelves). Walking the shelf node preserves those results.
+            parseShelfOrNode(section, out, seenIds)
+        }
+    }
+
+    private fun parseShelfOrNode(
+        node: Any?,
+        out: MutableList<YouTubeSearchResult>,
+        seenIds: MutableSet<String>
+    ) {
+        when (node) {
+            is JSONObject -> {
+                val shelf = node.optJSONObject("shelfRenderer")
+                if (shelf != null) {
+                    parseNodeRecursive(shelf.optJSONObject("content"), out, seenIds)
+                    return
+                }
+                val richShelf = node.optJSONObject("richShelfRenderer")
+                if (richShelf != null) {
+                    parseNodeRecursive(richShelf.optJSONArray("contents"), out, seenIds)
+                    return
+                }
+                val reelShelf = node.optJSONObject("reelShelfRenderer")
+                if (reelShelf != null) {
+                    parseNodeRecursive(reelShelf.optJSONArray("items"), out, seenIds)
+                    // also parse rest of shelf in case structure differs
+                    parseNodeRecursive(reelShelf, out, seenIds)
+                    return
+                }
+                parseNodeRecursive(node, out, seenIds)
+            }
+            is JSONArray -> {
+                for (j in 0 until node.length()) parseShelfOrNode(node.opt(j), out, seenIds)
+            }
         }
     }
 
@@ -554,6 +600,8 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
     ) {
         when (node) {
             is JSONObject -> {
+                var parsedHere = false
+
                 // 1. videoRenderer
                 node.optJSONObject("videoRenderer")?.let { vr ->
                     parseVideo(vr)?.let { parsed ->
@@ -563,6 +611,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                             is YouTubeSearchResult.Channel -> "c_${parsed.id}"
                         }
                         if (seenIds.add(key)) out.add(parsed)
+                        parsedHere = true
                     }
                 }
 
@@ -570,6 +619,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                 node.optJSONObject("channelRenderer")?.let { cr ->
                     parseChannel(cr)?.let { parsed ->
                         if (seenIds.add("c_${parsed.id}")) out.add(parsed)
+                        parsedHere = true
                     }
                 }
 
@@ -577,6 +627,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                 node.optJSONObject("reelItemRenderer")?.let { rir ->
                     parseShortEntry(JSONObject().put("reelItemRenderer", rir))?.let { parsed ->
                         if (seenIds.add("s_${parsed.id}")) out.add(parsed)
+                        parsedHere = true
                     }
                 }
 
@@ -584,6 +635,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                 node.optJSONObject("shortsLockupViewModel")?.let { slv ->
                     parseShortEntry(JSONObject().put("shortsLockupViewModel", slv))?.let { parsed ->
                         if (seenIds.add("s_${parsed.id}")) out.add(parsed)
+                        parsedHere = true
                     }
                 }
 
@@ -596,8 +648,12 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
                             is YouTubeSearchResult.Channel -> "c_${parsed.id}"
                         }
                         if (seenIds.add(key)) out.add(parsed)
+                        parsedHere = true
                     }
                 }
+
+                // Avoid recursing into already-parsed renderer payloads (can create duplicates / extra work).
+                if (parsedHere) return
 
                 val keys = node.keys()
                 while (keys.hasNext()) {

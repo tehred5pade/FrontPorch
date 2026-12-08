@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.Forward10
@@ -30,11 +31,11 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -63,12 +64,85 @@ private fun formatDuration(totalSeconds: Long): String {
     }
 }
 
+@Composable
+fun PlayerSeekBarOverlay(
+    getCurrentPositionMs: () -> Long,
+    durationSeconds: Long,
+    sponsorSegments: List<SponsorSegment>,
+    onSeekToSeconds: (Long) -> Unit,
+    accentColor: Color,
+    modifier: Modifier = Modifier
+) {
+    var positionMs by remember { mutableLongStateOf(getCurrentPositionMs()) }
+    var isScrubbing by remember { mutableStateOf(false) }
+    var scrubFraction by remember { mutableFloatStateOf(0f) }
+
+    LaunchedEffect(Unit) {
+        while (true) {
+            if (!isScrubbing) {
+                positionMs = getCurrentPositionMs()
+            }
+            delay(100L)
+        }
+    }
+
+    val currentSeconds = positionMs / 1000L
+    val displayedSeconds = if (isScrubbing && durationSeconds > 0L) {
+        (scrubFraction * durationSeconds).toLong()
+    } else {
+        currentSeconds
+    }
+    val sliderValue = if (isScrubbing) {
+        scrubFraction
+    } else if (durationSeconds > 0L) {
+        (currentSeconds.toFloat() / durationSeconds.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = modifier
+    ) {
+        Text(
+            text = formatDuration(displayedSeconds),
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall
+        )
+
+        SegmentedDotScrubber(
+            value = sliderValue,
+            durationSeconds = durationSeconds,
+            sponsorSegments = sponsorSegments,
+            onValueChange = { frac ->
+                isScrubbing = true
+                scrubFraction = frac
+            },
+            onValueChangeFinished = {
+                val targetSec = (scrubFraction * durationSeconds).toLong()
+                isScrubbing = false
+                onSeekToSeconds(targetSec)
+            },
+            accentColor = accentColor,
+            modifier = Modifier
+                .weight(1f)
+                .padding(horizontal = 10.dp)
+        )
+
+        Text(
+            text = formatDuration(durationSeconds),
+            color = Color.White,
+            style = MaterialTheme.typography.labelSmall
+        )
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VideoPlayerControlsOverlay(
     visible: Boolean,
     isPlaying: Boolean,
-    currentSeconds: Long,
+    getCurrentPositionMs: () -> Long,
     durationSeconds: Long,
     hasPreviousVideo: Boolean,
     hasNextVideo: Boolean,
@@ -85,8 +159,6 @@ fun VideoPlayerControlsOverlay(
     onForward10: () -> Unit,
     onNextVideo: () -> Unit,
     onSeekToSeconds: (Long) -> Unit,
-    // Downloaded files have a fixed quality and no caption tracks, so the offline
-    // player hides these two menus while keeping every other control identical.
     showQualityButton: Boolean = true,
     showCaptionButton: Boolean = true,
     modifier: Modifier = Modifier
@@ -95,8 +167,6 @@ fun VideoPlayerControlsOverlay(
     val isTv = remember(context) { context.isTvDevice() }
     val scrubberFocusRequester = remember { FocusRequester() }
     val scheme = MaterialTheme.colorScheme
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubFraction by remember { mutableFloatStateOf(0f) }
 
     LaunchedEffect(visible) {
         if (visible && isTv) {
@@ -299,60 +369,20 @@ fun VideoPlayerControlsOverlay(
                     }
                 }
 
-                // Bottom scrubbable progress track; the wavy fill marks the playhead.
-                val displayedSeconds = if (isScrubbing && durationSeconds > 0L) {
-                    (scrubFraction * durationSeconds).toLong()
-                } else {
-                    currentSeconds
-                }
-                val sliderValue = if (isScrubbing) {
-                    scrubFraction
-                } else if (durationSeconds > 0L) {
-                    (currentSeconds.toFloat() / durationSeconds.toFloat()).coerceIn(0f, 1f)
-                } else {
-                    0f
-                }
-
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
+                // Isolated seek bar overlay: progress ticks run here so parent screen & AndroidView never recompose!
+                PlayerSeekBarOverlay(
+                    getCurrentPositionMs = getCurrentPositionMs,
+                    durationSeconds = durationSeconds,
+                    sponsorSegments = sponsorSegments,
+                    onSeekToSeconds = onSeekToSeconds,
+                    accentColor = scheme.primary,
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp)
-                ) {
-                    Text(
-                        text = formatDuration(displayedSeconds),
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-
-                    SegmentedDotScrubber(
-                        value = sliderValue,
-                        durationSeconds = durationSeconds,
-                        sponsorSegments = sponsorSegments,
-                        onValueChange = { frac ->
-                            isScrubbing = true
-                            scrubFraction = frac
-                        },
-                        onValueChangeFinished = {
-                            val targetSec = (scrubFraction * durationSeconds).toLong()
-                            isScrubbing = false
-                            onSeekToSeconds(targetSec)
-                        },
-                        accentColor = scheme.primary,
-                        modifier = Modifier
-                            .weight(1f)
-                            .padding(horizontal = 10.dp)
-                            .focusRequester(scrubberFocusRequester)
-                            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
-                    )
-
-                    Text(
-                        text = formatDuration(durationSeconds),
-                        color = Color.White,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                }
+                        .focusRequester(scrubberFocusRequester)
+                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
+                )
             }
         }
     }

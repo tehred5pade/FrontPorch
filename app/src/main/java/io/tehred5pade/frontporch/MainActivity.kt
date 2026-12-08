@@ -5,6 +5,8 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
+import android.os.Environment
+import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.tvFocusHighlight
 import androidx.compose.ui.text.font.FontWeight
@@ -156,6 +158,7 @@ import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionState
 import io.tehred5pade.frontporch.ui.podcasts.PodcastScreen
 import io.tehred5pade.frontporch.ui.search.SearchScreen
 import io.tehred5pade.frontporch.ui.settings.SettingsScreen
+import io.tehred5pade.frontporch.ui.shorts.AudioShortsGridScreen
 import io.tehred5pade.frontporch.ui.shorts.ShortLaunchRequest
 import io.tehred5pade.frontporch.ui.shorts.ShortsScreen
 import io.tehred5pade.frontporch.ui.shorts.ShortsViewModel
@@ -349,6 +352,36 @@ class MainActivity : ComponentActivity() {
                 settingsRepository.addPodcastTabIfMissing()
             }
 
+            // Auto-restore backup from Download/frontporch_full_backup.json if database is currently empty
+            LaunchedEffect(subscriptions.size) {
+                if (subscriptions.isEmpty()) {
+                    val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    val backupFile = File(downloadsDir, "frontporch_full_backup.json")
+                    if (backupFile.exists() && backupFile.canRead()) {
+                        scope.launch(Dispatchers.IO) {
+                            runCatching {
+                                val json = backupFile.readText()
+                                FrontPorchBackupManager.importBackup(
+                                    applicationContext,
+                                    database,
+                                    subscriptionDao,
+                                    playlistStore,
+                                    json
+                                ).getOrThrow()
+                            }.onSuccess { summary ->
+                                withContext(Dispatchers.Main) {
+                                    Toast.makeText(
+                                        applicationContext,
+                                        "Restored ${summary.channelsImported} channels & settings from backup",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
             // Automatic update check on launch. Only a newer GitHub release is surfaced;
             // being up to date stays silent so startup isn't interrupted every time.
             var startupUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
@@ -453,14 +486,13 @@ class MainActivity : ComponentActivity() {
 
             fun selectTab(index: Int, fromTabBar: Boolean = false) {
                 val tab = tabs.getOrNull(index) ?: return
+                val isCurrentTab = pagerState.currentPage == index || pagerState.settledPage == index
                 // Re-selecting the current tab reloads it and returns it to the top.
                 // currentPage and settledPage can briefly disagree right after the pager
                 // reattaches from a detail route, so either one is enough to count.
                 // The Shorts feed additionally refreshes on every tab-bar tap, including
                 // when arriving from another tab (see ShortsScreen/ShortsViewModel).
-                if (pagerState.currentPage == index || pagerState.settledPage == index ||
-                    (fromTabBar && tab == AppTab.SHORTS)
-                ) {
+                if (isCurrentTab || (fromTabBar && tab == AppTab.SHORTS)) {
                     tabReloadTicks[index] = tabReloadTicks[index] + 1
                 }
                 // Always return to the tab host first. popBackStack is a no-op when "tabs"
@@ -473,6 +505,10 @@ class MainActivity : ComponentActivity() {
                 // unwanted tab switches (e.g., clicking settings then switching to podcast after delay).
                 if (pagerState.currentPage != index) {
                     pendingTabIndex = index
+                } else if (tab == AppTab.SHORTS && !isCurrentTab) {
+                    // No page change (already there) but we still want to refresh when coming back
+                    // to Shorts via programmatic selection (e.g. back from a launched short flow).
+                    // The reload tick above handles this.
                 }
             }
 
@@ -859,7 +895,7 @@ class MainActivity : ComponentActivity() {
                                                 glassStyle = activeGlassStyle,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
-                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                startContentPadding = railStartClearance,
                                                 endContentPadding = railEndClearance,
                                                 reloadTick = tabReloadTicks[trendingIndex]
                                             )
@@ -875,7 +911,7 @@ class MainActivity : ComponentActivity() {
                                                     isPageActive = pagerState.currentPage == podcastIndex,
                                                     topContentPadding = feedTopClearance,
                                                     bottomContentPadding = feedBottomClearance,
-                                                    startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                    startContentPadding = railStartClearance,
                                                     endContentPadding = railEndClearance,
                                                     reloadTick = tabReloadTicks[podcastIndex],
                                                     watchProgressRepository = watchProgressRepository,
@@ -962,7 +998,7 @@ class MainActivity : ComponentActivity() {
                                                 isPageActive = pagerState.currentPage == searchIndex,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
-                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                startContentPadding = railStartClearance,
                                                 endContentPadding = railEndClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                                 defaultDownloadQuality = DownloadQuality.fromSettings(
@@ -981,7 +1017,8 @@ class MainActivity : ComponentActivity() {
                                                         title = title,
                                                         channelId = channelId,
                                                         channelTitle = channelTitle,
-                                                        searchQuery = searchQuery
+                                                        searchQuery = searchQuery,
+                                                        fromSearch = true
                                                     )
                                                     selectTabByAppTab(AppTab.SHORTS)
                                                 },
@@ -1086,14 +1123,23 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     }
                                                 },
-                                                onNavigateToSubscriptions = { selectTabByAppTab(AppTab.SUBSCRIPTIONS) }
+                                                onNavigateToSubscriptions = { selectTabByAppTab(AppTab.SUBSCRIPTIONS) },
+                                                onReturnToSearch = {
+                                                    requestedShort = null
+                                                    selectTabByAppTab(AppTab.SEARCH)
+                                                },
+                                                onOpenAudioSearch = { videoId, audioTitle, shortTitle ->
+                                                    navController.navigate(
+                                                        "audio_shorts/$videoId?title=${Uri.encode(audioTitle)}&sourceTitle=${Uri.encode(shortTitle)}"
+                                                    )
+                                                }
                                             )
 
                                             AppTab.SETTINGS -> SettingsScreen(
                                                 reloadTick = tabReloadTicks[settingsIndex],
                                                 userSettings = userSettings,
                                                 subscriptions = subscriptions,
-                                                startContentPadding = if (isLandscape) railStartClearance else feedTopClearance,
+                                                startContentPadding = railStartClearance,
                                                 onNavigateToChannels = { navController.navigate("channels") },
                                                 playlistStore = playlistStore,
                                                 backgroundTheme = backgroundTheme,
@@ -1316,6 +1362,57 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                         navController.popBackStack()
+                                    }
+                                }
+
+                                composable(
+                                    route = "audio_shorts/{videoId}?title={title}&sourceTitle={sourceTitle}",
+                                    arguments = listOf(
+                                        navArgument("videoId") { type = NavType.StringType },
+                                        navArgument("title") {
+                                            type = NavType.StringType
+                                            defaultValue = ""
+                                        },
+                                        navArgument("sourceTitle") {
+                                            type = NavType.StringType
+                                            defaultValue = ""
+                                        }
+                                    )
+                                ) { backStackEntry ->
+                                    val audioVideoId = backStackEntry.arguments?.getString("videoId").orEmpty()
+                                    val audioTitle = backStackEntry.arguments?.getString("title").orEmpty()
+                                    val sourceTitle = backStackEntry.arguments?.getString("sourceTitle").orEmpty()
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .padding(bottom = measuredTabBarDp)
+                                    ) {
+                                        AudioShortsGridScreen(
+                                            videoId = audioVideoId,
+                                            audioTitle = audioTitle,
+                                            shortsService = shortsService,
+                                            okHttpClient = app.okHttpClient,
+                                            visitorData = app.cachedVisitorData,
+                                            preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                            sourceTitle = sourceTitle,
+                                            onBack = { navController.popBackStack() },
+                                            onAudioTitleResolved = { resolved ->
+                                                shortsViewModel.updateAudioTitle(audioVideoId, resolved)
+                                            },
+                                            onShortClick = { videoId, title, channelId, channelTitle, resolvedAudioTitle ->
+                                                shortLaunchToken += 1
+                                                requestedShort = ShortLaunchRequest(
+                                                    token = shortLaunchToken,
+                                                    videoId = videoId,
+                                                    title = title,
+                                                    channelId = channelId,
+                                                    channelTitle = channelTitle,
+                                                    audioTitle = resolvedAudioTitle,
+                                                    searchQuery = ""
+                                                )
+                                                selectTabByAppTab(AppTab.SHORTS)
+                                            }
+                                        )
                                     }
                                 }
                             }

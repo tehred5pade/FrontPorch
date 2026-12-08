@@ -10,7 +10,10 @@ import io.tehred5pade.frontporch.data.innertube.CaptionTrack
 import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.ConnectionPool
 import okhttp3.MediaType.Companion.toMediaType
@@ -44,6 +47,8 @@ data class ResolvedShortStream(
 )
 
 class FrontPorchApp : Application(), SingletonImageLoader.Factory {
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     override fun newImageLoader(context: PlatformContext): ImageLoader {
         val isTv = context.isTvDevice()
         return ImageLoader.Builder(context)
@@ -52,11 +57,11 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
             }
             .memoryCache {
                 MemoryCache.Builder()
-                    .maxSizePercent(context, if (isTv) 0.15 else 0.25)
+                    .maxSizePercent(context, if (isTv) 0.12 else 0.25)
                     .build()
             }
             .bitmapConfig(Bitmap.Config.RGB_565)
-            .crossfade(!isTv)
+            .crossfade(false)
             .build()
     }
     val okHttpClient = OkHttpClient.Builder()
@@ -88,7 +93,21 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
         if (isTvDevice()) {
             runCatching {
                 SingletonImageLoader.get(this).memoryCache?.clear()
-                System.gc()
+            }
+        }
+
+        // Auto-create OPML file on launch if missing
+        appScope.launch {
+            val feedGenerator = io.tehred5pade.frontporch.subscriptions.SubscriptionFeedGenerator(applicationContext)
+            if (!feedGenerator.getOpmlFile().exists()) {
+                val db = FrontPorchDatabase.getDatabase(applicationContext)
+                val subs = db.subscriptionsDao().getAllOnce()
+                if (subs.isNotEmpty()) {
+                    feedGenerator.updateOnDeviceOpmlFeed(
+                        channels = subs.map { io.tehred5pade.frontporch.subscriptions.ChannelSyncMeta(it.channelId, it.name) },
+                        notifyUser = false
+                    )
+                }
             }
         }
         val defaultHandler = Thread.getDefaultUncaughtExceptionHandler()
@@ -100,8 +119,6 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
             }
             defaultHandler?.uncaughtException(thread, throwable)
         }
-
-        super.onCreate()
     }
 }
 

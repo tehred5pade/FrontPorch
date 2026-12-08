@@ -1313,7 +1313,8 @@ class VideoDownloadManager(
                         request: WebResourceRequest?
                     ): WebResourceResponse? {
                         val url = request?.url?.toString().orEmpty()
-                        if (url.contains("/youtubei/v1/player")) {
+                        if (!finished && url.contains("/youtubei/v1/player")) {
+                            // Don't block the WebView network thread; sniff player response async.
                             runCatching {
                                 val reqHeaders = request?.requestHeaders.orEmpty()
                                 val okReq = Request.Builder()
@@ -1325,10 +1326,15 @@ class VideoDownloadManager(
                                     )
                                     .build()
 
-                                okHttpClient.newCall(okReq).execute().use { resp ->
-                                    val jsonStr = resp.body?.string().orEmpty()
-                                    parsePlayerJson(jsonStr)
-                                }
+                                okHttpClient.newCall(okReq).enqueue(object : okhttp3.Callback {
+                                    override fun onFailure(call: okhttp3.Call, e: java.io.IOException) = Unit
+                                    override fun onResponse(call: okhttp3.Call, response: okhttp3.Response) {
+                                        response.use { resp ->
+                                            val jsonStr = resp.body?.string().orEmpty()
+                                            if (jsonStr.isNotBlank()) parsePlayerJson(jsonStr)
+                                        }
+                                    }
+                                })
                             }
                         }
                         return super.shouldInterceptRequest(view, request)

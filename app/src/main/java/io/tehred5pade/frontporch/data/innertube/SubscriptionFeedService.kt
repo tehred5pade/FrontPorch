@@ -57,8 +57,8 @@ class SubscriptionFeedService(
     // feeds reuse TLS connections instead of handshaking per channel.
     private val feedClient: OkHttpClient = baseClient.newBuilder()
         .connectionPool(ConnectionPool(20, 5, TimeUnit.MINUTES))
-        .connectTimeout(6, TimeUnit.SECONDS)
-        .readTimeout(6, TimeUnit.SECONDS)
+        .connectTimeout(3, TimeUnit.SECONDS)
+        .readTimeout(3, TimeUnit.SECONDS)
         .build()
 
     private val okHttpClient: OkHttpClient = baseClient
@@ -208,7 +208,7 @@ class SubscriptionFeedService(
         return sub.copy(channelId = cleanId)
     }
 
-    private val limitedIoDispatcher = Dispatchers.IO.limitedParallelism(2)
+    private val limitedIoDispatcher = Dispatchers.IO.limitedParallelism(12)
 
     /**
      * Fetches the whole subscription set with conditional RSS requests, persisting results to
