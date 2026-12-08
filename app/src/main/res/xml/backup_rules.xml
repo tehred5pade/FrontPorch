@@ -1,7 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <full-backup-content>
-    <!-- Keep local app state (settings/subscriptions/db) but avoid large/cached/transient files. -->
-    <exclude domain="cache" path="." />
+    <!-- Exclude transient files; app cache is excluded by default. -->
     <exclude domain="file" path="last_crash.txt" />
     <exclude domain="file" path="frontporch_subscriptions.opml.tmp" />
 </full-backup-content>

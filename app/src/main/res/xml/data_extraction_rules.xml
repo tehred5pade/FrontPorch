@@ -1,12 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="cache" path="." />
         <exclude domain="file" path="last_crash.txt" />
         <exclude domain="file" path="frontporch_subscriptions.opml.tmp" />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="cache" path="." />
         <exclude domain="file" path="last_crash.txt" />
         <exclude domain="file" path="frontporch_subscriptions.opml.tmp" />
     </device-transfer>
