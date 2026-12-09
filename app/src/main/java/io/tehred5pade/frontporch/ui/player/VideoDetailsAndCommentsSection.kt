@@ -16,6 +16,8 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -41,7 +43,9 @@ fun VideoDetailsAndCommentsSection(
     videoId: String,
     fallbackTitle: String,
     fallbackChannel: String,
-    metadataRepo: VideoMetadataRepository
+    metadataRepo: VideoMetadataRepository,
+    subscribedChannelIds: Set<String> = emptySet(),
+    onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
     var details by remember(videoId) {
@@ -57,6 +61,8 @@ fun VideoDetailsAndCommentsSection(
     var isLoadingComments by remember(videoId) { mutableStateOf(true) }
     var descriptionExpanded by remember(videoId) { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
+    val channelId = details.channelId
+    val isSubscribed = channelId.isNotBlank() && channelId in subscribedChannelIds
 
     LaunchedEffect(videoId) {
         isLoadingComments = true
@@ -102,6 +108,23 @@ fun VideoDetailsAndCommentsSection(
                             imageVector = Icons.Default.Share,
                             contentDescription = "Share Video",
                             tint = scheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (channelId.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Button(
+                        onClick = { onToggleSubscribe(channelId, details.channelName) },
+                        modifier = Modifier.height(32.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = if (isSubscribed) scheme.surfaceContainerHigh else scheme.primary,
+                            contentColor = if (isSubscribed) scheme.onSurface else scheme.onPrimary
+                        ),
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 0.dp)
+                    ) {
+                        Text(
+                            text = if (isSubscribed) "Unsubscribe" else "Subscribe",
+                            style = MaterialTheme.typography.labelMedium
                         )
                     }
                 }

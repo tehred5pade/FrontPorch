@@ -1,11 +1,18 @@
 package io.tehred5pade.frontporch.data.search
 
+import android.os.SystemClock
 import java.net.URLDecoder
+import java.util.Collections
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
+import kotlin.random.Random
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
@@ -56,8 +63,47 @@ sealed class YouTubeSearchResult {
 
 data class SearchPage(
     val items: List<YouTubeSearchResult>,
-    val continuationToken: String?
+    val continuationToken: String?,
+    val errorMessage: String? = null
 )
+
+/**
+ * YouTube throttles bursts of Innertube searches. Keep a small global pace and reuse recent
+ * results so the Search tab, music tab and radio cannot hammer the endpoint at the same time.
+ */
+private object SearchGovernor {
+    private const val TTL_MS = 3 * 60 * 1000L
+    private const val MIN_INTERVAL_MS = 450L
+    private val permit = Semaphore(2)
+    private val cache = Collections.synchronizedMap(LinkedHashMap<String, Cached>(128))
+    private var lastRequestAt = 0L
+
+    private data class Cached(val page: SearchPage, val at: Long)
+
+    fun cached(key: String): SearchPage? {
+        val entry = cache[key] ?: return null
+        if (SystemClock.elapsedRealtime() - entry.at > TTL_MS) {
+            cache.remove(key)
+            return null
+        }
+        return entry.page
+    }
+
+    fun remember(key: String, page: SearchPage) {
+        if (page.errorMessage != null || page.items.isEmpty()) return
+        synchronized(cache) {
+            if (cache.size >= 128) cache.remove(cache.keys.firstOrNull())
+            cache[key] = Cached(page, SystemClock.elapsedRealtime())
+        }
+    }
+
+    suspend fun <T> paced(block: suspend () -> T): T = permit.withPermit {
+        val wait = MIN_INTERVAL_MS - (SystemClock.elapsedRealtime() - lastRequestAt)
+        if (wait > 0) delay(wait)
+        lastRequestAt = SystemClock.elapsedRealtime()
+        block()
+    }
+}
 
 class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
 
@@ -134,13 +180,18 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
             else -> filter.spParam ?: sort.spParam
         }
 
+        val key = "search|$effectiveQuery|$effectiveParams|$filter"
+        SearchGovernor.cached(key)?.let { return@withContext it }
+
         val payload = JSONObject().apply {
             put("query", effectiveQuery)
             effectiveParams?.let { put("params", it) }
             put("context", buildClientContext())
         }
 
-        executeSearchRequest(payload, filter)
+        val page = SearchGovernor.paced { executeSearchRequest(payload, filter) }
+        SearchGovernor.remember(key, page)
+        page
     }
 
     suspend fun searchNextPage(
@@ -149,12 +200,17 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
     ): SearchPage = withContext(Dispatchers.IO) {
         if (continuationToken.isBlank()) return@withContext SearchPage(emptyList(), null)
 
+        val key = "continuation|$continuationToken|$filter"
+        SearchGovernor.cached(key)?.let { return@withContext it }
+
         val payload = JSONObject().apply {
             put("continuation", continuationToken)
             put("context", buildClientContext())
         }
 
-        executeSearchRequest(payload, filter)
+        val page = SearchGovernor.paced { executeSearchRequest(payload, filter) }
+        SearchGovernor.remember(key, page)
+        page
     }
 
     /**
@@ -480,7 +536,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         }
     )
 
-    private fun executeSearchRequest(
+    private suspend fun executeSearchRequest(
         payload: JSONObject,
         filter: SearchFilter
     ): SearchPage {
@@ -493,59 +549,91 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        return runCatching {
-            okHttpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@runCatching SearchPage(emptyList(), null)
-                val root = JSONObject(resp.body?.string().orEmpty())
-
-                val rawResults = mutableListOf<YouTubeSearchResult>()
-                val seenIds = mutableSetOf<String>()
-
-                // Initial result sections.
-                root.optJSONObject("contents")
-                    ?.optJSONObject("twoColumnSearchResultsRenderer")
-                    ?.optJSONObject("primaryContents")
-                    ?.optJSONObject("sectionListRenderer")
-                    ?.optJSONArray("contents")
-                    ?.let { parseSectionArray(it, rawResults, seenIds) }
-
-                // Continuation batches arrive in onResponseReceivedCommands.
-                root.optJSONArray("onResponseReceivedCommands")?.let { commands ->
-                    for (i in 0 until commands.length()) {
-                        commands.optJSONObject(i)
-                            ?.optJSONObject("appendContinuationItemsAction")
-                            ?.optJSONArray("continuationItems")
-                            ?.let { parseSectionArray(it, rawResults, seenIds) }
-                    }
+        var attempt = 0
+        while (true) {
+            val response = runCatching { okHttpClient.newCall(req).execute() }.getOrNull()
+                ?: return SearchPage(emptyList(), null, "Unable to reach YouTube. Check your connection and try again.")
+            val code = response.code
+            if (code == 429 || code == 403) {
+                val retryAfter = response.header("Retry-After")?.toLongOrNull()
+                response.close()
+                if (attempt < 2) {
+                    val waitMs = retryAfter?.times(1000L)?.coerceAtMost(5_000L)
+                        ?: (600L * (attempt + 1))
+                    attempt++
+                    delay(waitMs + Random.nextLong(0, 200))
+                    continue
                 }
-
-                val nextToken = findContinuationToken(root)
-
-                val filtered = when (filter) {
-                    SearchFilter.SHORTS -> rawResults.mapNotNull { result ->
-                        when (result) {
-                            is YouTubeSearchResult.Short -> result
-                            is YouTubeSearchResult.Video -> YouTubeSearchResult.Short(
-                                id = result.id,
-                                title = result.title,
-                                viewsText = result.metaText,
-                                thumbnailUrl = result.thumbnailUrl.ifBlank {
-                                    "https://i.ytimg.com/vi/${result.id}/hqdefault.jpg"
-                                },
-                                channelTitle = result.channelName,
-                                channelId = result.channelId
-                            )
-                            is YouTubeSearchResult.Channel -> null
-                        }
-                    }
-                    SearchFilter.VIDEOS -> rawResults.filterIsInstance<YouTubeSearchResult.Video>()
-                    SearchFilter.CHANNELS -> rawResults.filterIsInstance<YouTubeSearchResult.Channel>()
-                    SearchFilter.ALL -> rawResults
-                }
-
-                SearchPage(items = filtered, continuationToken = nextToken)
+                return SearchPage(
+                    emptyList(),
+                    null,
+                    "YouTube is temporarily rate-limiting requests. Please try again in a moment."
+                )
             }
-        }.getOrDefault(SearchPage(emptyList(), null))
+            if (!response.isSuccessful) {
+                val message = "YouTube returned an error ($code)."
+                response.close()
+                return SearchPage(emptyList(), null, message)
+            }
+            return try {
+                parseSearchResponse(response, filter)
+            } catch (e: Exception) {
+                SearchPage(emptyList(), null, "Could not read YouTube's response. Please try again.")
+            } finally {
+                response.close()
+            }
+        }
+    }
+
+    private fun parseSearchResponse(resp: Response, filter: SearchFilter): SearchPage {
+        val root = JSONObject(resp.body?.string().orEmpty())
+
+        val rawResults = mutableListOf<YouTubeSearchResult>()
+        val seenIds = mutableSetOf<String>()
+
+        // Initial result sections.
+        root.optJSONObject("contents")
+            ?.optJSONObject("twoColumnSearchResultsRenderer")
+            ?.optJSONObject("primaryContents")
+            ?.optJSONObject("sectionListRenderer")
+            ?.optJSONArray("contents")
+            ?.let { parseSectionArray(it, rawResults, seenIds) }
+
+        // Continuation batches arrive in onResponseReceivedCommands.
+        root.optJSONArray("onResponseReceivedCommands")?.let { commands ->
+            for (i in 0 until commands.length()) {
+                commands.optJSONObject(i)
+                    ?.optJSONObject("appendContinuationItemsAction")
+                    ?.optJSONArray("continuationItems")
+                    ?.let { parseSectionArray(it, rawResults, seenIds) }
+            }
+        }
+
+        val nextToken = findContinuationToken(root)
+
+        val filtered = when (filter) {
+            SearchFilter.SHORTS -> rawResults.mapNotNull { result ->
+                when (result) {
+                    is YouTubeSearchResult.Short -> result
+                    is YouTubeSearchResult.Video -> YouTubeSearchResult.Short(
+                        id = result.id,
+                        title = result.title,
+                        viewsText = result.metaText,
+                        thumbnailUrl = result.thumbnailUrl.ifBlank {
+                            "https://i.ytimg.com/vi/${result.id}/hqdefault.jpg"
+                        },
+                        channelTitle = result.channelName,
+                        channelId = result.channelId
+                    )
+                    is YouTubeSearchResult.Channel -> null
+                }
+            }
+            SearchFilter.VIDEOS -> rawResults.filterIsInstance<YouTubeSearchResult.Video>()
+            SearchFilter.CHANNELS -> rawResults.filterIsInstance<YouTubeSearchResult.Channel>()
+            SearchFilter.ALL -> rawResults
+        }
+
+        return SearchPage(items = filtered, continuationToken = nextToken)
     }
 
     private fun parseSectionArray(

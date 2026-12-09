@@ -17,7 +17,7 @@ android {
         minSdk = 26
         targetSdk = 34
         versionCode = 1
-        versionName = "0.1.3"
+        versionName = "0.3"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
@@ -72,6 +72,9 @@ dependencies {
     implementation(libs.androidx.media3.ui)
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media)
+    implementation(libs.androidx.car.app)
+    implementation(libs.play.services.location)
+    implementation(libs.guava)
 
     // Ktor & Serialization
     implementation(libs.ktor.client.okhttp)

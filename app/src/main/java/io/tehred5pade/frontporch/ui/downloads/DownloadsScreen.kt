@@ -1027,6 +1027,7 @@ fun OfflineVideoPlayer(
     val markedWatchedIds = remember(playlist) { mutableStateListOf<String>() }
 
     var showControls by remember { mutableStateOf(true) }
+    var controlsResetToken by remember { mutableIntStateOf(0) }
     // Horizontal swipe-to-seek comes from PlayerGestureOverlay.
     var isGestureScrubbing by remember { mutableStateOf(false) }
     var playbackError by remember(currentVideo.videoId) { mutableStateOf<String?>(null) }
@@ -1118,7 +1119,7 @@ fun OfflineVideoPlayer(
 
     // Button overlays time out after 3 seconds and hand control back to the gesture
     // layer (when the user has gestures enabled in Settings).
-    LaunchedEffect(showControls, isGestureScrubbing) {
+    LaunchedEffect(showControls, isGestureScrubbing, controlsResetToken) {
         if (showControls && !isGestureScrubbing) {
             delay(3000L)
             showControls = false
@@ -1299,12 +1300,13 @@ fun OfflineVideoPlayer(
                 (LayoutInflater.from(ctx).inflate(R.layout.view_offline_video_player, null) as PlayerView).apply {
                     player = exoPlayer
                     useController = false
+                    isFocusable = false
+                    isFocusableInTouchMode = false
                     keepScreenOn = true
                     setShutterBackgroundColor(android.graphics.Color.BLACK)
-                    setBackgroundColor(android.graphics.Color.BLACK)
                     setKeepContentOnPlayerReset(true)
                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                    (videoSurfaceView as? android.view.SurfaceView)?.setBackgroundColor(android.graphics.Color.BLACK)
+                    (videoSurfaceView as? android.view.SurfaceView)?.background = null
                 }
             },
             update = { playerView ->
@@ -1312,6 +1314,19 @@ fun OfflineVideoPlayer(
                     playerView.player = exoPlayer
                 }
                 playerView.keepScreenOn = isPlaying
+                playerView.subtitleView?.apply {
+                    setStyle(
+                        androidx.media3.ui.CaptionStyleCompat(
+                            android.graphics.Color.WHITE,
+                            android.graphics.Color.TRANSPARENT,
+                            android.graphics.Color.TRANSPARENT,
+                            androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                            android.graphics.Color.BLACK,
+                            null
+                        )
+                    )
+                    setFractionalTextSize(if (context.isTvDevice()) 0.032f else 0.048f)
+                }
             },
             modifier = Modifier.fillMaxSize()
         )
@@ -1327,7 +1342,14 @@ fun OfflineVideoPlayer(
             onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
             onSeekRelative = { deltaMs: Long -> seekBy(deltaMs) },
             onSeekToMs = { targetMs: Long -> exoPlayer.seekTo(targetMs) },
-            onSingleTap = { showControls = !showControls },
+            onSingleTap = {
+                showControls = !showControls
+                if (showControls) controlsResetToken++
+            },
+            onShowControls = {
+                showControls = true
+                controlsResetToken++
+            },
             onScrubStart = { isGestureScrubbing = true },
             onScrubEnd = { isGestureScrubbing = false },
             modifier = Modifier.fillMaxSize(),
@@ -1337,6 +1359,7 @@ fun OfflineVideoPlayer(
                 VideoPlayerControlsOverlay(
                     visible = showControls,
                     isPlaying = isPlaying,
+                    onUserInteraction = { controlsResetToken++ },
                     getCurrentPositionMs = { currentSeconds * 1000L },
                     durationSeconds = durationSeconds,
                     hasPreviousVideo = currentIndex > 0,

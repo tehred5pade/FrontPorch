@@ -99,9 +99,10 @@ class BackgroundPlaybackService : Service() {
     }
 
     private fun requestMediaAudioFocus(): Boolean {
-        // Chromium manages audio focus for the WebView <video> track itself.
-        // Requesting focus here steals it from Chromium and pauses the video.
-        if (PlaybackSessionHolder.activeWebView != null) return true
+        // ExoPlayer (configured with setAudioAttributes handleAudioFocus=true) and Chromium
+        // manage audio focus for media playback natively. Requesting focus manually here
+        // steals focus from the active player and causes ExoPlayer/WebView to immediately pause.
+        if (PlaybackSessionHolder.activeExoPlayer != null || PlaybackSessionHolder.activeWebView != null) return true
         if (audioFocusGranted) return true
         if (!::audioManager.isInitialized) {
             audioManager = getSystemService(AudioManager::class.java)

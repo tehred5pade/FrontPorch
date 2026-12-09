@@ -27,7 +27,7 @@ enum class ShortRepeatCooldown(val label: String, val durationMs: Long) {
 }
 
 private val DEFAULT_ENABLED_TABS = setOf(
-    "SUBSCRIPTIONS", "TRENDING", "PODCASTS", "DOWNLOADS", "SEARCH", "SHORTS"
+    "SUBSCRIPTIONS", "TRENDING", "MUSIC", "PODCASTS", "DOWNLOADS", "SEARCH", "SHORTS"
 )
 
 data class UserSettings(
@@ -68,7 +68,11 @@ data class UserSettings(
     val preferredAudioLanguage: String = "en",
     val allowHighResContent: Boolean = true,
     val playerGesturesEnabled: Boolean = false,
+    val speedOverlayEnabled: Boolean = false,
     val enabledTabs: Set<String> = DEFAULT_ENABLED_TABS,
+    val geminiApiKey: String? = null,
+    val geminiApiUsageCount: Int = 0,
+    val geminiApiUsageDate: String = "",
     val podcastAutoRefreshEnabled: Boolean = true,
     val podcastAutoDownloadEnabled: Boolean = false,
     val hidePlayedPodcastEpisodes: Boolean = false,
@@ -85,7 +89,30 @@ data class UserSettings(
     val dislikedShortIds: Set<String> = emptySet(),
     val dislikedShortChannelCounts: Map<String, Int> = emptyMap(),
     val blockedShortChannelIds: Set<String> = emptySet(),
-    val manualSeedChannels: Set<String> = emptySet()
+    val manualSeedChannels: Set<String> = emptySet(),
+    val musicGenres: List<String> = listOf(
+        "Christian", "Gospel", "Classical", "Country", "Electronic", "Blues", "Decades", "Folk",
+        "Hip-hop", "Indie and alternative", "J-pop", "K-pop", "Jazz", "Metal", "Pop", "R&B",
+        "Reggae", "Rock", "Soundtracks & musicals"
+    ),
+    val likedSongIds: Set<String> = emptySet(),
+    val dislikedSongIds: Set<String> = emptySet(),
+    val lastPlayedSongIds: List<String> = emptyList(),
+    // Full context for the most recent music playback so Continue Listening can resume
+    // from the same playlist or genre instead of showing a fixed recommendation list.
+    val lastPlayedSongTitle: String? = null,
+    val lastPlayedSongArtist: String? = null,
+    val lastPlayedSongVideoId: String? = null,
+    val lastPlayedSongThumbnailUrl: String? = null,
+    val lastPlayedSourceType: String = "",
+    val lastPlayedSourceId: String? = null,
+    val lastPlayedSongPosition: Int = -1,
+    // The ordered Continue Listening queue is persisted so it survives an app restart
+    // instead of being re-derived from the same static recommendation list every launch.
+    val continueListeningTracksJson: String = "",
+    val continueListeningSourceType: String = "",
+    val continueListeningSourceId: String = "",
+    val continueListeningSourceSize: Int = 0
 )
 
 internal data class ParsedShortFeedback(
@@ -173,16 +200,36 @@ class UserSettingsRepository(private val context: Context) {
         // Older builds stored this as a download-only key; keep reading it during migration.
         val ALLOW_HIGH_RES_DOWNLOADS_LEGACY = booleanPreferencesKey("allow_high_res_downloads")
         val PLAYER_GESTURES_ENABLED = booleanPreferencesKey("player_gestures_enabled")
+        val SPEED_OVERLAY_ENABLED = booleanPreferencesKey("speed_overlay_enabled")
         val SHORT_FEEDBACK = stringSetPreferencesKey("short_feedback")
         val BLOCKED_SHORT_CHANNELS = stringSetPreferencesKey("blocked_short_channels")
         val ENABLED_TABS = stringSetPreferencesKey("enabled_tabs")
         val ENABLED_TRENDING_CATEGORIES = stringSetPreferencesKey("enabled_trending_categories")
+        val GEMINI_API_KEY = stringPreferencesKey("gemini_api_key")
+        val GEMINI_API_USAGE_COUNT = intPreferencesKey("gemini_api_usage_count")
+        val GEMINI_API_USAGE_DATE = stringPreferencesKey("gemini_api_usage_date")
+        val MUSIC_TAB_ADDED = booleanPreferencesKey("music_tab_added")
         val PODCAST_AUTO_REFRESH = booleanPreferencesKey("podcast_auto_refresh")
         val PODCAST_AUTO_DOWNLOAD = booleanPreferencesKey("podcast_auto_download")
         val PODCAST_TAB_ADDED = booleanPreferencesKey("podcast_tab_added")
         val HIDE_PLAYED_PODCAST_EPISODES = booleanPreferencesKey("hide_played_podcast_episodes")
         val PLAYED_PODCAST_EPISODES = stringSetPreferencesKey("played_podcast_episodes")
         val MANUAL_SEED_CHANNELS = stringSetPreferencesKey("manual_seed_channels")
+        val MUSIC_GENRES = stringSetPreferencesKey("music_genres")
+        val LIKED_SONG_IDS = stringSetPreferencesKey("liked_song_ids")
+        val DISLIKED_SONG_IDS = stringSetPreferencesKey("disliked_song_ids")
+        val LAST_PLAYED_SONG_IDS = stringSetPreferencesKey("last_played_song_ids")
+        val LAST_PLAYED_SONG_TITLE = stringPreferencesKey("last_played_song_title")
+        val LAST_PLAYED_SONG_ARTIST = stringPreferencesKey("last_played_song_artist")
+        val LAST_PLAYED_SONG_VIDEO_ID = stringPreferencesKey("last_played_song_video_id")
+        val LAST_PLAYED_SONG_THUMBNAIL_URL = stringPreferencesKey("last_played_song_thumbnail_url")
+        val LAST_PLAYED_SOURCE_TYPE = stringPreferencesKey("last_played_source_type")
+        val LAST_PLAYED_SOURCE_ID = stringPreferencesKey("last_played_source_id")
+        val LAST_PLAYED_SONG_POSITION = intPreferencesKey("last_played_song_position")
+        val CONTINUE_LISTENING_TRACKS = stringPreferencesKey("continue_listening_tracks")
+        val CONTINUE_LISTENING_SOURCE_TYPE = stringPreferencesKey("continue_listening_source_type")
+        val CONTINUE_LISTENING_SOURCE_ID = stringPreferencesKey("continue_listening_source_id")
+        val CONTINUE_LISTENING_SOURCE_SIZE = intPreferencesKey("continue_listening_source_size")
     }
 
     val settingsFlow: Flow<UserSettings> = UserSettingsDataStore.getInstance(context).data.map { prefs ->
@@ -221,7 +268,11 @@ class UserSettingsRepository(private val context: Context) {
                 ?: prefs[PreferencesKeys.ALLOW_HIGH_RES_DOWNLOADS_LEGACY]
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
-            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("PODCASTS", "DOWNLOADS", "SETTINGS"),
+            speedOverlayEnabled = prefs[PreferencesKeys.SPEED_OVERLAY_ENABLED] ?: false,
+            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("MUSIC", "PODCASTS", "DOWNLOADS", "SETTINGS"),
+            geminiApiKey = prefs[PreferencesKeys.GEMINI_API_KEY],
+            geminiApiUsageCount = prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] ?: 0,
+            geminiApiUsageDate = prefs[PreferencesKeys.GEMINI_API_USAGE_DATE] ?: "",
             podcastAutoRefreshEnabled = prefs[PreferencesKeys.PODCAST_AUTO_REFRESH] ?: true,
             podcastAutoDownloadEnabled = prefs[PreferencesKeys.PODCAST_AUTO_DOWNLOAD] ?: false,
             hidePlayedPodcastEpisodes = prefs[PreferencesKeys.HIDE_PLAYED_PODCAST_EPISODES] ?: false,
@@ -235,13 +286,167 @@ class UserSettingsRepository(private val context: Context) {
             dislikedShortIds = feedback.dislikedIds,
             dislikedShortChannelCounts = feedback.dislikedChannelCounts,
             blockedShortChannelIds = feedback.blockedChannelIds + (prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()),
-            manualSeedChannels = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet()
+            manualSeedChannels = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet(),
+            musicGenres = if ((prefs[PreferencesKeys.MUSIC_GENRES] ?: emptySet()).isEmpty()) {
+                listOf(
+                    "Christian", "Gospel", "Classical", "Country", "Electronic", "Blues", "Decades", "Folk",
+                    "Hip-hop", "Indie and alternative", "J-pop", "K-pop", "Jazz", "Metal", "Pop", "R&B",
+                    "Reggae", "Rock", "Soundtracks & musicals"
+                )
+            } else {
+                (prefs[PreferencesKeys.MUSIC_GENRES] ?: emptySet()).toList()
+            },
+            likedSongIds = prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet(),
+            dislikedSongIds = prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet(),
+            lastPlayedSongIds = prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.toList() ?: emptyList(),
+            lastPlayedSongTitle = prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE],
+            lastPlayedSongArtist = prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST],
+            lastPlayedSongVideoId = prefs[PreferencesKeys.LAST_PLAYED_SONG_VIDEO_ID],
+            lastPlayedSongThumbnailUrl = prefs[PreferencesKeys.LAST_PLAYED_SONG_THUMBNAIL_URL],
+            lastPlayedSourceType = prefs[PreferencesKeys.LAST_PLAYED_SOURCE_TYPE] ?: "",
+            lastPlayedSourceId = prefs[PreferencesKeys.LAST_PLAYED_SOURCE_ID],
+            lastPlayedSongPosition = prefs[PreferencesKeys.LAST_PLAYED_SONG_POSITION] ?: -1,
+            continueListeningTracksJson = prefs[PreferencesKeys.CONTINUE_LISTENING_TRACKS] ?: "",
+            continueListeningSourceType = prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_TYPE] ?: "",
+            continueListeningSourceId = prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_ID] ?: "",
+            continueListeningSourceSize = prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_SIZE] ?: 0
         )
+    }
+
+    suspend fun updateMusicGenres(genres: List<String>) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.MUSIC_GENRES] = genres.toSet()
+        }
+    }
+
+    suspend fun toggleLikeSong(songId: String, liked: Boolean) {
+        if (songId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val likedSet = (prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet()).toMutableSet()
+            val dislikedSet = (prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet()).toMutableSet()
+            if (liked) {
+                likedSet.add(songId)
+                dislikedSet.remove(songId)
+            } else {
+                likedSet.remove(songId)
+            }
+            prefs[PreferencesKeys.LIKED_SONG_IDS] = likedSet
+            prefs[PreferencesKeys.DISLIKED_SONG_IDS] = dislikedSet
+        }
+    }
+
+    suspend fun toggleDislikeSong(songId: String, disliked: Boolean) {
+        if (songId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val likedSet = (prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet()).toMutableSet()
+            val dislikedSet = (prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet()).toMutableSet()
+            if (disliked) {
+                dislikedSet.add(songId)
+                likedSet.remove(songId)
+            } else {
+                dislikedSet.remove(songId)
+            }
+            prefs[PreferencesKeys.LIKED_SONG_IDS] = likedSet
+            prefs[PreferencesKeys.DISLIKED_SONG_IDS] = dislikedSet
+        }
+    }
+
+    suspend fun recordPlayedSong(songId: String) {
+        if (songId.isBlank()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = (prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS] ?: emptySet()).toMutableList()
+            existing.remove(songId)
+            existing.add(0, songId)
+            // Keep last 50
+            if (existing.size > 50) {
+                existing.subList(50, existing.size).clear()
+            }
+            prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS] = existing.toSet()
+        }
+    }
+
+    /**
+     * Records the last played song together with where it came from. Continue Listening uses
+     * this to put that song first and continue through the same playlist or genre.
+     */
+    suspend fun recordMusicPlayback(
+        title: String,
+        artist: String,
+        videoId: String,
+        thumbnailUrl: String?,
+        sourceType: String = "",
+        sourceId: String? = null,
+        position: Int = -1
+    ) {
+        if (title.isBlank()) return
+        recordPlayedSong(title)
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE] = title
+            prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST] = artist
+            prefs[PreferencesKeys.LAST_PLAYED_SONG_VIDEO_ID] = videoId
+            if (thumbnailUrl.isNullOrBlank()) {
+                prefs.remove(PreferencesKeys.LAST_PLAYED_SONG_THUMBNAIL_URL)
+            } else {
+                prefs[PreferencesKeys.LAST_PLAYED_SONG_THUMBNAIL_URL] = thumbnailUrl
+            }
+            // Only genre/playlist sources drive Continue Listening; don't overwrite with search/radio/etc.
+            val isContinueSource = (sourceType == "genre" || sourceType == "playlist") && !sourceId.isNullOrBlank()
+            if (isContinueSource) {
+                prefs[PreferencesKeys.LAST_PLAYED_SOURCE_TYPE] = sourceType
+                prefs[PreferencesKeys.LAST_PLAYED_SOURCE_ID] = sourceId
+                prefs[PreferencesKeys.LAST_PLAYED_SONG_POSITION] = position
+            }
+        }
+    }
+
+    suspend fun saveContinueListening(
+        tracksJson: String,
+        sourceType: String,
+        sourceId: String,
+        sourceSize: Int
+    ) {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs[PreferencesKeys.CONTINUE_LISTENING_TRACKS] = tracksJson
+            prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_TYPE] = sourceType
+            prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_ID] = sourceId
+            prefs[PreferencesKeys.CONTINUE_LISTENING_SOURCE_SIZE] = sourceSize
+        }
     }
 
     suspend fun updateEnabledTabs(tabs: Set<String>) {
         UserSettingsDataStore.getInstance(context).edit {
             it[PreferencesKeys.ENABLED_TABS] = tabs + "SETTINGS"
+        }
+    }
+
+    suspend fun updateGeminiApiKey(key: String) {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs[PreferencesKeys.GEMINI_API_KEY] = key.trim()
+        }
+    }
+
+    suspend fun incrementGeminiApiUsage() {
+        val today = java.text.SimpleDateFormat("yyyy-MM-dd", java.util.Locale.US).format(java.util.Date())
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val currentDate = prefs[PreferencesKeys.GEMINI_API_USAGE_DATE] ?: ""
+            if (currentDate == today) {
+                val currentCount = prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] ?: 0
+                prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] = currentCount + 1
+            } else {
+                prefs[PreferencesKeys.GEMINI_API_USAGE_DATE] = today
+                prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] = 1
+            }
+        }
+    }
+
+    /** Adds the new Music tab once for installs that saved tabs before it existed. */
+    suspend fun addMusicTabIfMissing() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            if (prefs[PreferencesKeys.MUSIC_TAB_ADDED] != true) {
+                prefs[PreferencesKeys.ENABLED_TABS] =
+                    (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + "MUSIC"
+                prefs[PreferencesKeys.MUSIC_TAB_ADDED] = true
+            }
         }
     }
 
@@ -300,6 +505,10 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updatePlayerGesturesEnabled(enabled: Boolean) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.PLAYER_GESTURES_ENABLED] = enabled }
+    }
+
+    suspend fun updateSpeedOverlayEnabled(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.SPEED_OVERLAY_ENABLED] = enabled }
     }
 
     suspend fun updatePreferredAudioLanguage(languageCode: String) {

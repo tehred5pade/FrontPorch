@@ -10,6 +10,7 @@ import io.tehred5pade.frontporch.data.innertube.CaptionTrack
 import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -78,6 +79,22 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
         .readTimeout(5, TimeUnit.MINUTES)
         .writeTimeout(60, TimeUnit.SECONDS)
         .build()
+    /**
+     * Short-lived API calls (YouTube search, thumbnails, Gemini) use their own client so a
+     * stalled request can never occupy the long-lived media/download connections below.
+     */
+    val apiHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 16
+            maxRequestsPerHost = 4
+        })
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(12, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+
     var cachedVisitorData: String? = null
 
     val downloadManager by lazy {
@@ -90,9 +107,15 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
-        if (isTvDevice()) {
-            runCatching {
+        runCatching { downloadManager.ensureNewPipeInitialized() }
+        // Clearing on every TV launch forces every poster/thumbnail back onto the network.
+        // Only drop the memory cache when the app version actually changed.
+        runCatching {
+            val prefs = getSharedPreferences("frontporch_app", MODE_PRIVATE)
+            val version = runCatching { packageManager.getPackageInfo(packageName, 0).versionName.orEmpty() }.getOrDefault("")
+            if (prefs.getString("image_cache_version", null) != version) {
                 SingletonImageLoader.get(this).memoryCache?.clear()
+                prefs.edit().putString("image_cache_version", version).apply()
             }
         }
 
@@ -222,33 +245,6 @@ suspend fun fetchVisitorData(okHttpClient: OkHttpClient): String? = withContext(
         val json = JSONObject(okHttpClient.newCall(req).execute().body?.string() ?: "")
         json.optJSONObject("responseContext")?.optString("visitorData")?.ifEmpty { null }
     }.getOrNull()
-}
-
-private fun isTrackLanguageMatch(trackNameOrId: String, preferredAudioLanguage: String): Boolean {
-    if (preferredAudioLanguage.isBlank() || preferredAudioLanguage.equals("auto", ignoreCase = true)) return true
-    val cleanPref = preferredAudioLanguage.lowercase().trim()
-    val cleanName = trackNameOrId.lowercase().trim()
-
-    val code = cleanName.split('-', '_', '.', ' ', '(').firstOrNull().orEmpty()
-    if (code == cleanPref) return true
-    if (cleanName.startsWith(cleanPref)) return true
-
-    val langNameMap = mapOf(
-        "en" to listOf("english"),
-        "es" to listOf("spanish", "español"),
-        "fr" to listOf("french", "français"),
-        "de" to listOf("german", "deutsch"),
-        "ja" to listOf("japanese", "日本語"),
-        "ko" to listOf("korean", "한국어"),
-        "pt" to listOf("portuguese", "português"),
-        "ru" to listOf("russian", "русский"),
-        "zh" to listOf("chinese", "中文"),
-        "hi" to listOf("hindi", "हिंदी"),
-        "it" to listOf("italian", "italiano")
-    )
-
-    val names = langNameMap[cleanPref] ?: listOf(cleanPref)
-    return names.any { cleanName.contains(it) }
 }
 
 /**
@@ -428,11 +424,15 @@ suspend fun resolveShortStream(
             }
         }
 
+        val preferSpecificAudio = !AudioLanguageMatcher.isAuto(preferredAudioLanguage)
+
         if (streamingData != null) {
+            var bestMuxedUrl: String? = null
             // 1. Prefer a muxed progressive format - one URL starts faster than a merged stream.
+            //    Muxed formats only carry the original audio, so skip them when the user asked
+            //    for a specific dub and let the adaptive pair below choose the right track.
             val formats = streamingData.optJSONArray("formats")
             if (formats != null) {
-                var bestMuxedUrl: String? = null
                 var bestMuxedHeight = 0
                 var bestMuxedFpsScore = -1
                 for (i in 0 until formats.length()) {
@@ -449,7 +449,7 @@ suspend fun resolveShortStream(
                         bestMuxedUrl = url
                     }
                 }
-                if (bestMuxedUrl != null) {
+                if (bestMuxedUrl != null && !preferSpecificAudio) {
                     return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle))
                 }
             }
@@ -463,12 +463,9 @@ suspend fun resolveShortStream(
                 var smallestVideoUrl: String? = null
                 var smallestVideoHeight = Int.MAX_VALUE
 
-                var bestMatchingAudioUrl: String? = null
-                var bestMatchingAudioBitrate = -1
-                var bestDefaultAudioUrl: String? = null
-                var bestDefaultAudioBitrate = -1
-                var bestFallbackAudioUrl: String? = null
-                var bestFallbackAudioBitrate = -1
+                var bestAudioUrl: String? = null
+                var bestAudioScore = -1
+                var bestAudioBitrate = -1
 
                 for (i in 0 until adaptive.length()) {
                     val item = adaptive.optJSONObject(i) ?: continue
@@ -493,35 +490,24 @@ suspend fun resolveShortStream(
                     } else if (mime.startsWith("audio/mp4") && mime.contains("mp4a")) {
                         val bitrate = item.optInt("bitrate", 0)
                         val audioTrack = item.optJSONObject("audioTrack")
-                        val trackId = audioTrack?.optString("id").orEmpty()
-                        val displayName = audioTrack?.optString("displayName").orEmpty()
-                        val isDefault = audioTrack?.optBoolean("audioIsDefault") ?: false
-
-                        val isMatch = isTrackLanguageMatch(
-                            trackNameOrId = if (trackId.isNotBlank()) trackId else displayName,
-                            preferredAudioLanguage = preferredAudioLanguage
+                        val isDefault = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false)
+                        val score = AudioLanguageMatcher.score(
+                            preferred = preferredAudioLanguage,
+                            trackId = audioTrack?.optString("id"),
+                            trackName = audioTrack?.optString("displayName"),
+                            isOriginalType = isDefault,
+                            isDefault = isDefault
                         )
 
-                        if (isMatch) {
-                            if (bitrate > bestMatchingAudioBitrate) {
-                                bestMatchingAudioBitrate = bitrate
-                                bestMatchingAudioUrl = url
-                            }
-                        }
-                        if (isDefault) {
-                            if (bitrate > bestDefaultAudioBitrate) {
-                                bestDefaultAudioBitrate = bitrate
-                                bestDefaultAudioUrl = url
-                            }
-                        }
-                        if (bitrate > bestFallbackAudioBitrate) {
-                            bestFallbackAudioBitrate = bitrate
-                            bestFallbackAudioUrl = url
+                        if (score > bestAudioScore ||
+                            (score == bestAudioScore && bitrate > bestAudioBitrate)
+                        ) {
+                            bestAudioScore = score
+                            bestAudioBitrate = bitrate
+                            bestAudioUrl = url
                         }
                     }
                 }
-
-                val bestAudioUrl = bestMatchingAudioUrl ?: bestDefaultAudioUrl ?: bestFallbackAudioUrl
 
                 // If nothing fits the cap, take the smallest available variant rather than dropping the Short.
                 val videoUrl = bestVideoUrl ?: smallestVideoUrl
@@ -535,6 +521,12 @@ suspend fun resolveShortStream(
             val hls = streamingData.optString("hlsManifestUrl")
             if (hls.isNotEmpty()) {
                 return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle))
+            }
+
+            // A specific dub was requested and no adaptive pair was available: a muxed
+            // stream still beats dropping playback, even though it carries original audio.
+            if (bestMuxedUrl != null) {
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle))
             }
         }
 

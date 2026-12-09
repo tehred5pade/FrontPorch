@@ -7,6 +7,8 @@ import android.net.Uri
 import android.os.Bundle
 import android.os.Environment
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
+import io.tehred5pade.frontporch.auto.CarVideoBridge
+import io.tehred5pade.frontporch.auto.CarVideoInfo
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.tvFocusHighlight
 import androidx.compose.ui.text.font.FontWeight
@@ -39,6 +41,7 @@ import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
@@ -48,6 +51,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
 import androidx.compose.material.icons.filled.Search
@@ -128,7 +132,10 @@ import io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository
 import io.tehred5pade.frontporch.data.podcast.PodcastUpdateScheduler
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
+import io.tehred5pade.frontporch.data.ai.GeminiRadioService
+import io.tehred5pade.frontporch.data.ai.RadioTrack
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
+import io.tehred5pade.frontporch.data.search.YouTubeSearchResult
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
 import io.tehred5pade.frontporch.data.video.VideoMetadataRepository
 import okhttp3.Request
@@ -151,11 +158,14 @@ import io.tehred5pade.frontporch.ui.player.DraggableVideoPlayerOverlay
 import io.tehred5pade.frontporch.ui.player.FloatingVideoWindow
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.PodcastPlayerOverlay
+import io.tehred5pade.frontporch.ui.player.fetchFastYtmAudioUrl
+import io.tehred5pade.frontporch.ui.player.SpeedLimitOverlay
 import io.tehred5pade.frontporch.ui.player.VideoDetailsAndCommentsSection
 import io.tehred5pade.frontporch.ui.player.VideoPlayerScreen
 import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionBar
 import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionState
 import io.tehred5pade.frontporch.ui.podcasts.PodcastScreen
+import io.tehred5pade.frontporch.ui.music.MusicScreen
 import io.tehred5pade.frontporch.ui.search.SearchScreen
 import io.tehred5pade.frontporch.ui.settings.SettingsScreen
 import io.tehred5pade.frontporch.ui.shorts.AudioShortsGridScreen
@@ -203,6 +213,7 @@ enum class AppTab(val label: String, val icon: ImageVector) {
     DOWNLOADS("Downloads", Icons.Default.Download),
     SHORTS("Shorts", Icons.Default.PlayArrow),
     SEARCH("Search", Icons.Default.Search),
+    MUSIC("Music", Icons.Default.MusicNote),
     PODCASTS("Podcasts", Icons.Default.Podcasts),
     SETTINGS("Settings", Icons.Default.Settings)
 }
@@ -276,6 +287,22 @@ class MainActivity : ComponentActivity() {
             val scope = rememberCoroutineScope()
 
             var activeVideo by remember { mutableStateOf<ActiveVideoMeta?>(null) }
+            // Songs played this session (and artist radio stations) form the music queue
+            // used by the player's Previous / Next buttons.
+            val musicQueueState = remember {
+                object {
+                    var queue by mutableStateOf<List<ActiveVideoMeta>>(emptyList())
+                    var index by mutableIntStateOf(-1)
+                    var pending by mutableStateOf<List<RadioTrack>>(emptyList())
+                    var resolvingNext by mutableStateOf(false) // Gemini suggestion fetch in flight
+                    var resolvingTrack by mutableStateOf(false) // resolving one pending track for playback
+                    var isAiRadio by mutableStateOf(false)
+                    var pendingSkipDelta by mutableStateOf<Int?>(null)
+                }
+            }
+            var maybePrefetchAiRadioRef by remember { mutableStateOf<() -> Unit>({}) }
+            var skipMusicTrackRef by remember { mutableStateOf<(Int) -> Unit>({}) }
+            var prefetchNextMusicTrackRef by remember { mutableStateOf<() -> Unit>({}) }
             var playbackMode by remember { mutableStateOf(PlaybackMode.NORMAL) }
             val queueController = remember { PlaybackQueueController() }
             var isPlayerMinimized by rememberSaveable { mutableStateOf(false) }
@@ -308,6 +335,7 @@ class MainActivity : ComponentActivity() {
             // index into this list, not an AppTab ordinal, so use these for any position lookups.
             val subscriptionsIndex = tabs.indexOf(AppTab.SUBSCRIPTIONS).coerceAtLeast(0)
             val trendingIndex = tabs.indexOf(AppTab.TRENDING).coerceAtLeast(0)
+            val musicIndex = tabs.indexOf(AppTab.MUSIC).coerceAtLeast(0)
             val podcastIndex = tabs.indexOf(AppTab.PODCASTS).coerceAtLeast(0)
             val downloadsIndex = tabs.indexOf(AppTab.DOWNLOADS).coerceAtLeast(0)
             val searchIndex = tabs.indexOf(AppTab.SEARCH).coerceAtLeast(0)
@@ -347,9 +375,10 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(downloadSettingsStore.getSortNewestFirst())
             }
 
-            // Existing installs saved their tab set before Podcasts existed.
+            // Existing installs saved their tab set before Podcasts and Music existed.
             LaunchedEffect(Unit) {
                 settingsRepository.addPodcastTabIfMissing()
+                settingsRepository.addMusicTabIfMissing()
             }
 
             // Auto-restore backup from Download/frontporch_full_backup.json if database is currently empty
@@ -557,6 +586,7 @@ class MainActivity : ComponentActivity() {
                     @Suppress("UNCHECKED_CAST")
                     override fun <T : ViewModel> create(modelClass: Class<T>): T {
                         return FeedViewModel(
+                            context = applicationContext,
                             subscriptionDao = subscriptionDao,
                             feedService = feedService,
                             feedDao = cachedFeedDao,
@@ -599,6 +629,522 @@ class MainActivity : ComponentActivity() {
                 isPlayerMinimized = false
                 playerCollapseProgress = 0f
                 isOfflineVideoPlaying = false
+            }
+
+            // Keep the Car App Library surface screen in sync with whatever is playing here.
+            // The head unit cannot read the online ExoPlayer through PlaybackSessionHolder, so
+            // this bridge is the single source of truth for car-side video.
+            LaunchedEffect(activeVideo) {
+                // Only real video goes to the head unit; music and podcast playback is already
+                // handled by the media session, so publishing them here would double-play.
+                CarVideoBridge.publish(
+                    context.applicationContext,
+                    activeVideo?.takeIf { !it.isPodcast }?.let { video ->
+                        CarVideoInfo(
+                            videoId = video.videoId,
+                            title = video.title,
+                            channelName = video.channelName,
+                            startAtMs = video.startAtMs,
+                            isPodcast = false,
+                            localVideoPath = video.localVideoPath,
+                            mediaUrl = video.mediaUrl,
+                            description = video.description
+                        )
+                    }
+                )
+            }
+
+            // The car player asks the phone to pause before it starts its own stream.
+            DisposableEffect(Unit) {
+                val pausePhone: () -> Unit = {
+                    PlaybackSessionHolder.setPlaying(false)
+                    PlaybackSessionHolder.onPauseForExternalPlayback?.invoke()
+                }
+                CarVideoBridge.onPausePhonePlayback = pausePhone
+                onDispose {
+                    if (CarVideoBridge.onPausePhonePlayback === pausePhone) {
+                        CarVideoBridge.onPausePhonePlayback = null
+                    }
+                }
+            }
+
+            suspend fun resolveYtmAudioStream(videoId: String, preferredAudioLanguage: String): String? = withContext(Dispatchers.IO) {
+                runCatching {
+                    val watchUrl = "https://music.youtube.com/watch?v=$videoId"
+                    val streamInfo = org.schabi.newpipe.extractor.stream.StreamInfo.getInfo(org.schabi.newpipe.extractor.ServiceList.YouTube, watchUrl)
+                    val audioStream = streamInfo.audioStreams
+                        .filter { !it.content.isNullOrBlank() }
+                        .sortedWith(
+                            compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
+                                io.tehred5pade.frontporch.player.AudioLanguageMatcher.score(
+                                    preferred = preferredAudioLanguage,
+                                    trackId = it.audioTrackId,
+                                    trackName = it.audioTrackName,
+                                    locale = it.audioLocale,
+                                    isOriginalType = it.audioTrackType ==
+                                        org.schabi.newpipe.extractor.stream.AudioTrackType.ORIGINAL
+                                )
+                            }.thenByDescending {
+                                it.format == org.schabi.newpipe.extractor.MediaFormat.M4A ||
+                                    it.format == org.schabi.newpipe.extractor.MediaFormat.WEBMA_OPUS
+                            }.thenByDescending { it.averageBitrate }
+                        )
+                        .firstOrNull()
+                    audioStream?.content
+                }.getOrNull()
+            }
+
+            fun playMusicMeta(meta: ActiveVideoMeta) {
+                activeVideo = meta
+                playbackMode = PlaybackMode.NORMAL
+                isOfflineVideoPlaying = false
+            }
+
+            fun openMusicSong(videoId: String, title: String, artist: String, thumbnailUrl: String?) {
+                if (videoId.isBlank()) return
+
+                val cachedMediaUrl = musicQueueState.queue.firstOrNull { it.videoId == videoId }?.mediaUrl
+                val meta = ActiveVideoMeta(
+                    videoId = videoId,
+                    title = title,
+                    channelName = artist,
+                    isPodcast = true,
+                    artworkUrl = thumbnailUrl,
+                    mediaUrl = cachedMediaUrl
+                )
+
+                musicQueueState.queue = if (musicQueueState.queue.any { it.videoId == videoId }) {
+                    musicQueueState.queue.map { if (it.videoId == videoId) it.copy(mediaUrl = cachedMediaUrl ?: it.mediaUrl) else it }
+                } else {
+                    musicQueueState.queue + meta
+                }
+                musicQueueState.index = musicQueueState.queue.indexOfFirst { it.videoId == videoId }
+
+                // Start player UI immediately; PodcastPlayerOverlay resolves the stream when
+                // mediaUrl is null (fast YT music URL first), avoiding an extra blocking hop.
+                playMusicMeta(meta)
+                maybePrefetchAiRadioRef()
+                prefetchNextMusicTrackRef()
+            }
+
+            suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
+                val knownId = track.videoId?.takeIf { it.isNotBlank() }
+                if (knownId != null) {
+                    return ActiveVideoMeta(
+                        videoId = knownId,
+                        title = track.title,
+                        channelName = track.artist,
+                        isPodcast = true,
+                        artworkUrl = track.thumbnailUrl,
+                        mediaUrl = null
+                    )
+                }
+                val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
+                val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull() ?: return null
+                return ActiveVideoMeta(
+                    videoId = video.id,
+                    title = track.title,
+                    channelName = track.artist,
+                    isPodcast = true,
+                    artworkUrl = video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
+                    mediaUrl = null
+                )
+            }
+
+            // Fetches AI suggestions and stores them as unresolved pending tracks.
+            // Actual YouTube search/stream resolution happens on-demand for the next track only.
+            suspend fun refillAiRadioQueue(targetCount: Int = 20): Int {
+                val apiKey = userSettings.geminiApiKey.orEmpty().trim()
+                if (apiKey.isBlank()) {
+                    withContext(Dispatchers.Main) {
+                        Toast.makeText(context, "Add a Gemini API key in Settings for AI radio", Toast.LENGTH_SHORT).show()
+                    }
+                    return 0
+                }
+
+                val existingTitles = (musicQueueState.queue.map { "${it.title} ${it.channelName}".trim().lowercase() } +
+                    musicQueueState.pending.map { "${it.title} ${it.artist}".trim().lowercase() }).toMutableSet()
+
+                val recent = (userSettings.lastPlayedSongIds +
+                    musicQueueState.queue.map { "${it.title} ${it.channelName}".trim() } +
+                    musicQueueState.pending.map { "${it.title} ${it.artist}".trim() }).toSet()
+
+                val result = GeminiRadioService.generateRadioStation(
+                    okHttpClient = app.okHttpClient,
+                    apiKey = apiKey,
+                    likedSongs = userSettings.likedSongIds,
+                    dislikedSongs = userSettings.dislikedSongIds,
+                    recentSongs = recent,
+                    count = targetCount
+                )
+
+                val fresh = result.getOrNull().orEmpty()
+                    .filterNot { t ->
+                        val key = "${t.title} ${t.artist}".trim().lowercase()
+                        userSettings.dislikedSongIds.contains(t.title) ||
+                            userSettings.dislikedSongIds.contains("${t.title} ${t.artist}".trim()) ||
+                            !existingTitles.add(key)
+                    }
+
+                if (result.isSuccess && fresh.isNotEmpty()) {
+                    settingsRepository.incrementGeminiApiUsage()
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.pending = musicQueueState.pending + fresh
+                    }
+                    return fresh.size
+                }
+
+                if (result.isFailure) {
+                    val msg = result.exceptionOrNull()?.message ?: "AI radio failed"
+                    withContext(Dispatchers.Main) { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
+                }
+                return 0
+            }
+
+            // Resolves the next pending suggestion into the playable queue (one track).
+            suspend fun resolveNextPendingTrack(): ActiveVideoMeta? {
+                while (musicQueueState.pending.isNotEmpty()) {
+                    val next = musicQueueState.pending.first()
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.pending = musicQueueState.pending.drop(1)
+                    }
+                    val meta = resolveRadioTrack(next) ?: continue
+                    val existingIds = musicQueueState.queue.map { it.videoId }.toHashSet()
+                    if (!existingIds.add(meta.videoId)) continue
+                    withContext(Dispatchers.Main) {
+                        val ids = musicQueueState.queue.map { it.videoId }.toHashSet()
+                        if (ids.add(meta.videoId)) {
+                            musicQueueState.queue = musicQueueState.queue + meta
+                        }
+                    }
+                    return meta
+                }
+                return null
+            }
+
+            fun prefetchNextMusicTrack() {
+                val currentIndex = when {
+                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                    else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: -1
+                }
+                val next = musicQueueState.queue.getOrNull(currentIndex + 1) ?: return
+                if (!next.mediaUrl.isNullOrBlank() || next.videoId.isBlank()) return
+                val videoId = next.videoId
+                scope.launch(Dispatchers.IO) {
+                    val url = fetchFastYtmAudioUrl(app.okHttpClient, videoId, userSettings.preferredAudioLanguage)?.first
+                        ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage)
+                    if (!url.isNullOrBlank()) {
+                        withContext(Dispatchers.Main) {
+                            musicQueueState.queue = musicQueueState.queue.map {
+                                if (it.videoId == videoId && it.mediaUrl.isNullOrBlank()) it.copy(mediaUrl = url) else it
+                            }
+                            if (activeVideo?.videoId == videoId && activeVideo?.mediaUrl.isNullOrBlank()) {
+                                activeVideo = activeVideo?.copy(mediaUrl = url)
+                            }
+                        }
+                    }
+                }
+            }
+            prefetchNextMusicTrackRef = { prefetchNextMusicTrack() }
+
+            // Ensure the next track is resolved into the queue (from pending suggestions) and prefetched.
+            fun ensureNextTrackReady() {
+                if (!musicQueueState.isAiRadio) return
+                val currentIndex = when {
+                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                    else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: 0
+                }
+                val hasNextResolved = currentIndex + 1 in musicQueueState.queue.indices
+
+                // Refill Gemini suggestions in background when pending is getting low.
+                if (!musicQueueState.resolvingNext && musicQueueState.pending.size <= 2) {
+                    musicQueueState.resolvingNext = true
+                    scope.launch(Dispatchers.IO) {
+                        try {
+                            refillAiRadioQueue(targetCount = 20)
+                        } finally {
+                            withContext(Dispatchers.Main) {
+                                musicQueueState.resolvingNext = false
+                                ensureNextTrackReady() // may resolve a pending track now that we have suggestions
+                                val pending = musicQueueState.pendingSkipDelta
+                                if (pending != null && !musicQueueState.resolvingTrack) {
+                                    musicQueueState.pendingSkipDelta = null
+                                    skipMusicTrackRef(pending)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (hasNextResolved) {
+                    prefetchNextMusicTrack()
+                    return
+                }
+
+                // Resolve exactly one pending suggestion into the queue so Next is instant.
+                if (musicQueueState.resolvingTrack || musicQueueState.pending.isEmpty()) return
+                musicQueueState.resolvingTrack = true
+                scope.launch(Dispatchers.IO) {
+                    try {
+                        resolveNextPendingTrack()
+                    } finally {
+                        withContext(Dispatchers.Main) {
+                            musicQueueState.resolvingTrack = false
+                            prefetchNextMusicTrack()
+                            val pending = musicQueueState.pendingSkipDelta
+                            if (pending != null) {
+                                musicQueueState.pendingSkipDelta = null
+                                skipMusicTrackRef(pending)
+                            } else {
+                                // Keep one more resolved ahead if possible.
+                                val idx = when {
+                                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                                    else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: 0
+                                }
+                                if (idx + 1 !in musicQueueState.queue.indices && musicQueueState.pending.isNotEmpty()) {
+                                    ensureNextTrackReady()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            fun maybePrefetchAiRadio() {
+                if (!musicQueueState.isAiRadio) return
+                ensureNextTrackReady()
+            }
+            maybePrefetchAiRadioRef = { maybePrefetchAiRadio() }
+
+            fun skipMusicTrack(delta: Int) {
+                if (musicQueueState.queue.isEmpty() && musicQueueState.pending.isEmpty() && !musicQueueState.resolvingTrack && !musicQueueState.resolvingNext) {
+                    Toast.makeText(context, "No tracks in queue", Toast.LENGTH_SHORT).show()
+                    return
+                }
+
+                val currentIndex = when {
+                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                    else -> {
+                        val activeId = activeVideo?.videoId
+                        val byId = if (!activeId.isNullOrBlank()) musicQueueState.queue.indexOfFirst { it.videoId == activeId } else -1
+                        if (byId >= 0) byId else 0
+                    }
+                }
+                val target = currentIndex + delta
+
+                // Move within the already-resolved queue (no wrap for AI radio).
+                if (target in musicQueueState.queue.indices) {
+                    val meta = musicQueueState.queue[target]
+                    musicQueueState.index = target
+                    openMusicSong(meta.videoId, meta.title, meta.channelName, meta.artworkUrl)
+                    if (delta > 0) maybePrefetchAiRadio()
+                    return
+                }
+
+                // Before first track: nothing to do.
+                if (target < 0) {
+                    Toast.makeText(context, "Start of queue", Toast.LENGTH_SHORT).show()
+                    return
+                }
+
+                // Past end.
+                if (!musicQueueState.isAiRadio) {
+                    Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
+                    return
+                }
+
+                // If a pending suggestion exists, resolve it on-demand (one track only) for fast skip.
+                if (musicQueueState.pending.isNotEmpty()) {
+                    if (musicQueueState.resolvingTrack) {
+                        musicQueueState.pendingSkipDelta = delta
+                        return
+                    }
+                    musicQueueState.resolvingTrack = true
+                    scope.launch(Dispatchers.IO) {
+                        val meta = try {
+                            resolveNextPendingTrack()
+                        } finally {
+                            withContext(Dispatchers.Main) { musicQueueState.resolvingTrack = false }
+                        }
+                        withContext(Dispatchers.Main) {
+                            val nextMeta = meta ?: musicQueueState.queue.getOrNull(currentIndex + 1)
+                            if (nextMeta != null) {
+                                val nextIndex = musicQueueState.queue.indexOfFirst { it.videoId == nextMeta.videoId }
+                                    .takeIf { it >= 0 } ?: (currentIndex + 1).coerceAtMost(musicQueueState.queue.lastIndex)
+                                if (nextIndex in musicQueueState.queue.indices) {
+                                    musicQueueState.index = nextIndex
+                                    openMusicSong(
+                                        musicQueueState.queue[nextIndex].videoId,
+                                        musicQueueState.queue[nextIndex].title,
+                                        musicQueueState.queue[nextIndex].channelName,
+                                        musicQueueState.queue[nextIndex].artworkUrl
+                                    )
+                                    musicQueueState.pendingSkipDelta = null
+                                    ensureNextTrackReady()
+                                    return@withContext
+                                }
+                            }
+                            if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext) {
+                                musicQueueState.pendingSkipDelta = null
+                                Toast.makeText(context, "No more radio tracks found", Toast.LENGTH_SHORT).show()
+                            } else {
+                                // Suggestions may still be loading; retry when ready.
+                                musicQueueState.pendingSkipDelta = delta
+                                ensureNextTrackReady()
+                            }
+                        }
+                    }
+                    return
+                }
+
+                // No pending suggestions: fetch suggestions then auto-skip when ready.
+                if (musicQueueState.resolvingNext) {
+                    musicQueueState.pendingSkipDelta = delta
+                    return
+                }
+                musicQueueState.pendingSkipDelta = delta
+                musicQueueState.resolvingNext = true
+                scope.launch(Dispatchers.IO) {
+                    val added = try {
+                        refillAiRadioQueue(targetCount = 20)
+                    } finally {
+                        withContext(Dispatchers.Main) { musicQueueState.resolvingNext = false }
+                    }
+                    withContext(Dispatchers.Main) {
+                        if (added <= 0 && musicQueueState.pending.isEmpty() && currentIndex + 1 !in musicQueueState.queue.indices) {
+                            musicQueueState.pendingSkipDelta = null
+                            Toast.makeText(context, "No more radio tracks found", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val pending = musicQueueState.pendingSkipDelta
+                            if (pending != null) {
+                                musicQueueState.pendingSkipDelta = null
+                                skipMusicTrackRef(pending)
+                            } else {
+                                ensureNextTrackReady()
+                            }
+                        }
+                    }
+                }
+            }
+            skipMusicTrackRef = { delta -> skipMusicTrack(delta) }
+
+            // Normal music queue (playlist/genre/continue listening) - no Gemini refill.
+            fun playNormalMusicQueue(tracks: List<RadioTrack>, startIndex: Int = 0) {
+                if (tracks.isEmpty()) return
+                scope.launch(Dispatchers.IO) {
+                    val resolved = tracks.mapIndexedNotNull { index, track ->
+                        val meta = resolveRadioTrack(track) ?: return@mapIndexedNotNull null
+                        index to meta
+                    }
+                    if (resolved.isEmpty()) return@launch
+                    val metas = resolved.map { it.second }
+                    val originalStart = startIndex.coerceIn(0, tracks.lastIndex)
+                    val mappedStart = resolved.indexOfFirst { it.first >= originalStart }.takeIf { it >= 0 } ?: 0
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.queue = metas
+                        musicQueueState.index = mappedStart
+                        musicQueueState.isAiRadio = false
+                        musicQueueState.pending = emptyList()
+                        musicQueueState.pendingSkipDelta = null
+                        musicQueueState.resolvingNext = false
+                        musicQueueState.resolvingTrack = false
+                        val meta = metas[mappedStart]
+                        openMusicSong(meta.videoId, meta.title, meta.channelName, meta.artworkUrl)
+                        prefetchNextMusicTrackRef()
+                    }
+                }
+            }
+
+            // AI Radio: play 1 song now, then fetch Gemini suggestions in background.
+            // Suggestions are unresolved (fast); we resolve only the next track on demand.
+            fun playMusicRadioQueue(tracks: List<RadioTrack>) {
+                if (tracks.isEmpty()) return
+                scope.launch(Dispatchers.IO) {
+                    val first = tracks.firstNotNullOfOrNull { resolveRadioTrack(it) }
+                    if (first == null) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Couldn't start radio station", Toast.LENGTH_SHORT).show()
+                        }
+                        return@launch
+                    }
+
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.queue = listOf(first)
+                        musicQueueState.index = 0
+                        musicQueueState.isAiRadio = true
+                        musicQueueState.pending = emptyList()
+                        musicQueueState.pendingSkipDelta = null
+                        musicQueueState.resolvingTrack = false
+                        musicQueueState.resolvingNext = true
+                        openMusicSong(first.videoId, first.title, first.channelName, first.artworkUrl)
+                    }
+
+                    // Background: get Gemini suggestions (1 request), then resolve only next track.
+                    try {
+                        refillAiRadioQueue(targetCount = 20)
+                    } finally {
+                        withContext(Dispatchers.Main) {
+                            musicQueueState.resolvingNext = false
+                        }
+                    }
+                    // Resolve one next track so "Next" is instant, then prefetch its URL.
+                    val nextMeta = withContext(Dispatchers.Main) {
+                        val hasNext = 1 in musicQueueState.queue.indices
+                        if (hasNext) null else musicQueueState.pending.firstOrNull()
+                    }
+                    if (nextMeta != null) {
+                        withContext(Dispatchers.Main) { musicQueueState.resolvingTrack = true }
+                        try {
+                            resolveNextPendingTrack()
+                        } finally {
+                            withContext(Dispatchers.Main) { musicQueueState.resolvingTrack = false }
+                        }
+                    }
+                    withContext(Dispatchers.Main) {
+                        prefetchNextMusicTrackRef()
+                        val pendingSkip = musicQueueState.pendingSkipDelta
+                        if (pendingSkip != null) {
+                            musicQueueState.pendingSkipDelta = null
+                            skipMusicTrackRef(pendingSkip)
+                        }
+                    }
+                }
+            }
+
+            // The radio button next to the artist starts a station built around that artist.
+            fun startArtistRadio(artist: String) {
+                val apiKey = userSettings.geminiApiKey
+                if (artist.isBlank() || apiKey.isNullOrBlank()) return
+                scope.launch(Dispatchers.IO) {
+                    val result = GeminiRadioService.generateRadioStation(
+                        okHttpClient = app.okHttpClient,
+                        apiKey = apiKey,
+                        likedSongs = setOf(artist),
+                        dislikedSongs = userSettings.dislikedSongIds
+                    )
+                    result.onSuccess { tracks ->
+                        val metas = tracks.take(10).mapNotNull { track: RadioTrack ->
+                            val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
+                            val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull()
+                                ?: return@mapNotNull null
+                            ActiveVideoMeta(
+                                videoId = video.id,
+                                title = track.title,
+                                channelName = track.artist,
+                                isPodcast = true,
+                                artworkUrl = video.thumbnailUrl.ifBlank { track.thumbnailUrl },
+                                mediaUrl = null
+                            )
+                        }
+                        if (metas.isNotEmpty()) {
+                            settingsRepository.incrementGeminiApiUsage()
+                            withContext(Dispatchers.Main) {
+                                musicQueueState.queue = metas
+                                openMusicSong(metas[0].videoId, metas[0].title, metas[0].channelName, metas[0].artworkUrl)
+                            }
+                        }
+                    }
+                }
             }
 
             // External YouTube links open the same player used by in-app items, with any
@@ -719,11 +1265,15 @@ class MainActivity : ComponentActivity() {
                 val isShortsSection = currentRoute == "tabs" &&
                     tabs.getOrNull(pagerState.currentPage) == AppTab.SHORTS
 
-                // Lock screen orientation to PORTRAIT when on the Shorts tab
+                // Lock screen orientation to PORTRAIT when on the Shorts tab. Car displays
+                // have a fixed orientation and often don't expose a portrait screen, so only
+                // request portrait when the device actually supports it.
                 DisposableEffect(isShortsSection) {
                     val activity = (ctx as? Activity)
                     if (activity != null) {
-                        if (isShortsSection) {
+                        val supportsPortrait = ctx.packageManager
+                            .hasSystemFeature(android.content.pm.PackageManager.FEATURE_SCREEN_PORTRAIT)
+                        if (isShortsSection && supportsPortrait) {
                             activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
                         } else {
                             activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
@@ -786,13 +1336,13 @@ class MainActivity : ComponentActivity() {
                 ) {
                     val screenWidth = maxWidth
                     val podcastLandscapePlaying = isLandscape && activeVideo?.isPodcast == true
-                    val landscapePlayerWidth = screenWidth * 0.35f
+                    val landscapePlayerWidth = screenWidth * 0.5f
                     val railStartClearance = when {
                         isLandscape && isTvByConfig -> measuredTabBarDp
                         else -> 0.dp
                     }
                     val railEndClearance = when {
-                        podcastLandscapePlaying -> landscapePlayerWidth + measuredTabBarDp + 12.dp
+                        podcastLandscapePlaying -> landscapePlayerWidth + 8.dp
                         isLandscape && !isTvByConfig -> measuredTabBarDp
                         else -> 0.dp
                     }
@@ -898,6 +1448,26 @@ class MainActivity : ComponentActivity() {
                                                 startContentPadding = railStartClearance,
                                                 endContentPadding = railEndClearance,
                                                 reloadTick = tabReloadTicks[trendingIndex]
+                                            )
+
+                                            AppTab.MUSIC -> MusicScreen(
+                                                userSettings = userSettings,
+                                                settingsRepository = settingsRepository,
+                                                okHttpClient = app.okHttpClient,
+                                                searchRepo = searchRepo,
+                                                playlistStore = playlistStore,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
+                                                topContentPadding = feedTopClearance,
+                                                bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = railStartClearance,
+                                                endContentPadding = railEndClearance,
+                                                reloadTick = tabReloadTicks[musicIndex],
+                                                onPlaySong = { title, artist, videoId, thumbnailUrl ->
+                                                    openMusicSong(videoId, title, artist, thumbnailUrl)
+                                                },
+                                                onPlayQueue = { tracks -> playMusicRadioQueue(tracks) },
+                                                onPlayNormalQueue = { tracks, startIndex -> playNormalMusicQueue(tracks, startIndex) }
                                             )
 
                                             AppTab.PODCASTS -> {
@@ -1145,6 +1715,9 @@ class MainActivity : ComponentActivity() {
                                                 backgroundTheme = backgroundTheme,
                                                 highlightColor = highlightColor,
                                                 progressBarTheme = progressBarTheme,
+                                                onGeminiApiKeyChanged = { key ->
+                                                    scope.launch { settingsRepository.updateGeminiApiKey(key) }
+                                                },
                                                 onBackgroundThemeSelected = { theme ->
                                                     themePrefs.setBackgroundTheme(theme)
                                                     backgroundTheme = theme
@@ -1193,6 +1766,9 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onPlayerGesturesChanged = { enabled ->
                                                     scope.launch { settingsRepository.updatePlayerGesturesEnabled(enabled) }
+                                                },
+                                                onSpeedOverlayChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updateSpeedOverlayEnabled(enabled) }
                                                 },
                                                 onEnabledTabsChanged = { enabledTabs ->
                                                     scope.launch { settingsRepository.updateEnabledTabs(enabledTabs) }
@@ -1680,6 +2256,8 @@ class MainActivity : ComponentActivity() {
                                     glassStyle = sharedGlassStyle,
                                     watchProgressRepository = watchProgressRepository,
                                     startAtMs = video.startAtMs,
+                                    okHttpClient = app.okHttpClient,
+                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                     onMinimizedChange = { isPlayerMinimized = it },
                                     onCollapseProgressChange = { playerCollapseProgress = it },
                                     onExitPlayback = { pos, dur ->
@@ -1690,7 +2268,33 @@ class MainActivity : ComponentActivity() {
                                             }
                                         }
                                     },
-                                    onClosePlayer = { stopPlayback() }
+                                    onClosePlayer = { stopPlayback() },
+                                    isLiked = userSettings.likedSongIds.contains(video.title),
+                                    isDisliked = userSettings.dislikedSongIds.contains(video.title),
+                                    onLikeChanged = { liked ->
+                                        scope.launch {
+                                            settingsRepository.toggleLikeSong(video.title, liked)
+                                        }
+                                    },
+                                    onDislikeChanged = { disliked ->
+                                        scope.launch {
+                                            settingsRepository.toggleDislikeSong(video.title, disliked)
+                                            if (disliked) {
+                                                skipMusicTrack(1)
+                                            }
+                                        }
+                                    },
+                                    onPreviousTrack = { skipMusicTrack(-1) },
+                                    onNextTrack = { skipMusicTrack(1) },
+                                    onPlaybackEnded = {
+                                        val idx = when {
+                                            musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                                            else -> musicQueueState.queue.indexOfFirst { it.videoId == video?.videoId }
+                                        }
+                                        val hasNext = idx + 1 in musicQueueState.queue.indices
+                                        if (hasNext || musicQueueState.isAiRadio) skipMusicTrack(1)
+                                    },
+                                    onStartRadio = { artist -> startArtistRadio(artist) }
                                 )
                             } else {
                                 val metadataRepo = remember { VideoMetadataRepository(app.okHttpClient) }
@@ -1804,6 +2408,23 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                }
+
+                // Speed / speed-limit readout over any playing surface (video, music,
+                // podcast, floating window, Shorts). Non-interactive so it never steals
+                // touches from the player controls underneath.
+                val showSpeedOverlay = userSettings.speedOverlayEnabled &&
+                    (hasVisiblePlayer || hasOfflineFullscreenPlayer || isShortsSection)
+                if (showSpeedOverlay) {
+                    SpeedLimitOverlay(
+                        visible = true,
+                        okHttpClient = app.okHttpClient,
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .statusBarsPadding()
+                            .padding(top = 8.dp, end = 12.dp)
+                            .zIndex(12f)
+                    )
                 }
                 }
 

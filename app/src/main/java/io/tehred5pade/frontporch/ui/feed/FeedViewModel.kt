@@ -32,6 +32,7 @@ import kotlinx.coroutines.withTimeoutOrNull
  * [SubscriptionFeedService.refreshSubscriptionsFast] merges fresh uploads behind it.
  */
 class FeedViewModel(
+    private val context: android.content.Context,
     private val subscriptionDao: SubscriptionDao,
     private val feedService: SubscriptionFeedService,
     private val feedDao: CachedFeedVideoDao,
@@ -85,6 +86,15 @@ class FeedViewModel(
     private var isEndReached = false
 
     init {
+        // Warm the thumbnail disk cache while the feed list is still being composed so the
+        // first visible rows paint from disk instead of waiting on the network.
+        viewModelScope.launch {
+            videos.distinctUntilChangedBy { list -> list.map { it.videoId } }.collect { items ->
+                val urls = items.take(12).map { it.thumbnailUrl }.filter { it.isNotBlank() }
+                if (urls.isNotEmpty()) ThumbnailDiskCache.prefetch(context, urls)
+            }
+        }
+
         var isFirstEmission = true
         var previousChannelIds = emptySet<String>()
 

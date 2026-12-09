@@ -53,6 +53,12 @@ object PlaybackSessionHolder {
     var onSeekToMs: ((Long) -> Unit)? = null
     var onRequestAudioFocus: (() -> Unit)? = null
 
+    /**
+     * Registered by the in-app video player for the online ExoPlayer path, which is not
+     * attached to this holder. Used when car playback starts so the phone goes quiet.
+     */
+    var onPauseForExternalPlayback: (() -> Unit)? = null
+
     fun attachWebPlayer(
         context: Context,
         webView: BackgroundWebView,

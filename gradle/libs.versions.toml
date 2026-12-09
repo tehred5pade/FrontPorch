@@ -12,6 +12,8 @@ kotlin = "2.2.10"
 composeBom = "2026.02.01"
 media = "1.8.0"
 media3 = "1.11.1"
+carApp = "1.7.0"
+guava = "33.3.1-android"
 ktor = "3.1.0"
 media3ExoplayerHls = "1.11.1"
 room = "2.7.0"
@@ -19,6 +21,7 @@ datastore = "1.1.4"
 coil = "3.1.0"
 navigation = "2.9.0"
 newpipeExtractor = "v0.27.1"
+playServicesLocation = "21.3.0"
 ksp = "2.3.6"
 
 [libraries]
@@ -53,6 +56,11 @@ androidx-media3-datasource-okhttp = { group = "androidx.media3", name = "media3-
 androidx-media3-muxer = { group = "androidx.media3", name = "media3-muxer", version.ref = "media3" }
 androidx-media3-ui = { group = "androidx.media3", name = "media3-ui", version.ref = "media3" }
 androidx-media3-session = { group = "androidx.media3", name = "media3-session", version.ref = "media3" }
+
+# Android Auto / Car App
+androidx-car-app = { group = "androidx.car.app", name = "app", version.ref = "carApp" }
+play-services-location = { group = "com.google.android.gms", name = "play-services-location", version.ref = "playServicesLocation" }
+guava = { group = "com.google.guava", name = "guava", version.ref = "guava" }
 
 # Ktor Networking
 ktor-client-okhttp = { group = "io.ktor", name = "ktor-client-okhttp", version.ref = "ktor" }

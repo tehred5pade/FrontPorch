@@ -42,6 +42,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -53,11 +54,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onGloballyPositioned
@@ -65,6 +69,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.dp
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
+import io.tehred5pade.frontporch.util.isTvDevice
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.abs
@@ -105,6 +110,7 @@ fun PlayerGestureOverlay(
     onSeekRelative: (deltaMs: Long) -> Unit,
     onSeekToMs: ((Long) -> Unit)? = null,
     onSingleTap: () -> Unit,
+    onShowControls: (() -> Unit)? = null,
     onPullDown: ((dragAmountY: Float) -> Unit)? = null,
     onPullDownEnd: ((velocityY: Float) -> Unit)? = null,
     onScrubStart: (() -> Unit)? = null,
@@ -131,6 +137,7 @@ fun PlayerGestureOverlay(
     val latestOnSeekRelative by rememberUpdatedState(onSeekRelative)
     val latestOnSeekToMs by rememberUpdatedState(onSeekToMs)
     val latestOnSingleTap by rememberUpdatedState(onSingleTap)
+    val latestOnShowControls by rememberUpdatedState(onShowControls)
     val latestOnPullDown by rememberUpdatedState(onPullDown)
     val latestOnPullDownEnd by rememberUpdatedState(onPullDownEnd)
     val latestOnScrubStart by rememberUpdatedState(onScrubStart)
@@ -189,6 +196,16 @@ fun PlayerGestureOverlay(
     var lastTapTime by remember { mutableLongStateOf(0L) }
     var lastTapPosition by remember { mutableStateOf(Offset.Zero) }
 
+    val gestureFocusRequester = remember { FocusRequester() }
+    val isTv = remember(context) { context.isTvDevice() }
+
+    LaunchedEffect(isControlsVisible, isTv) {
+        if (!isControlsVisible && isTv) {
+            delay(120L)
+            runCatching { gestureFocusRequester.requestFocus() }
+        }
+    }
+
     Box(modifier = modifier.fillMaxSize()) {
         // 1. Underlying video surface. It must sit below the gesture detector so that
         // taps the native player surface (WebView/PlayerView) would consume still
@@ -200,47 +217,64 @@ fun PlayerGestureOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .onGloballyPositioned { gestureCoords.value = it }
+                .focusRequester(gestureFocusRequester)
                 .focusable()
-                .onKeyEvent { keyEvent ->
+                .onPreviewKeyEvent { keyEvent ->
                     if (keyEvent.type == KeyEventType.KeyDown) {
-                        when (keyEvent.nativeKeyEvent.keyCode) {
-                            KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                                latestOnSeekRelative(-10_000L)
-                                showIndicator(IndicatorType.REWIND, autoDismissMs = 800L)
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_RIGHT, KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                                latestOnSeekRelative(10_000L)
-                                showIndicator(IndicatorType.FAST_FORWARD, autoDismissMs = 800L)
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                                if (isControlsVisible) {
-                                    latestOnTogglePlayPause()
-                                } else {
-                                    latestOnSingleTap()
-                                }
-                                true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                                latestOnTogglePlayPause()
-                                true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PLAY -> {
-                                if (!isPlaying) latestOnTogglePlayPause()
-                                true
-                            }
-                            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                                if (isPlaying) latestOnTogglePlayPause()
-                                true
-                            }
-                            KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                                if (!isControlsVisible) {
-                                    latestOnSingleTap()
+                        val keyCode = keyEvent.nativeKeyEvent.keyCode
+                        if (!isControlsVisible) {
+                            when (keyCode) {
+                                KeyEvent.KEYCODE_DPAD_LEFT,
+                                KeyEvent.KEYCODE_DPAD_RIGHT,
+                                KeyEvent.KEYCODE_DPAD_UP,
+                                KeyEvent.KEYCODE_DPAD_DOWN,
+                                KeyEvent.KEYCODE_DPAD_CENTER,
+                                KeyEvent.KEYCODE_ENTER,
+                                KeyEvent.KEYCODE_NUMPAD_ENTER,
+                                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                                KeyEvent.KEYCODE_MEDIA_PLAY,
+                                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                                KeyEvent.KEYCODE_MEDIA_REWIND,
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                    latestOnShowControls?.invoke() ?: latestOnSingleTap()
+                                    if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_MEDIA_REWIND) {
+                                        latestOnSeekRelative(-10_000L)
+                                        showIndicator(IndicatorType.REWIND, autoDismissMs = 800L)
+                                    } else if (keyCode == KeyEvent.KEYCODE_DPAD_RIGHT || keyCode == KeyEvent.KEYCODE_MEDIA_FAST_FORWARD) {
+                                        latestOnSeekRelative(10_000L)
+                                        showIndicator(IndicatorType.FAST_FORWARD, autoDismissMs = 800L)
+                                    }
                                     true
-                                } else false
+                                }
+                                else -> false
                             }
-                            else -> false
+                        } else {
+                            latestOnShowControls?.invoke()
+                            when (keyCode) {
+                                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                                    latestOnTogglePlayPause()
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                                    if (!isPlaying) latestOnTogglePlayPause()
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                                    if (isPlaying) latestOnTogglePlayPause()
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                                    latestOnSeekRelative(-10_000L)
+                                    showIndicator(IndicatorType.REWIND, autoDismissMs = 800L)
+                                    true
+                                }
+                                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                                    latestOnSeekRelative(10_000L)
+                                    showIndicator(IndicatorType.FAST_FORWARD, autoDismissMs = 800L)
+                                    true
+                                }
+                                else -> false
+                            }
                         }
                     } else false
                 }

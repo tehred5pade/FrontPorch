@@ -4,6 +4,7 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,13 +39,18 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
@@ -161,17 +167,22 @@ fun VideoPlayerControlsOverlay(
     onSeekToSeconds: (Long) -> Unit,
     showQualityButton: Boolean = true,
     showCaptionButton: Boolean = true,
+    onUserInteraction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
     val context = LocalContext.current
     val isTv = remember(context) { context.isTvDevice() }
-    val scrubberFocusRequester = remember { FocusRequester() }
+    val playPauseFocusRequester = remember { FocusRequester() }
+    val qualityFocusRequester = remember { FocusRequester() }
+    val captionFocusRequester = remember { FocusRequester() }
+    val lastRightButtonFocusRequester = remember { FocusRequester() }
     val scheme = MaterialTheme.colorScheme
+    val latestOnUserInteraction by rememberUpdatedState(onUserInteraction)
 
     LaunchedEffect(visible) {
         if (visible && isTv) {
             delay(120L)
-            runCatching { scrubberFocusRequester.requestFocus() }
+            runCatching { playPauseFocusRequester.requestFocus() }
         }
     }
 
@@ -182,7 +193,14 @@ fun VideoPlayerControlsOverlay(
             visible = visible,
             enter = fadeIn(),
             exit = fadeOut(),
-            modifier = Modifier.fillMaxSize()
+            modifier = Modifier
+                .fillMaxSize()
+                .onPreviewKeyEvent { keyEvent ->
+                    if (keyEvent.type == KeyEventType.KeyDown) {
+                        latestOnUserInteraction?.invoke()
+                    }
+                    false
+                }
         ) {
             Box(
                 modifier = Modifier.fillMaxSize()
@@ -199,6 +217,10 @@ fun VideoPlayerControlsOverlay(
                             onClick = { qualityMenuExpanded = true },
                             modifier = Modifier
                                 .size(40.dp)
+                                .focusRequester(qualityFocusRequester)
+                                .focusProperties {
+                                    down = playPauseFocusRequester
+                                }
                                 .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
@@ -244,6 +266,10 @@ fun VideoPlayerControlsOverlay(
                             onClick = { captionMenuExpanded = true },
                             modifier = Modifier
                                 .size(36.dp)
+                                .focusRequester(captionFocusRequester)
+                                .focusProperties {
+                                    left = lastRightButtonFocusRequester
+                                }
                                 .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
@@ -280,22 +306,21 @@ fun VideoPlayerControlsOverlay(
                 val centerButton = 58.dp
                 val sideButton = 44.dp
                 val gap = 18.dp
-                val nearSlot = centerButton / 2 + gap + sideButton / 2
-                val farSlot = nearSlot + sideButton + gap
 
-                Box(
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
+                    verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
                         .align(Alignment.Center)
                         .fillMaxWidth()
-                        .height(centerButton),
-                    contentAlignment = Alignment.Center
+                        .height(centerButton)
                 ) {
                     if (hasPreviousVideo) {
                         IconButton(
                             onClick = onPreviousVideo,
                             modifier = Modifier
                                 .size(sideButton)
-                                .offset(x = -farSlot)
+                                .focusProperties { up = qualityFocusRequester }
                                 .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
@@ -311,7 +336,7 @@ fun VideoPlayerControlsOverlay(
                         onClick = onReplay10,
                         modifier = Modifier
                             .size(sideButton)
-                            .offset(x = -nearSlot)
+                            .focusProperties { up = qualityFocusRequester }
                             .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
@@ -326,6 +351,8 @@ fun VideoPlayerControlsOverlay(
                         onClick = onTogglePlayPause,
                         modifier = Modifier
                             .size(centerButton)
+                            .focusRequester(playPauseFocusRequester)
+                            .focusProperties { up = qualityFocusRequester }
                             .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
@@ -340,7 +367,11 @@ fun VideoPlayerControlsOverlay(
                         onClick = onForward10,
                         modifier = Modifier
                             .size(sideButton)
-                            .offset(x = nearSlot)
+                            .then(if (!hasNextVideo) Modifier.focusRequester(lastRightButtonFocusRequester) else Modifier)
+                            .focusProperties {
+                                up = qualityFocusRequester
+                                if (!hasNextVideo) right = captionFocusRequester
+                            }
                             .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                     ) {
                         Icon(
@@ -356,7 +387,11 @@ fun VideoPlayerControlsOverlay(
                             onClick = onNextVideo,
                             modifier = Modifier
                                 .size(sideButton)
-                                .offset(x = farSlot)
+                                .focusRequester(lastRightButtonFocusRequester)
+                                .focusProperties {
+                                    up = qualityFocusRequester
+                                    right = captionFocusRequester
+                                }
                                 .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
@@ -380,7 +415,6 @@ fun VideoPlayerControlsOverlay(
                         .align(Alignment.BottomCenter)
                         .fillMaxWidth()
                         .padding(horizontal = 12.dp, vertical = 6.dp)
-                        .focusRequester(scrubberFocusRequester)
                         .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(10.dp)) else Modifier)
                 )
             }

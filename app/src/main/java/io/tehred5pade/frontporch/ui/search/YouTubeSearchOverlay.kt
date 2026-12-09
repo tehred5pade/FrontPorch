@@ -39,6 +39,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.outlined.Download
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -74,6 +75,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -359,6 +361,8 @@ fun YouTubeSearchResultsScreen(
     var isInitialLoading by remember { mutableStateOf(false) }
     var isLoadingMore by remember { mutableStateOf(false) }
     var searchGeneration by remember { mutableIntStateOf(0) }
+    var searchError by remember { mutableStateOf<String?>(null) }
+    var retryTick by remember { mutableIntStateOf(0) }
     // Bumped after every page so the load-more effect re-evaluates even when the
     // next continuation token is unchanged or the user hasn't moved the list.
     var loadMoreTick by remember { mutableIntStateOf(0) }
@@ -392,9 +396,10 @@ fun YouTubeSearchResultsScreen(
     }
 
     // Reload from page one when the query, category filter, or sort order changes.
-    LaunchedEffect(query, selectedFilter, selectedSort) {
+    LaunchedEffect(query, selectedFilter, selectedSort, retryTick) {
         val generation = ++searchGeneration
         isLoadingMore = false
+        searchError = null
         loadMoreTick++
 
         if (query.isBlank()) {
@@ -420,6 +425,7 @@ fun YouTubeSearchResultsScreen(
         allResults.clear()
         allResults.addAll(firstPage.items)
         continuationToken = firstPage.continuationToken
+        searchError = firstPage.errorMessage
         isInitialLoading = false
         listState.scrollToItem(0)
         visibleCount = SEARCH_CHUNK_SIZE.coerceAtMost(allResults.size)
@@ -469,6 +475,9 @@ fun YouTubeSearchResultsScreen(
             )
             if (generation != searchGeneration) return@LaunchedEffect
 
+            if (nextPage.items.isEmpty() && nextPage.errorMessage != null) {
+                searchError = nextPage.errorMessage
+            }
             val existingKeys = allResults.map { "${it::class.simpleName}_${it.id}" }.toSet()
             val freshItems = nextPage.items.filter { "${it::class.simpleName}_${it.id}" !in existingKeys }
             allResults.addAll(freshItems)
@@ -625,6 +634,30 @@ fun YouTubeSearchResultsScreen(
                         .padding(top = 48.dp)
                 ) {
                     CircularProgressIndicator(color = scheme.primary)
+                }
+            }
+
+            query.isNotBlank() && !isInitialLoading && allResults.isEmpty() && searchError != null -> {
+                Box(
+                    contentAlignment = Alignment.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 48.dp)
+                ) {
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = searchError!!,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = scheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Button(onClick = { retryTick++ }) {
+                            Text("Retry")
+                        }
+                    }
                 }
             }
 

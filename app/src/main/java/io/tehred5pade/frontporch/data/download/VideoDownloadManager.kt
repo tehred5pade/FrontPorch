@@ -26,6 +26,7 @@ import androidx.media3.muxer.MediaMuxerCompat
 import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
+import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.service.DownloadForegroundService
 import io.tehred5pade.frontporch.ui.downloads.DownloadQuality
 import kotlinx.coroutines.CancellationException
@@ -736,16 +737,25 @@ class VideoDownloadManager(
                 val channelName = info.uploaderName.orEmpty()
                 val targetHeight = quality.maxHeight
 
-                val aacAudio = info.audioStreams
+                val aacStreams = info.audioStreams
                     .filter { it.format == NewPipeMediaFormat.M4A || it.codec.orEmpty().startsWith("mp4a", ignoreCase = true) }
-                    .filter { stream ->
-                        val lang = stream.audioLocale?.language.orEmpty()
-                        preferredAudioLanguage.isBlank() || preferredAudioLanguage == "auto" || lang.equals(preferredAudioLanguage, ignoreCase = true)
-                    }
-                    .maxByOrNull { it.averageBitrate }
-                    ?: info.audioStreams
-                        .filter { it.format == NewPipeMediaFormat.M4A || it.codec.orEmpty().startsWith("mp4a", ignoreCase = true) }
-                        .maxByOrNull { it.averageBitrate }
+
+                fun audioScore(stream: org.schabi.newpipe.extractor.stream.AudioStream): Int =
+                    AudioLanguageMatcher.score(
+                        preferred = preferredAudioLanguage,
+                        trackId = stream.audioTrackId,
+                        trackName = stream.audioTrackName,
+                        locale = stream.audioLocale,
+                        isOriginalType = stream.audioTrackType ==
+                            org.schabi.newpipe.extractor.stream.AudioTrackType.ORIGINAL
+                    )
+
+                val aacAudio = aacStreams
+                    .maxWithOrNull(
+                        compareBy<org.schabi.newpipe.extractor.stream.AudioStream> { audioScore(it) }
+                            .thenBy { it.averageBitrate }
+                    )
+                    ?: info.audioStreams.maxByOrNull { it.averageBitrate }
 
                 if (quality.audioOnly) {
                     val targetAudio = aacAudio ?: info.audioStreams.maxByOrNull { it.averageBitrate }
@@ -793,7 +803,10 @@ class VideoDownloadManager(
                 // 2. WebM Fallback: VP9/AV1 video + Opus audio (for WebM container output)
                 val opusAudio = info.audioStreams
                     .filter { it.format == NewPipeMediaFormat.WEBMA || it.codec.orEmpty().contains("opus", ignoreCase = true) }
-                    .maxByOrNull { it.averageBitrate }
+                    .maxWithOrNull(
+                        compareBy<org.schabi.newpipe.extractor.stream.AudioStream> { audioScore(it) }
+                            .thenBy { it.averageBitrate }
+                    )
 
                 val webmVideo = info.videoOnlyStreams
                     .filter { it.format == NewPipeMediaFormat.WEBMA || it.codec.orEmpty().contains("vp", ignoreCase = true) || it.codec.orEmpty().contains("av01", ignoreCase = true) }

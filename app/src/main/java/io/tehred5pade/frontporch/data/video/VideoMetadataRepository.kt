@@ -21,7 +21,8 @@ data class VideoDetailsAndComments(
     val title: String,
     val channelName: String,
     val description: String,
-    val comments: List<VideoCommentItem>
+    val comments: List<VideoCommentItem>,
+    val channelId: String = ""
 )
 
 class VideoMetadataRepository(private val okHttpClient: OkHttpClient) {
@@ -37,6 +38,7 @@ class VideoMetadataRepository(private val okHttpClient: OkHttpClient) {
         var title = fallbackTitle
         var channel = fallbackChannel
         var description = ""
+        var channelId = ""
 
         // 1. Fetch full description & metadata from /youtubei/v1/player
         runCatching {
@@ -68,6 +70,7 @@ class VideoMetadataRepository(private val okHttpClient: OkHttpClient) {
                     title = details.optString("title").ifBlank { title }
                     channel = details.optString("author").ifBlank { channel }
                     description = details.optString("shortDescription").orEmpty()
+                    channelId = details.optString("channelId")
                 }
             }
         }
@@ -79,7 +82,8 @@ class VideoMetadataRepository(private val okHttpClient: OkHttpClient) {
             title = title,
             channelName = channel,
             description = description,
-            comments = comments
+            comments = comments,
+            channelId = channelId
         )
     }
 

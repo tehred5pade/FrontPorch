@@ -1,9 +1,13 @@
 package io.tehred5pade.frontporch.ui.settings
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -49,6 +53,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
@@ -164,7 +169,9 @@ fun SettingsScreen(
     allowHighResContent: Boolean = true,
     onAllowHighResContentChanged: (Boolean) -> Unit = {},
     onPlayerGesturesChanged: (Boolean) -> Unit = {},
+    onSpeedOverlayChanged: (Boolean) -> Unit = {},
     onEnabledTabsChanged: (Set<String>) -> Unit = {},
+    onGeminiApiKeyChanged: (String) -> Unit = {},
     onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
     onPodcastAutoDownloadChanged: (Boolean) -> Unit = {},
     onNavigateToChannels: () -> Unit = {},
@@ -191,6 +198,43 @@ fun SettingsScreen(
     }
 
     var showSponsorBlockSubMenu by remember { mutableStateOf(false) }
+
+    val speedOverlayPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { result ->
+        val granted = result[Manifest.permission.ACCESS_FINE_LOCATION] == true ||
+            result[Manifest.permission.ACCESS_COARSE_LOCATION] == true ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        onSpeedOverlayChanged(granted)
+        if (!granted) {
+            Toast.makeText(
+                context,
+                "Location permission is needed for the speed and speed limit overlay.",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    fun setSpeedOverlayEnabled(enabled: Boolean) {
+        if (!enabled) {
+            onSpeedOverlayChanged(false)
+            return
+        }
+        val alreadyGranted =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) == PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
+        if (alreadyGranted) {
+            onSpeedOverlayChanged(true)
+        } else {
+            speedOverlayPermissionLauncher.launch(
+                arrayOf(
+                    Manifest.permission.ACCESS_FINE_LOCATION,
+                    Manifest.permission.ACCESS_COARSE_LOCATION
+                )
+            )
+        }
+    }
 
     LazyColumn(
         state = listState,
@@ -240,7 +284,16 @@ fun SettingsScreen(
             )
         }
 
-        // 2.6. Podcast Updates (Apple Podcasts)
+        // 2.6. Gemini AI (AI Radio Station)
+        item {
+            GeminiSettingsCard(
+                apiKey = userSettings.geminiApiKey,
+                usageCount = userSettings.geminiApiUsageCount,
+                onApiKeyChanged = onGeminiApiKeyChanged
+            )
+        }
+
+        // 2.7. Podcast Updates (Apple Podcasts)
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -392,7 +445,48 @@ fun SettingsScreen(
             }
         }
 
-        // 8. App Updates (GitHub Releases / APK installer)
+        // 8. Speed & speed-limit driving overlay
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    SettingsText(
+                        text = "Speed & Speed Limit Overlay",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    SettingsText(
+                        text = "Show your current speed and the road's speed limit on top of video, music, and podcast playback. Uses GPS/vehicle speed and requires location permission; speed limits come from OpenStreetMap.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { setSpeedOverlayEnabled(!userSettings.speedOverlayEnabled) }
+                            .padding(vertical = 4.dp, horizontal = 4.dp)
+                    ) {
+                        SettingsText(
+                            text = "Show Speed Overlay",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = userSettings.speedOverlayEnabled,
+                            onCheckedChange = null
+                        )
+                    }
+                }
+            }
+        }
+
+        // 9. App Updates (GitHub Releases / APK installer)
         item {
             UpdateSettingsSection()
         }
@@ -2141,6 +2235,7 @@ fun TabBarSettingsCard(
             val configurableTabs = listOf(
                 AppTab.SUBSCRIPTIONS to "Subscriptions",
                 AppTab.TRENDING to "Trending",
+                AppTab.MUSIC to "Music",
                 AppTab.DOWNLOADS to "Downloads",
                 AppTab.SHORTS to "Shorts",
                 AppTab.SEARCH to "Search",
@@ -2175,6 +2270,99 @@ fun TabBarSettingsCard(
                         onCheckedChange = null
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+fun GeminiSettingsCard(
+    apiKey: String?,
+    usageCount: Int,
+    onApiKeyChanged: (String) -> Unit
+) {
+    val uriHandler = androidx.compose.ui.platform.LocalUriHandler.current
+    var textInput by remember(apiKey) { mutableStateOf(apiKey ?: "") }
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SettingsText(
+                text = "Gemini AI API Key (AI Radio Station)",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+            )
+            SettingsText(
+                text = "Recommended: gemini-3.5-flash-lite / 3.1-flash-lite (the app tries these first, then falls back to available Gemini Flash models for your key).\nNote: This is optional and only used for the AI radio station. Likes/dislikes are sent as taste signals to pick similar songs.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable {
+                        runCatching { uriHandler.openUri("https://aistudio.google.com/app/apikey") }
+                    }
+                    .padding(vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                SettingsText(
+                    text = "Get a Gemini API Key (aistudio.google.com)",
+                    style = MaterialTheme.typography.bodyMedium.copy(
+                        color = MaterialTheme.colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                )
+            }
+
+            OutlinedTextField(
+                value = textInput,
+                onValueChange = { newVal ->
+                    textInput = newVal
+                    onApiKeyChanged(newVal)
+                },
+                label = { Text("Gemini API Key") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            val maxLimit = 500
+            val progress = (usageCount.toFloat() / maxLimit.toFloat()).coerceIn(0f, 1f)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    SettingsText(
+                        text = "API Key Usage (In-App)",
+                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                    )
+                    SettingsText(
+                        text = "$usageCount / $maxLimit requests today (500 RPD limit)",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                LinearProgressIndicator(
+                    progress = { progress },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                )
+                SettingsText(
+                    text = "Note: This progress bar tracks usage generated by this app for this API key against the 500 RPD limit. It does not show actual total usage of all other keys or usage of this key outside of this app.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
         }
     }

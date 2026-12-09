@@ -40,6 +40,7 @@ import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -91,7 +92,10 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
+import io.tehred5pade.frontporch.player.ResolveResult
+import io.tehred5pade.frontporch.player.ResolvedPlaybackSource
 import io.tehred5pade.frontporch.player.SmartTubeExoPlayerFactory
+import io.tehred5pade.frontporch.player.StreamAutoResolver
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
@@ -152,6 +156,7 @@ fun VideoPlayerScreen(
 
     // IO scope that survives Composable disposal on navigate back or app backgrounding
     val persistScope = remember { CoroutineScope(SupervisorJob() + Dispatchers.IO) }
+    val resolverScope = rememberCoroutineScope()
 
     val videoService = remember { InnerTubeVideoService(okHttpClient) }
     val sponsorBlockRepo = remember { SponsorBlockRepository(okHttpClient) }
@@ -216,6 +221,7 @@ fun VideoPlayerScreen(
     var webViewRef by remember(videoId) { mutableStateOf<BackgroundWebView?>(null) }
     var webViewLease by remember(videoId) { mutableLongStateOf(0L) }
     var showControls by remember(videoId) { mutableStateOf(true) }
+    var controlsResetToken by remember(videoId) { mutableIntStateOf(0) }
     var currentQuality by remember(videoId) { mutableStateOf("Auto") }
     var currentCaption by remember(videoId) { mutableStateOf("Off") }
     // Captions fetched independently of stream resolution. The WebView fallback is used
@@ -234,7 +240,7 @@ fun VideoPlayerScreen(
 
     // Button overlays time out after 3 seconds and hand control back to the gesture
     // layer (when the user has gestures enabled in Settings).
-    LaunchedEffect(showControls, isScrubbing) {
+    LaunchedEffect(showControls, isScrubbing, controlsResetToken) {
         if (showControls && !isScrubbing) {
             delay(3000L)
             showControls = false
@@ -261,7 +267,7 @@ fun VideoPlayerScreen(
     val onPlaybackEndedUpdated = rememberUpdatedState(onPlaybackEnded)
 
     val exoPlayer = remember(videoId) {
-        SmartTubeExoPlayerFactory.create(context, context.isTvDevice()).apply {
+        SmartTubeExoPlayerFactory.create(context, context.isTvDevice(), preferredAudioLanguage = preferredAudioLanguage).apply {
             // Keep the CPU and network awake in the background; otherwise the decoder
             // stalls once the device dozes and audio silently stops.
             setWakeMode(C.WAKE_MODE_NETWORK)
@@ -302,6 +308,7 @@ fun VideoPlayerScreen(
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
+                        val playerRef = this@apply
                         val list = details?.candidates.orEmpty()
                         val nextIdx = candidateIndex + 1
                         if (nextIdx < list.size) {
@@ -317,22 +324,60 @@ fun VideoPlayerScreen(
                                     .setAllowCrossProtocolRedirects(true)
                                 val sourceFactory = DefaultMediaSourceFactory(httpFactory)
 
-                                setMediaSource(
+                                playerRef.setMediaSource(
                                     buildStreamMediaSource(
                                         sourceFactory = sourceFactory,
                                         stream = candidate.stream,
                                         captions = details?.captions.orEmpty()
                                     )
                                 )
-                                prepare()
-                                play()
+                                playerRef.prepare()
+                                playerRef.play()
                             }
                         } else {
-                            val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                            errorMessage = if (httpCode != null) {
-                                "Playback HTTP $httpCode (${error.errorCodeName})"
-                            } else {
-                                "Playback error: ${error.errorCodeName}"
+                            // Try higher-tier StreamAutoResolver (Piped/NewPipe fallback) before surfacing error
+                            resolverScope.launch {
+                                val resolution = runCatching {
+                                    StreamAutoResolver(context, okHttpClient).resolve(videoId, startTier = 3, preferredAudioLanguage = preferredAudioLanguage)
+                                }.getOrNull()
+                                val candidate = when (resolution) {
+                                    is ResolveResult.Success -> when (val source = resolution.source) {
+                                        is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                                            stream = ResolvedStream.Single(source.url),
+                                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
+                                        )
+                                        is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                                            stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
+                                        )
+                                    }
+                                    else -> null
+                                }
+                                if (candidate != null) {
+                                    val httpFactory = DefaultHttpDataSource.Factory()
+                                        .setUserAgent(candidate.userAgent)
+                                        .setAllowCrossProtocolRedirects(true)
+                                    val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+                                    playerRef.setMediaSource(
+                                        buildStreamMediaSource(
+                                            sourceFactory = sourceFactory,
+                                            stream = candidate.stream,
+                                            captions = details?.captions.orEmpty()
+                                        )
+                                    )
+                                    playerRef.prepare()
+                                    playerRef.play()
+                                    errorMessage = null
+                                } else {
+                                    val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                                    errorMessage = if (httpCode != null) {
+                                        "Playback HTTP $httpCode (${error.errorCodeName})"
+                                    } else {
+                                        "Playback error: ${error.errorCodeName}"
+                                    }
+                                }
                             }
                         }
                     }
@@ -340,16 +385,18 @@ fun VideoPlayerScreen(
             }
     }
 
-    // A new video must never inherit the previous video's selected text track.
-    LaunchedEffect(videoId, exoPlayer) {
+    // Apply text and audio language selection parameters
+    LaunchedEffect(videoId, exoPlayer, preferredAudioLanguage) {
         currentCaption = "Off"
         captionsEnabled = false
         fallbackCaptions = emptyList()
         fallbackVttText = null
+        val targetAudioLang = if (preferredAudioLanguage.isBlank() || preferredAudioLanguage.equals("auto", ignoreCase = true)) null else preferredAudioLanguage
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .setPreferredTextLanguage(null)
+            .setPreferredAudioLanguage(targetAudioLang)
             .build()
     }
 
@@ -371,6 +418,10 @@ fun VideoPlayerScreen(
                 captions = details?.captions.orEmpty()
             )
         )
+        if (pendingResumeMs > 0L) {
+            exoPlayer.seekTo(pendingResumeMs)
+            snapshot.canSave = true
+        }
         exoPlayer.prepare()
         exoPlayer.play()
         PlaybackSessionHolder.attachOfflinePlayer(
@@ -796,7 +847,7 @@ fun VideoPlayerScreen(
         }
     }
 
-    DisposableEffect(videoId) {
+    DisposableEffect(exoPlayer) {
         onDispose {
             exoPlayer.release()
         }
@@ -804,7 +855,7 @@ fun VideoPlayerScreen(
 
     // A scrub from the notification/lock screen is applied by PlaybackSessionHolder;
     // mirror it into the in-app player state so the controls and resume position agree.
-    DisposableEffect(videoId) {
+    DisposableEffect(videoId, exoPlayer) {
         val seekCallback: (Long) -> Unit = { ms ->
             currentSeconds = ms / 1000L
             watchedPositionMs = ms
@@ -812,9 +863,16 @@ fun VideoPlayerScreen(
             snapshot.canSave = true
         }
         PlaybackSessionHolder.onSeekToMs = seekCallback
+        // The online ExoPlayer is not attached to PlaybackSessionHolder, so the car screen
+        // cannot pause it through setPlaying(). Expose a direct pause hook instead.
+        val pauseCallback: () -> Unit = { exoPlayer.pause() }
+        PlaybackSessionHolder.onPauseForExternalPlayback = pauseCallback
         onDispose {
             if (PlaybackSessionHolder.onSeekToMs === seekCallback) {
                 PlaybackSessionHolder.onSeekToMs = null
+            }
+            if (PlaybackSessionHolder.onPauseForExternalPlayback === pauseCallback) {
+                PlaybackSessionHolder.onPauseForExternalPlayback = null
             }
         }
     }
@@ -846,28 +904,89 @@ fun VideoPlayerScreen(
         errorMessage = null
         useFallbackPlayer = false
 
-        videoService.loadFullVideo(videoId, visitorData)
+        var handedOffToResolver = false
+        videoService.loadFullVideo(videoId, visitorData, preferredAudioLanguage = preferredAudioLanguage)
             .onSuccess { loaded ->
                 details = loaded
                 candidateIndex = 0
-                loaded.candidates.firstOrNull()?.let { playCandidate(it) }
+                // InnerTube's raw player URLs suffer from n-parameter throttling on YouTube's CDN,
+                // causing playback to stall after the first frame. Resolve via StreamAutoResolver
+                // (NewPipe/Piped deobfuscator) first for smooth, unthrottled playback.
+                handedOffToResolver = true
+                resolverScope.launch {
+                    val resolution = runCatching {
+                        StreamAutoResolver(context, okHttpClient).resolve(videoId, preferredAudioLanguage = preferredAudioLanguage)
+                    }.getOrNull()
+                    val candidate = when (resolution) {
+                        is ResolveResult.Success -> when (val source = resolution.source) {
+                            is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                                stream = ResolvedStream.Single(source.url),
+                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                            )
+                            is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                                stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                            )
+                        }
+                        else -> loaded.candidates.firstOrNull()
+                    }
+                    if (candidate != null) {
+                        candidateIndex = 0
+                        playCandidate(candidate)
+                        errorMessage = null
+                    } else {
+                        errorMessage = "No playable stream found for this video"
+                    }
+                    isLoading = false
+                }
             }
             .onFailure { err ->
                 val msg = err.message.orEmpty()
-                if (msg.contains("LOGIN_REQUIRED", ignoreCase = true) ||
-                    msg.contains("confirm", ignoreCase = true)
-                ) {
-                    useFallbackPlayer = true
-                    videoService.fetchBasicMetadata(videoId)?.let { (t, c) ->
-                        fallbackTitle = t
-                        fallbackChannel = c
-                    }
-                } else {
+                val botGated = msg.contains("LOGIN_REQUIRED", ignoreCase = true) ||
+                    msg.contains("confirm", ignoreCase = true) ||
+                    msg.contains("bot", ignoreCase = true)
+                if (!botGated) {
                     errorMessage = msg.ifEmpty { "Failed to load video" }
+                    isLoading = false
+                    return@onFailure
+                }
+                // A bot-gated Innertube response used to fall back to m.youtube.com in a
+                // WebView, which serves real pre/mid/post-roll ads. Resolve direct, ad-free
+                // streams instead and only show an error if every resolver tier fails.
+                handedOffToResolver = true
+                resolverScope.launch {
+                    val resolution = runCatching {
+                        StreamAutoResolver(context, okHttpClient).resolve(videoId, preferredAudioLanguage = preferredAudioLanguage)
+                    }.getOrNull()
+                    val candidate = when (resolution) {
+                        is ResolveResult.Success -> when (val source = resolution.source) {
+                            is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                                stream = ResolvedStream.Single(source.url),
+                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                clientLabel = "Direct fallback (tier ${resolution.tierUsed})"
+                            )
+                            is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                                stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                clientLabel = "Direct fallback (tier ${resolution.tierUsed})"
+                            )
+                        }
+                        else -> null
+                    }
+                    if (candidate != null) {
+                        candidateIndex = 0
+                        playCandidate(candidate)
+                        errorMessage = null
+                    } else {
+                        errorMessage = msg.ifEmpty { "Failed to load video" }
+                    }
+                    isLoading = false
                 }
             }
 
-        isLoading = false
+        if (!handedOffToResolver) isLoading = false
         comments = videoService.fetchVideoComments(videoId, visitorData)
     }
 
@@ -937,7 +1056,18 @@ fun VideoPlayerScreen(
             onTogglePlayPause = { PlaybackSessionHolder.togglePlayPause() },
             onSeekRelative = { deltaMs -> seekRelativeSeconds(deltaMs / 1000L) },
             onSeekToMs = { targetMs -> jumpToSeconds((targetMs / 1000L).toFloat()) },
-            onSingleTap = { if (showExpandedControls) showControls = !showControls },
+            onSingleTap = {
+                if (showExpandedControls) {
+                    showControls = !showControls
+                    if (showControls) controlsResetToken++
+                }
+            },
+            onShowControls = {
+                if (showExpandedControls) {
+                    showControls = true
+                    controlsResetToken++
+                }
+            },
             onPullDown = onPullDown,
             onPullDownEnd = onPullDownEnd,
             onScrubStart = { isGestureScrubbing = true },
@@ -1072,13 +1202,14 @@ fun VideoPlayerScreen(
                                         ViewGroup.LayoutParams.MATCH_PARENT
                                     )
                                     useController = false
+                                    isFocusable = false
+                                    isFocusableInTouchMode = false
                                     player = exoPlayer
                                     keepScreenOn = true
                                     setShutterBackgroundColor(android.graphics.Color.BLACK)
-                                    setBackgroundColor(android.graphics.Color.BLACK)
                                     setKeepContentOnPlayerReset(true)
                                     resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                    (videoSurfaceView as? android.view.SurfaceView)?.setBackgroundColor(android.graphics.Color.BLACK)
+                                    (videoSurfaceView as? android.view.SurfaceView)?.background = null
                                 }
                             },
                             update = { playerView ->
@@ -1086,16 +1217,19 @@ fun VideoPlayerScreen(
                                     playerView.player = exoPlayer
                                 }
                                 playerView.keepScreenOn = isPlaying
-                                playerView.subtitleView?.setStyle(
-                                    androidx.media3.ui.CaptionStyleCompat(
-                                        android.graphics.Color.WHITE,
-                                        android.graphics.Color.TRANSPARENT,
-                                        android.graphics.Color.TRANSPARENT,
-                                        androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                        android.graphics.Color.BLACK,
-                                        null
+                                playerView.subtitleView?.apply {
+                                    setStyle(
+                                        androidx.media3.ui.CaptionStyleCompat(
+                                            android.graphics.Color.WHITE,
+                                            android.graphics.Color.TRANSPARENT,
+                                            android.graphics.Color.TRANSPARENT,
+                                            androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                            android.graphics.Color.BLACK,
+                                            null
+                                        )
                                     )
-                                )
+                                    setFractionalTextSize(if (context.isTvDevice()) 0.032f else 0.048f)
+                                }
                             },
                             modifier = Modifier.fillMaxSize()
                         )
@@ -1194,6 +1328,7 @@ fun VideoPlayerScreen(
                 VideoPlayerControlsOverlay(
                     visible = showControls && controlsVisible,
                     isPlaying = isPlaying,
+                    onUserInteraction = { controlsResetToken++ },
                     getCurrentPositionMs = { watchedPositionMs },
                     durationSeconds = durationSeconds,
                     hasPreviousVideo = hasPreviousVideo,
@@ -1568,7 +1703,7 @@ private fun applyClosedCaptionsJs(
                         overlay.style.cssText = 'position:fixed;left:0;right:0;bottom:13%;z-index:2147483647;' +
                             'text-align:center;pointer-events:none;color:#fff;' +
                             'white-space:pre-line;' +
-                            'font:600 clamp(16px,4.2vw,46px)/1.25 Roboto,Arial,sans-serif;' +
+                            'font:600 clamp(14px,2.8vw,32px)/1.25 Roboto,Arial,sans-serif;' +
                             'text-shadow:0 2px 4px #000,0 0 8px #000;display:none;';
                         (document.body || document.documentElement).appendChild(overlay);
                     }

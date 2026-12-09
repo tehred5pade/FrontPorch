@@ -27,6 +27,7 @@ import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import io.tehred5pade.frontporch.util.isTvDevice
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.MusicNote
@@ -1016,6 +1017,7 @@ fun ShortsScreen(
                             setShutterBackgroundColor(android.graphics.Color.BLACK)
                             setKeepContentOnPlayerReset(true)
                             resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            (videoSurfaceView as? android.view.SurfaceView)?.background = null
                         }
                     },
                     update = { view ->
@@ -1031,16 +1033,19 @@ fun ShortsScreen(
                         }
                         view.setKeepContentOnPlayerReset(true)
                         // PlayerView owns subtitleView visibility; only style the view.
-                        view.subtitleView?.setStyle(
-                            androidx.media3.ui.CaptionStyleCompat(
-                                android.graphics.Color.WHITE,
-                                android.graphics.Color.TRANSPARENT,
-                                android.graphics.Color.TRANSPARENT,
-                                androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
-                                android.graphics.Color.BLACK,
-                                null
+                        view.subtitleView?.apply {
+                            setStyle(
+                                androidx.media3.ui.CaptionStyleCompat(
+                                    android.graphics.Color.WHITE,
+                                    android.graphics.Color.TRANSPARENT,
+                                    android.graphics.Color.TRANSPARENT,
+                                    androidx.media3.ui.CaptionStyleCompat.EDGE_TYPE_OUTLINE,
+                                    android.graphics.Color.BLACK,
+                                    null
+                                )
                             )
-                        )
+                            setFractionalTextSize(if (context.isTvDevice()) 0.032f else 0.048f)
+                        }
                     },
                     onRelease = { view ->
                         view.player = null

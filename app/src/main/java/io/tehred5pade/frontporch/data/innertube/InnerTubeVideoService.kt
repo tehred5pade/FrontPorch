@@ -1,6 +1,7 @@
 package io.tehred5pade.frontporch.data.innertube
 
 import io.tehred5pade.frontporch.ResolvedStream
+import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -116,7 +117,8 @@ class InnerTubeVideoService(
 
     suspend fun loadFullVideo(
         videoId: String,
-        fallbackVisitorData: String? = null
+        fallbackVisitorData: String? = null,
+        preferredAudioLanguage: String = "en"
     ): Result<FullVideoDetails> = withContext(Dispatchers.IO) {
         val (scrapedVisitor, sessionCookie) = getSessionVisitorData()
         val activeVisitor = scrapedVisitor ?: fallbackVisitorData
@@ -130,21 +132,15 @@ class InnerTubeVideoService(
         val candidates = mutableListOf<PlayableCandidate>()
         val errors = mutableListOf<String>()
 
-        // 1. IOS client with sw.js_data visitorData (returns HLS manifest + muxed MP4)
+        // 1. ANDROID_EMBEDDED_PLAYER client (unauthenticated YouTube embed client)
         queryPlayerClient(
             videoId = videoId,
             visitorData = activeVisitor,
             cookieHeader = sessionCookie,
-            clientName = "IOS",
-            clientVersion = "20.10.4",
-            clientId = "5",
-            userAgent = iosUserAgent,
-            extraClientFields = mapOf(
-                "deviceMake" to "Apple",
-                "deviceModel" to "iPhone16,2",
-                "osName" to "iPhone",
-                "osVersion" to "18.3.2.22D82"
-            )
+            clientName = "ANDROID_EMBEDDED_PLAYER",
+            clientVersion = "19.34.35",
+            clientId = "56",
+            userAgent = "com.google.android.apps.youtube.embeddedplayer.service.jar.app/19.34.35 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004)"
         ).onSuccess { root ->
             extractMetadata(root)?.let { meta ->
                 title = meta.title
@@ -155,18 +151,56 @@ class InnerTubeVideoService(
             }
             captions = parseCaptionTracks(root)
             root.optJSONObject("streamingData")?.let { sd ->
-                val hlsUrl = sd.optString("hlsManifestUrl")
-                if (hlsUrl.isNotEmpty()) {
-                    candidates.add(PlayableCandidate(ResolvedStream.Single(hlsUrl), iosUserAgent, "IOS-hls"))
+                parseAdaptiveStream(sd, preferredAudioLanguage)?.let {
+                    candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-adaptive"))
                 }
                 parseMuxedStream(sd)?.let {
-                    candidates.add(PlayableCandidate(it, iosUserAgent, "IOS-muxed"))
+                    candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-muxed"))
                 }
             }
-        }.onFailure { errors.add("IOS: ${it.message}") }
+        }.onFailure { errors.add("EMBEDDED: ${it.message}") }
 
-        // 2. ANDROID_VR client with sw.js_data visitorData
-        if (candidates.isEmpty()) {
+        // 2. IOS client with sw.js_data visitorData
+        if (title == "YouTube Video" || candidates.isEmpty()) {
+            queryPlayerClient(
+                videoId = videoId,
+                visitorData = activeVisitor,
+                cookieHeader = sessionCookie,
+                clientName = "IOS",
+                clientVersion = "20.02.32",
+                clientId = "5",
+                userAgent = "com.google.ios.youtube/20.02.32 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                extraClientFields = mapOf(
+                    "deviceMake" to "Apple",
+                    "deviceModel" to "iPhone16,2",
+                    "osName" to "iPhone",
+                    "osVersion" to "18.3.2.22D82"
+                )
+            ).onSuccess { root ->
+                if (title == "YouTube Video") {
+                    extractMetadata(root)?.let { meta ->
+                        title = meta.title
+                        channelName = meta.channelName
+                        viewCount = meta.viewCount
+                        publishDate = meta.publishDate
+                        description = meta.description
+                    }
+                }
+                if (captions.isEmpty()) captions = parseCaptionTracks(root)
+                root.optJSONObject("streamingData")?.let { sd ->
+                    val hlsUrl = sd.optString("hlsManifestUrl")
+                    if (hlsUrl.isNotEmpty()) {
+                        candidates.add(PlayableCandidate(ResolvedStream.Single(hlsUrl), iosUserAgent, "IOS-hls"))
+                    }
+                    parseMuxedStream(sd)?.let {
+                        candidates.add(PlayableCandidate(it, iosUserAgent, "IOS-muxed"))
+                    }
+                }
+            }.onFailure { errors.add("IOS: ${it.message}") }
+        }
+
+        // 3. ANDROID_VR client with sw.js_data visitorData
+        if (title == "YouTube Video" || candidates.isEmpty()) {
             queryPlayerClient(
                 videoId = videoId,
                 visitorData = activeVisitor,
@@ -193,7 +227,7 @@ class InnerTubeVideoService(
                 }
                 if (captions.isEmpty()) captions = parseCaptionTracks(root)
                 root.optJSONObject("streamingData")?.let { sd ->
-                    parseAdaptiveStream(sd)?.let {
+                    parseAdaptiveStream(sd, preferredAudioLanguage)?.let {
                         candidates.add(PlayableCandidate(it, vrUserAgent, "ANDROID_VR-adaptive"))
                     }
                     parseMuxedStream(sd)?.let {
@@ -206,14 +240,12 @@ class InnerTubeVideoService(
             }
         }
 
-        // Some videos fail stream resolution (and fall back to the WebView player) while
-        // still exposing perfectly good caption tracks through the IOS/VR player endpoint.
-        // Fetch them separately so CC works in both playback paths.
+        // Fetch captions separately if needed
         if (captions.isEmpty()) {
             captions = fetchCaptionTracksOnly(videoId)
         }
 
-        if (candidates.isEmpty()) {
+        if (title == "YouTube Video" && candidates.isEmpty()) {
             Result.failure(Exception(errors.joinToString(" | ").ifEmpty { "LOGIN_REQUIRED" }))
         } else {
             Result.success(
@@ -426,7 +458,8 @@ class InnerTubeVideoService(
         val root = JSONObject(rawJson)
         val playability = root.optJSONObject("playabilityStatus")
         val status = playability?.optString("status") ?: "ERROR"
-        if (status != "OK") {
+        val hasDetails = root.has("videoDetails") || root.has("microformat")
+        if (status != "OK" && !hasDetails) {
             error("$status (${playability?.optString("reason").orEmpty()})")
         }
         root
@@ -460,12 +493,26 @@ class InnerTubeVideoService(
         }.getOrNull()
     }
 
-    private fun parseAdaptiveStream(streamingData: JSONObject): ResolvedStream.Adaptive? {
+    private fun parseAdaptiveStream(streamingData: JSONObject, preferredAudioLanguage: String = "en"): ResolvedStream.Adaptive? {
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
         var bestVideoUrl: String? = null
         var bestVideoHeight = 0
         var bestAudioUrl: String? = null
-        var bestAudioBitrate = 0
+        var bestAudioScore = -1
+        var bestAudioBitrate = -1
+
+        fun audioScore(audioTrack: JSONObject?): Int {
+            if (audioTrack == null) return 2 // Single audio track or default original
+            val isDefault = audioTrack.optBoolean("audioIsDefault", false)
+            return AudioLanguageMatcher.score(
+                preferred = preferredAudioLanguage,
+                trackId = audioTrack.optString("id"),
+                trackName = audioTrack.optString("displayName"),
+                locale = null,
+                isOriginalType = isDefault,
+                isDefault = isDefault
+            )
+        }
 
         for (i in 0 until adaptive.length()) {
             val item = adaptive.optJSONObject(i) ?: continue
@@ -481,7 +528,10 @@ class InnerTubeVideoService(
                 }
             } else if (mime.startsWith("audio/mp4") && mime.contains("mp4a")) {
                 val bitrate = item.optInt("bitrate", 0)
-                if (bitrate >= bestAudioBitrate) {
+                val audioTrack = item.optJSONObject("audioTrack")
+                val score = audioScore(audioTrack)
+                if (score > bestAudioScore || (score == bestAudioScore && bitrate >= bestAudioBitrate)) {
+                    bestAudioScore = score
                     bestAudioBitrate = bitrate
                     bestAudioUrl = url
                 }
