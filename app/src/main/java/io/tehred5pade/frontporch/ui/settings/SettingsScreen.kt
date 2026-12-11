@@ -25,6 +25,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.text.font.FontWeight
 import io.tehred5pade.frontporch.AppTab
+import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.tvFocusHighlight
 import androidx.compose.foundation.layout.size
@@ -164,6 +165,8 @@ fun SettingsScreen(
     onAudioLanguageChanged: (String) -> Unit = {},
     onWifiQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileQualityChanged: (Int, Int) -> Unit = { _, _ -> },
+    onWifiMusicQualityChanged: (MusicQuality) -> Unit = {},
+    onMobileMusicQualityChanged: (MusicQuality) -> Unit = {},
     onWifiDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     allowHighResContent: Boolean = true,
@@ -273,6 +276,16 @@ fun SettingsScreen(
                 onWifiDownloadSelected = onWifiDownloadQualityChanged,
                 onMobileDownloadSelected = onMobileDownloadQualityChanged,
                 onAllowHighResContentChanged = onAllowHighResContentChanged
+            )
+        }
+
+        // 2.5. Music Streaming Quality (audio only, separate Wi-Fi / mobile choices)
+        item {
+            MusicQualityCard(
+                wifiQuality = userSettings.wifiMusicQuality,
+                mobileQuality = userSettings.mobileMusicQuality,
+                onWifiQualitySelected = onWifiMusicQualityChanged,
+                onMobileQualitySelected = onMobileMusicQualityChanged
             )
         }
 
@@ -925,6 +938,140 @@ fun QualitySettingsCard(
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MusicQualitySelector(
+    title: String,
+    selected: MusicQuality,
+    expanded: Boolean,
+    onExpand: () -> Unit,
+    onDismiss: () -> Unit,
+    onSelected: (MusicQuality) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        SettingsText(
+            text = title,
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Box(modifier = Modifier.fillMaxWidth()) {
+            OutlinedButton(
+                onClick = onExpand,
+                modifier = Modifier.fillMaxWidth(),
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    SettingsText(text = selected.label, style = MaterialTheme.typography.bodySmall)
+                    Icon(Icons.Default.ArrowDropDown, contentDescription = null, modifier = Modifier.size(16.dp))
+                }
+            }
+            Box(modifier = Modifier.align(Alignment.TopEnd).padding(top = 40.dp).zIndex(2f)) {
+                InlineMenu(expanded = expanded, onDismiss = onDismiss) {
+                    MusicQuality.values().forEach { quality ->
+                        DropdownMenuItem(
+                            text = {
+                                Column {
+                                    SettingsText(quality.label, style = MaterialTheme.typography.bodySmall)
+                                    SettingsText(
+                                        quality.description,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            },
+                            onClick = {
+                                onSelected(quality)
+                                onDismiss()
+                            },
+                            trailingIcon = {
+                                if (quality == selected) {
+                                    Icon(Icons.Default.Check, contentDescription = null)
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun MusicQualityCard(
+    wifiQuality: MusicQuality,
+    mobileQuality: MusicQuality,
+    onWifiQualitySelected: (MusicQuality) -> Unit,
+    onMobileQualitySelected: (MusicQuality) -> Unit
+) {
+    var wifiExpanded by remember { mutableStateOf(false) }
+    var mobileExpanded by remember { mutableStateOf(false) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier.padding(16.dp)
+        ) {
+            SettingsText(
+                text = "Music Streaming Quality",
+                style = MaterialTheme.typography.titleMedium
+            )
+            SettingsText(
+                text = "Audio quality for YouTube Music. Wi-Fi and mobile data can use different settings; podcasts and video are unaffected.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    SettingsText(
+                        text = "Wi-Fi",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    MusicQualitySelector(
+                        title = "Audio",
+                        selected = wifiQuality,
+                        expanded = wifiExpanded,
+                        onExpand = { wifiExpanded = true },
+                        onDismiss = { wifiExpanded = false },
+                        onSelected = onWifiQualitySelected
+                    )
+                }
+                Column(
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    SettingsText(
+                        text = "Mobile Data",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    MusicQualitySelector(
+                        title = "Audio",
+                        selected = mobileQuality,
+                        expanded = mobileExpanded,
+                        onExpand = { mobileExpanded = true },
+                        onDismiss = { mobileExpanded = false },
+                        onSelected = onMobileQualitySelected
+                    )
                 }
             }
         }

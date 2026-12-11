@@ -208,7 +208,10 @@ class SubscriptionFeedService(
         return sub.copy(channelId = cleanId)
     }
 
-    private val limitedIoDispatcher = Dispatchers.IO.limitedParallelism(12)
+    // Feed refreshes touch every subscribed channel at once. A dozen parallel RSS/InnerTube
+    // requests was enough to saturate the API client and made the whole app look hung while
+    // the queue drained. Five keeps startup responsive without noticeably slowing the refresh.
+    private val limitedIoDispatcher = Dispatchers.IO.limitedParallelism(5)
 
     /**
      * Fetches the whole subscription set with conditional RSS requests, persisting results to
@@ -225,7 +228,7 @@ class SubscriptionFeedService(
         }
 
         val dao = feedDao
-        val semaphore = Semaphore(12)
+        val semaphore = Semaphore(5)
         val buffer = java.util.Collections.synchronizedList(
             mutableListOf<CachedFeedVideoEntity>()
         )

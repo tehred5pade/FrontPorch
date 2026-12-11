@@ -18,6 +18,13 @@ enum class GestureAction { BRIGHTNESS, VOLUME, NONE }
 enum class StoryboardQuality { LOW, HIGH }
 enum class AutoplayMode { ALWAYS, NEVER }
 
+/** Audio-only quality tiers for YouTube Music streaming (video quality does not apply). */
+enum class MusicQuality(val label: String, val description: String, val maxBitrateKbps: Int) {
+    DATA_SAVER("Data Saver", "About 48 kbps", 64),
+    NORMAL("Normal", "About 128 kbps", 160),
+    HIGH("High", "Best available (up to 256 kbps)", Int.MAX_VALUE)
+}
+
 enum class ShortRepeatCooldown(val label: String, val durationMs: Long) {
     ALLOW_ANYTIME("Allow Repeats", 0L),
     ONE_DAY("Once per Day", 24L * 60 * 60 * 1000),
@@ -97,6 +104,8 @@ data class UserSettings(
     ),
     val likedSongIds: Set<String> = emptySet(),
     val dislikedSongIds: Set<String> = emptySet(),
+    val wifiMusicQuality: MusicQuality = MusicQuality.HIGH,
+    val mobileMusicQuality: MusicQuality = MusicQuality.NORMAL,
     val lastPlayedSongIds: List<String> = emptyList(),
     // Full context for the most recent music playback so Continue Listening can resume
     // from the same playlist or genre instead of showing a fixed recommendation list.
@@ -218,6 +227,8 @@ class UserSettingsRepository(private val context: Context) {
         val MUSIC_GENRES = stringSetPreferencesKey("music_genres")
         val LIKED_SONG_IDS = stringSetPreferencesKey("liked_song_ids")
         val DISLIKED_SONG_IDS = stringSetPreferencesKey("disliked_song_ids")
+        val WIFI_MUSIC_QUALITY = stringPreferencesKey("wifi_music_quality")
+        val MOBILE_MUSIC_QUALITY = stringPreferencesKey("mobile_music_quality")
         val LAST_PLAYED_SONG_IDS = stringSetPreferencesKey("last_played_song_ids")
         val LAST_PLAYED_SONG_TITLE = stringPreferencesKey("last_played_song_title")
         val LAST_PLAYED_SONG_ARTIST = stringPreferencesKey("last_played_song_artist")
@@ -298,6 +309,12 @@ class UserSettingsRepository(private val context: Context) {
             },
             likedSongIds = prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet(),
             dislikedSongIds = prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet(),
+            wifiMusicQuality = prefs[PreferencesKeys.WIFI_MUSIC_QUALITY]
+                ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
+                ?: MusicQuality.HIGH,
+            mobileMusicQuality = prefs[PreferencesKeys.MOBILE_MUSIC_QUALITY]
+                ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
+                ?: MusicQuality.NORMAL,
             lastPlayedSongIds = prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.toList() ?: emptyList(),
             lastPlayedSongTitle = prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE],
             lastPlayedSongArtist = prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST],
@@ -319,36 +336,51 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
-    suspend fun toggleLikeSong(songId: String, liked: Boolean) {
-        if (songId.isBlank()) return
+    suspend fun setSongLiked(
+        title: String,
+        artist: String? = null,
+        videoId: String? = null,
+        liked: Boolean
+    ) {
+        val storageKeys = SongFeedback.storageKeys(title, artist, videoId)
+        if (storageKeys.isEmpty()) return
         UserSettingsDataStore.getInstance(context).edit { prefs ->
             val likedSet = (prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet()).toMutableSet()
             val dislikedSet = (prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet()).toMutableSet()
-            if (liked) {
-                likedSet.add(songId)
-                dislikedSet.remove(songId)
-            } else {
-                likedSet.remove(songId)
-            }
+            likedSet.removeAll { SongFeedback.entryMatches(it, title, artist, videoId) }
+            dislikedSet.removeAll { SongFeedback.entryMatches(it, title, artist, videoId) }
+            if (liked) likedSet.addAll(storageKeys)
             prefs[PreferencesKeys.LIKED_SONG_IDS] = likedSet
             prefs[PreferencesKeys.DISLIKED_SONG_IDS] = dislikedSet
         }
     }
 
-    suspend fun toggleDislikeSong(songId: String, disliked: Boolean) {
-        if (songId.isBlank()) return
+    suspend fun setSongDisliked(
+        title: String,
+        artist: String? = null,
+        videoId: String? = null,
+        disliked: Boolean
+    ) {
+        val storageKeys = SongFeedback.storageKeys(title, artist, videoId)
+        if (storageKeys.isEmpty()) return
         UserSettingsDataStore.getInstance(context).edit { prefs ->
             val likedSet = (prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet()).toMutableSet()
             val dislikedSet = (prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet()).toMutableSet()
-            if (disliked) {
-                dislikedSet.add(songId)
-                likedSet.remove(songId)
-            } else {
-                dislikedSet.remove(songId)
-            }
+            likedSet.removeAll { SongFeedback.entryMatches(it, title, artist, videoId) }
+            dislikedSet.removeAll { SongFeedback.entryMatches(it, title, artist, videoId) }
+            if (disliked) dislikedSet.addAll(storageKeys)
             prefs[PreferencesKeys.LIKED_SONG_IDS] = likedSet
             prefs[PreferencesKeys.DISLIKED_SONG_IDS] = dislikedSet
         }
+    }
+
+    /** Backwards-compatible entry points used by older call sites. */
+    suspend fun toggleLikeSong(songId: String, liked: Boolean) {
+        setSongLiked(songId, liked = liked)
+    }
+
+    suspend fun toggleDislikeSong(songId: String, disliked: Boolean) {
+        setSongDisliked(songId, disliked = disliked)
     }
 
     suspend fun recordPlayedSong(songId: String) {
@@ -513,6 +545,14 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updatePreferredAudioLanguage(languageCode: String) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.PREFERRED_AUDIO_LANGUAGE] = languageCode }
+    }
+
+    suspend fun updateWifiMusicQuality(quality: MusicQuality) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.WIFI_MUSIC_QUALITY] = quality.name }
+    }
+
+    suspend fun updateMobileMusicQuality(quality: MusicQuality) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.MOBILE_MUSIC_QUALITY] = quality.name }
     }
 
     /**

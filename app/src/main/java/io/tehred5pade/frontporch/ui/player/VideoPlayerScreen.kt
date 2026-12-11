@@ -2,6 +2,7 @@ package io.tehred5pade.frontporch.ui.player
 
 import android.content.res.Configuration
 import android.net.Uri
+import android.util.Log
 import android.view.LayoutInflater
 import android.view.ViewGroup
 import android.webkit.WebResourceRequest
@@ -129,6 +130,12 @@ fun VideoPlayerScreen(
     visitorData: String?,
     watchProgressRepository: WatchProgressRepository,
     preferredAudioLanguage: String = "en",
+    // Stream quality chosen in Settings for the current (Wi-Fi vs mobile) connection.
+    // 0 means Auto; it is also the value used for "Auto" in the in-player quality menu.
+    maxVideoHeight: Int = 2160,
+    targetVideoFps: Int = 0,
+    // Settings on Auto still computes a bandwidth-aware cap, but the menu should say Auto.
+    autoQuality: Boolean = false,
     startAtMs: Long = 0L,
     localVideoPath: String? = null,
     fallbackTitle: String? = null,
@@ -222,7 +229,11 @@ fun VideoPlayerScreen(
     var webViewLease by remember(videoId) { mutableLongStateOf(0L) }
     var showControls by remember(videoId) { mutableStateOf(true) }
     var controlsResetToken by remember(videoId) { mutableIntStateOf(0) }
-    var currentQuality by remember(videoId) { mutableStateOf("Auto") }
+    var currentQuality by remember(videoId, maxVideoHeight, targetVideoFps, autoQuality) {
+        mutableStateOf(
+            if (autoQuality) "Auto" else qualityLabelForHeight(maxVideoHeight, targetVideoFps)
+        )
+    }
     var currentCaption by remember(videoId) { mutableStateOf("Off") }
     // Captions fetched independently of stream resolution. The WebView fallback is used
     // when the player endpoint rejects a video, but its caption tracks are often still
@@ -231,6 +242,13 @@ fun VideoPlayerScreen(
     var fallbackVttText by remember(videoId) { mutableStateOf<String?>(null) }
     val activeCaptions = details?.captions.orEmpty().ifEmpty { fallbackCaptions }
     val availableCaptions = listOf("Off", "On", "Auto")
+    // The in-player menu offers the same tiers as Settings, capped to what the user allowed
+    // (and forced to Auto when Settings is on Auto).
+    val availableQualities = remember(maxVideoHeight) {
+        listOf("Auto") + listOf(1080, 720, 480, 360)
+            .filter { maxVideoHeight <= 0 || it <= maxVideoHeight }
+            .map { "${it}p" }
+    }
     val latestCaption = rememberUpdatedState(currentCaption)
     val latestCaptionsEnabled = rememberUpdatedState(captionsEnabled)
     val latestActiveCaptions = rememberUpdatedState(activeCaptions)
@@ -267,7 +285,12 @@ fun VideoPlayerScreen(
     val onPlaybackEndedUpdated = rememberUpdatedState(onPlaybackEnded)
 
     val exoPlayer = remember(videoId) {
-        SmartTubeExoPlayerFactory.create(context, context.isTvDevice(), preferredAudioLanguage = preferredAudioLanguage).apply {
+        SmartTubeExoPlayerFactory.create(
+            context = context,
+            isTvDongle = context.isTvDevice(),
+            maxHeight = maxVideoHeight,
+            preferredAudioLanguage = preferredAudioLanguage
+        ).apply {
             // Keep the CPU and network awake in the background; otherwise the decoder
             // stalls once the device dozes and audio silently stops.
             setWakeMode(C.WAKE_MODE_NETWORK)
@@ -338,7 +361,12 @@ fun VideoPlayerScreen(
                             // Try higher-tier StreamAutoResolver (Piped/NewPipe fallback) before surfacing error
                             resolverScope.launch {
                                 val resolution = runCatching {
-                                    StreamAutoResolver(context, okHttpClient).resolve(videoId, startTier = 3, preferredAudioLanguage = preferredAudioLanguage)
+                                    StreamAutoResolver(context, okHttpClient).resolve(
+                                        videoId,
+                                        startTier = 3,
+                                        preferredAudioLanguage = preferredAudioLanguage,
+                                        maxHeight = maxVideoHeight
+                                    )
                                 }.getOrNull()
                                 val candidate = when (resolution) {
                                     is ResolveResult.Success -> when (val source = resolution.source) {
@@ -397,6 +425,15 @@ fun VideoPlayerScreen(
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .setPreferredTextLanguage(null)
             .setPreferredAudioLanguage(targetAudioLang)
+            .build()
+    }
+
+    // Settings can change while a video is open. Update the cap in place instead of
+    // recreating the player (which would drop the current media source and surface).
+    LaunchedEffect(exoPlayer, maxVideoHeight) {
+        val height = if (maxVideoHeight > 0) maxVideoHeight else 2160
+        exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
+            .setMaxVideoSize(((height * 16f / 9f).toInt()).coerceAtLeast(2), height)
             .build()
     }
 
@@ -904,89 +941,76 @@ fun VideoPlayerScreen(
         errorMessage = null
         useFallbackPlayer = false
 
-        var handedOffToResolver = false
-        videoService.loadFullVideo(videoId, visitorData, preferredAudioLanguage = preferredAudioLanguage)
+        val startTime = System.currentTimeMillis()
+        Log.d("FRONTPORCH_PERF", "Video load started for videoId=$videoId at $startTime")
+        videoService.loadFullVideo(
+            videoId = videoId,
+            fallbackVisitorData = visitorData,
+            preferredAudioLanguage = preferredAudioLanguage,
+            maxVideoHeight = maxVideoHeight,
+            targetVideoFps = targetVideoFps
+        )
             .onSuccess { loaded ->
+                val loadTime = System.currentTimeMillis() - startTime
+                Log.d("FRONTPORCH_PERF", "loadFullVideo completed in ${loadTime}ms with ${loaded.candidates.size} candidates")
                 details = loaded
                 candidateIndex = 0
-                // InnerTube's raw player URLs suffer from n-parameter throttling on YouTube's CDN,
-                // causing playback to stall after the first frame. Resolve via StreamAutoResolver
-                // (NewPipe/Piped deobfuscator) first for smooth, unthrottled playback.
-                handedOffToResolver = true
-                resolverScope.launch {
-                    val resolution = runCatching {
-                        StreamAutoResolver(context, okHttpClient).resolve(videoId, preferredAudioLanguage = preferredAudioLanguage)
-                    }.getOrNull()
-                    val candidate = when (resolution) {
-                        is ResolveResult.Success -> when (val source = resolution.source) {
-                            is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
-                                stream = ResolvedStream.Single(source.url),
-                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                clientLabel = "Direct stream (tier ${resolution.tierUsed})"
-                            )
-                            is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
-                                stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
-                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                clientLabel = "Direct stream (tier ${resolution.tierUsed})"
-                            )
-                        }
-                        else -> loaded.candidates.firstOrNull()
-                    }
-                    if (candidate != null) {
-                        candidateIndex = 0
-                        playCandidate(candidate)
-                        errorMessage = null
-                    } else {
-                        errorMessage = "No playable stream found for this video"
-                    }
+
+                val immediateCandidate = loaded.candidates.firstOrNull()
+                if (immediateCandidate != null) {
                     isLoading = false
+                    val playStart = System.currentTimeMillis()
+                    playCandidate(immediateCandidate)
+                    Log.d("FRONTPORCH_PERF", "playCandidate prepared in ${System.currentTimeMillis() - playStart}ms")
+                    errorMessage = null
+                } else {
+                    Log.d("FRONTPORCH_PERF", "0 candidates found, running StreamAutoResolver fallback...")
+                    resolverScope.launch {
+                        val resolveStart = System.currentTimeMillis()
+                        val resolution = runCatching {
+                            StreamAutoResolver(context, okHttpClient).resolve(
+                                videoId,
+                                preferredAudioLanguage = preferredAudioLanguage,
+                                maxHeight = maxVideoHeight
+                            )
+                        }.getOrNull()
+                        Log.d(
+                            "FRONTPORCH_PERF",
+                            "Stream resolution completed in ${System.currentTimeMillis() - resolveStart}ms" +
+                                " (${(resolution as? ResolveResult.Success)?.tierUsed?.let { "tier $it" } ?: "failed"})"
+                        )
+                        val candidate = when (resolution) {
+                            is ResolveResult.Success -> when (val source = resolution.source) {
+                                is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                                    stream = ResolvedStream.Single(source.url),
+                                    userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                    clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                                )
+                                is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                                    stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                                    userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                                    clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                                )
+                            }
+                            else -> null
+                        }
+                        if (candidate != null) {
+                            candidateIndex = 0
+                            playCandidate(candidate)
+                            errorMessage = null
+                        } else {
+                            errorMessage = "No playable stream found for this video"
+                        }
+                        isLoading = false
+                    }
                 }
             }
             .onFailure { err ->
-                val msg = err.message.orEmpty()
-                val botGated = msg.contains("LOGIN_REQUIRED", ignoreCase = true) ||
-                    msg.contains("confirm", ignoreCase = true) ||
-                    msg.contains("bot", ignoreCase = true)
-                if (!botGated) {
-                    errorMessage = msg.ifEmpty { "Failed to load video" }
-                    isLoading = false
-                    return@onFailure
-                }
-                // A bot-gated Innertube response used to fall back to m.youtube.com in a
-                // WebView, which serves real pre/mid/post-roll ads. Resolve direct, ad-free
-                // streams instead and only show an error if every resolver tier fails.
-                handedOffToResolver = true
-                resolverScope.launch {
-                    val resolution = runCatching {
-                        StreamAutoResolver(context, okHttpClient).resolve(videoId, preferredAudioLanguage = preferredAudioLanguage)
-                    }.getOrNull()
-                    val candidate = when (resolution) {
-                        is ResolveResult.Success -> when (val source = resolution.source) {
-                            is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
-                                stream = ResolvedStream.Single(source.url),
-                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                clientLabel = "Direct fallback (tier ${resolution.tierUsed})"
-                            )
-                            is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
-                                stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
-                                userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                clientLabel = "Direct fallback (tier ${resolution.tierUsed})"
-                            )
-                        }
-                        else -> null
-                    }
-                    if (candidate != null) {
-                        candidateIndex = 0
-                        playCandidate(candidate)
-                        errorMessage = null
-                    } else {
-                        errorMessage = msg.ifEmpty { "Failed to load video" }
-                    }
-                    isLoading = false
-                }
+                Log.e("FRONTPORCH_PERF", "loadFullVideo failed: ${err.message}", err)
+                errorMessage = err.message ?: "Failed to load video"
+                isLoading = false
             }
 
-        if (!handedOffToResolver) isLoading = false
         comments = videoService.fetchVideoComments(videoId, visitorData)
     }
 
@@ -1093,6 +1117,9 @@ fun VideoPlayerScreen(
 
                     AndroidView(
                         factory = { ctx ->
+                            // Seed the Web player with the quality from Settings instead of
+                            // a hard-coded 720p that silently overrode the user's choice.
+                            val preferredWebQuality = if (maxVideoHeight > 0) maxVideoHeight else 720
                             WebViewPool.obtain(ctx).apply {
                                 settings.userAgentString = settings.userAgentString
                                     .replace("; wv", "")
@@ -1130,7 +1157,7 @@ fun VideoPlayerScreen(
                                             try {
                                                 var exp = Date.now() + 2592000000;
                                                 localStorage.setItem('yt-player-quality', JSON.stringify({
-                                                    data: JSON.stringify({ quality: 720, previousQuality: 720 }),
+                                                    data: JSON.stringify({ quality: $preferredWebQuality, previousQuality: $preferredWebQuality }),
                                                     expiration: exp,
                                                     creation: Date.now()
                                                 }));
@@ -1336,6 +1363,7 @@ fun VideoPlayerScreen(
                     sponsorSegments = if (sponsorBlockEnabled) activeSegments else emptyList(),
                     currentQuality = currentQuality,
                     currentCaption = currentCaption,
+                    availableQualities = availableQualities,
                     availableCaptions = availableCaptions,
                     onQualitySelected = { q ->
                         currentQuality = q
@@ -1473,12 +1501,20 @@ fun VideoPlayerScreen(
     }
 }
 
+/** Label shown in the player menu for the quality chosen in Settings. */
+private fun qualityLabelForHeight(height: Int, fps: Int): String = when {
+    height <= 0 -> "Auto"
+    fps >= 60 -> "${height}p 60fps"
+    else -> "${height}p"
+}
+
 private fun applyVideoQualityJs(webView: android.webkit.WebView?, quality: String) {
-    val qCode = when (quality) {
-        "1080p" -> "hd1080"
-        "720p" -> "hd720"
-        "480p" -> "large"
-        "360p" -> "medium"
+    val height = Regex("""(\d+)p""").find(quality)?.groupValues?.getOrNull(1)?.toIntOrNull()
+    val qCode = when (height) {
+        1080 -> "hd1080"
+        720 -> "hd720"
+        480 -> "large"
+        360 -> "medium"
         else -> "default"
     }
     webView?.evaluateJavascript(

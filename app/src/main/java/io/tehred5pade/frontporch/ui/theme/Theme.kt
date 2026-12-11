@@ -239,12 +239,7 @@ class ThemePreferences(context: Context) {
     }
 
     fun getProgressBarTheme(): AppProgressBarTheme {
-        val raw = prefs.getString(KEY_PROGRESS_BAR_THEME, null)
-        if (raw != null) {
-            return runCatching { AppProgressBarTheme.valueOf(raw) }
-                .getOrDefault(DEFAULT_PROGRESS_BAR_THEME)
-        }
-        return DEFAULT_PROGRESS_BAR_THEME
+        return AppProgressBarTheme.MINIMAL
     }
 
     fun setProgressBarTheme(theme: AppProgressBarTheme) {

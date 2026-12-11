@@ -74,7 +74,7 @@ class InnerTubeVideoService(
     }
 
     @Volatile
-    private var cachedSessionVisitorData: String? = null
+    private var cachedSessionVisitorData: String? = "CgtCbGR2Rnl3QkVFRSICLUgA"
 
     @Volatile
     private var cachedSessionCookie: String? = null
@@ -118,7 +118,9 @@ class InnerTubeVideoService(
     suspend fun loadFullVideo(
         videoId: String,
         fallbackVisitorData: String? = null,
-        preferredAudioLanguage: String = "en"
+        preferredAudioLanguage: String = "en",
+        maxVideoHeight: Int = 2160,
+        targetVideoFps: Int = 0
     ): Result<FullVideoDetails> = withContext(Dispatchers.IO) {
         val (scrapedVisitor, sessionCookie) = getSessionVisitorData()
         val activeVisitor = scrapedVisitor ?: fallbackVisitorData
@@ -151,14 +153,30 @@ class InnerTubeVideoService(
             }
             captions = parseCaptionTracks(root)
             root.optJSONObject("streamingData")?.let { sd ->
-                parseAdaptiveStream(sd, preferredAudioLanguage)?.let {
+                parseAdaptiveStream(sd, preferredAudioLanguage, maxVideoHeight, targetVideoFps)?.let {
                     candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-adaptive"))
                 }
-                parseMuxedStream(sd)?.let {
+                parseMuxedStream(sd, maxVideoHeight, targetVideoFps)?.let {
                     candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-muxed"))
                 }
             }
         }.onFailure { errors.add("EMBEDDED: ${it.message}") }
+
+        if (candidates.isNotEmpty()) {
+            return@withContext Result.success(
+                FullVideoDetails(
+                    videoId = videoId,
+                    title = title,
+                    channelName = channelName,
+                    viewCount = viewCount,
+                    publishDate = publishDate,
+                    description = description,
+                    captions = captions,
+                    candidates = candidates,
+                    resolvedVisitorData = activeVisitor
+                )
+            )
+        }
 
         // 2. IOS client with sw.js_data visitorData
         if (title == "YouTube Video" || candidates.isEmpty()) {
@@ -192,7 +210,7 @@ class InnerTubeVideoService(
                     if (hlsUrl.isNotEmpty()) {
                         candidates.add(PlayableCandidate(ResolvedStream.Single(hlsUrl), iosUserAgent, "IOS-hls"))
                     }
-                    parseMuxedStream(sd)?.let {
+                    parseMuxedStream(sd, maxVideoHeight, targetVideoFps)?.let {
                         candidates.add(PlayableCandidate(it, iosUserAgent, "IOS-muxed"))
                     }
                 }
@@ -227,10 +245,10 @@ class InnerTubeVideoService(
                 }
                 if (captions.isEmpty()) captions = parseCaptionTracks(root)
                 root.optJSONObject("streamingData")?.let { sd ->
-                    parseAdaptiveStream(sd, preferredAudioLanguage)?.let {
+                    parseAdaptiveStream(sd, preferredAudioLanguage, maxVideoHeight, targetVideoFps)?.let {
                         candidates.add(PlayableCandidate(it, vrUserAgent, "ANDROID_VR-adaptive"))
                     }
-                    parseMuxedStream(sd)?.let {
+                    parseMuxedStream(sd, maxVideoHeight, targetVideoFps)?.let {
                         candidates.add(PlayableCandidate(it, vrUserAgent, "ANDROID_VR-muxed"))
                     }
                 }
@@ -493,10 +511,23 @@ class InnerTubeVideoService(
         }.getOrNull()
     }
 
-    private fun parseAdaptiveStream(streamingData: JSONObject, preferredAudioLanguage: String = "en"): ResolvedStream.Adaptive? {
+    private data class AdaptiveVideo(
+        val url: String,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Int
+    )
+
+    private fun parseAdaptiveStream(
+        streamingData: JSONObject,
+        preferredAudioLanguage: String = "en",
+        maxVideoHeight: Int = 2160,
+        targetFps: Int = 0
+    ): ResolvedStream.Adaptive? {
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
-        var bestVideoUrl: String? = null
-        var bestVideoHeight = 0
+        val cap = if (maxVideoHeight > 0) maxVideoHeight else 2160
+        var bestVideo: AdaptiveVideo? = null
+        var lowestVideo: AdaptiveVideo? = null
         var bestAudioUrl: String? = null
         var bestAudioScore = -1
         var bestAudioBitrate = -1
@@ -520,12 +551,27 @@ class InnerTubeVideoService(
             if (url.isEmpty()) continue
             val mime = item.optString("mimeType")
 
-            if (mime.startsWith("video/mp4") && mime.contains("avc1")) {
+            if (mime.startsWith("video/") &&
+                (mime.contains("avc1") || mime.contains("vp09") || mime.contains("av01"))
+            ) {
                 val height = item.optInt("height", 0)
-                if (height in 1..1080 && height >= bestVideoHeight) {
-                    bestVideoHeight = height
-                    bestVideoUrl = url
+                if (height <= 0) continue
+                val candidate = AdaptiveVideo(
+                    url = url,
+                    height = height,
+                    fps = item.optInt("fps", 0),
+                    bitrate = item.optInt("bitrate", 0)
+                )
+                if (lowestVideo == null || height < lowestVideo!!.height) lowestVideo = candidate
+                if (height > cap) continue
+                val current = bestVideo
+                val better = current == null || when {
+                    height != current.height -> height > current.height
+                    targetFps > 0 && (candidate.fps >= targetFps) != (current.fps >= targetFps) ->
+                        candidate.fps >= targetFps
+                    else -> candidate.bitrate > current.bitrate
                 }
+                if (better) bestVideo = candidate
             } else if (mime.startsWith("audio/mp4") && mime.contains("mp4a")) {
                 val bitrate = item.optInt("bitrate", 0)
                 val audioTrack = item.optJSONObject("audioTrack")
@@ -537,26 +583,45 @@ class InnerTubeVideoService(
                 }
             }
         }
-        return if (bestVideoUrl != null && bestAudioUrl != null) {
-            ResolvedStream.Adaptive(bestVideoUrl, bestAudioUrl)
+        // If every format is above the chosen cap, still play the smallest one rather
+        // than leaving the screen black while the fallback resolver runs.
+        val video = bestVideo ?: lowestVideo
+        return if (video != null && bestAudioUrl != null) {
+            ResolvedStream.Adaptive(video.url, bestAudioUrl)
         } else null
     }
 
-    private fun parseMuxedStream(streamingData: JSONObject): ResolvedStream.Single? {
+    private fun parseMuxedStream(
+        streamingData: JSONObject,
+        maxVideoHeight: Int = 2160,
+        targetFps: Int = 0
+    ): ResolvedStream.Single? {
         val formats = streamingData.optJSONArray("formats") ?: return null
-        var bestUrl: String? = null
-        var bestHeight = 0
+        val cap = if (maxVideoHeight > 0) maxVideoHeight else 2160
+        var best: AdaptiveVideo? = null
+        var lowest: AdaptiveVideo? = null
         for (i in 0 until formats.length()) {
             val item = formats.optJSONObject(i) ?: continue
             val url = item.optString("url")
             if (url.isEmpty()) continue
-            val height = item.optInt("height", 0)
-            if (height >= bestHeight) {
-                bestHeight = height
-                bestUrl = url
+            val candidate = AdaptiveVideo(
+                url = url,
+                height = item.optInt("height", 0),
+                fps = item.optInt("fps", 0),
+                bitrate = item.optInt("bitrate", 0)
+            )
+            if (lowest == null || candidate.height < lowest!!.height) lowest = candidate
+            if (candidate.height > cap || candidate.height <= 0) continue
+            val current = best
+            val better = current == null || when {
+                candidate.height != current.height -> candidate.height > current.height
+                targetFps > 0 && (candidate.fps >= targetFps) != (current.fps >= targetFps) ->
+                    candidate.fps >= targetFps
+                else -> candidate.bitrate > current.bitrate
             }
+            if (better) best = candidate
         }
-        return bestUrl?.let { ResolvedStream.Single(it) }
+        return (best ?: lowest)?.url?.let { ResolvedStream.Single(it) }
     }
 
     private fun extractCommentsRecursive(node: Any?, out: MutableList<VideoComment>) {

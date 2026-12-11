@@ -227,7 +227,7 @@ fun FeedScreen(
 ) {
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
-    val okHttpClient = app.okHttpClient
+    val okHttpClient = app.apiHttpClient
     val isTv = remember(context) { context.isTvDevice() }
 
     val subscriptionsState by viewModel.subscriptions.collectAsState()

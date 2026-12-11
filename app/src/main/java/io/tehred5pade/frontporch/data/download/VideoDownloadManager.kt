@@ -380,7 +380,15 @@ class VideoDownloadManager(
         synchronized(this) {
             if (newPipeReady) return true
             return runCatching {
-                NewPipe.init(NewPipeOkHttpDownloader(okHttpClient), Localization.DEFAULT)
+                // NewPipe extraction is a metadata call, not a media transfer. Give it a hard
+                // deadline so a stalled extractor cannot pin the shared media client for
+                // minutes while the player still shows a black screen.
+                val extractorClient = okHttpClient.newBuilder()
+                    .connectTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+                    .readTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
+                    .callTimeout(20, java.util.concurrent.TimeUnit.SECONDS)
+                    .build()
+                NewPipe.init(NewPipeOkHttpDownloader(extractorClient), Localization.DEFAULT)
 
 
                 newPipeReady = true

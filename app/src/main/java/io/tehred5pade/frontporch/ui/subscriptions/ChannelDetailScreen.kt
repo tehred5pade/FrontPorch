@@ -87,7 +87,7 @@ fun ChannelDetailScreen(
     // Watched fraction per videoId, used for the progress bar on each video thumbnail.
     val progressById by watchProgressRepository.progressFlow.collectAsState(initial = emptyMap())
 
-    val okHttpClient = (LocalContext.current.applicationContext as FrontPorchApp).okHttpClient
+    val okHttpClient = (LocalContext.current.applicationContext as FrontPorchApp).apiHttpClient
 
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
     val videosListState = rememberLazyListState()

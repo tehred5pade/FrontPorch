@@ -47,6 +47,14 @@ object PlaybackSessionHolder {
     private var activeWebViewLease: Long = 0L
     var activeExoPlayer: ExoPlayer? = null
 
+    /**
+     * True while at least one activity is started. When this flips to false the Compose
+     * composition can stop producing frames, so music auto-advance must drive the ExoPlayer
+     * directly instead of swapping the media item through a recomposition.
+     */
+    @Volatile
+    var isAppForeground: Boolean = true
+
     // Registered by MainActivity / PlaybackQueueController for notification Prev/Next taps
     var onSkipPrevious: (() -> Unit)? = null
     var onSkipNext: (() -> Unit)? = null
@@ -117,6 +125,19 @@ object PlaybackSessionHolder {
             durationMs = durationMs.coerceAtLeast(0L),
             hasPrevious = hasPrevious,
             hasNext = hasNext
+        )
+    }
+
+    /**
+     * Updates the notification/lock-screen metadata in place, used when the next track starts
+     * while the UI is in the background and no recomposition happens.
+     */
+    fun updateNowPlaying(videoId: String, title: String, channelName: String) {
+        _nowPlaying.value = NowPlayingMeta(
+            videoId = videoId,
+            title = title,
+            channelName = channelName,
+            isPlaying = true
         )
     }
 

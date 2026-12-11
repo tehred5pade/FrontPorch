@@ -102,9 +102,13 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.zIndex
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.media3.common.MediaItem
 import androidx.navigation.NavType
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
@@ -130,6 +134,11 @@ import io.tehred5pade.frontporch.data.playlist.PlaylistEntry
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository
 import io.tehred5pade.frontporch.data.podcast.PodcastUpdateScheduler
+import io.tehred5pade.frontporch.currentStreamMaxHeight
+import io.tehred5pade.frontporch.currentStreamTargetFps
+import io.tehred5pade.frontporch.isStreamQualityAuto
+import io.tehred5pade.frontporch.data.prefs.MusicQuality
+import io.tehred5pade.frontporch.data.prefs.SongFeedback
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.ai.GeminiRadioService
@@ -160,6 +169,7 @@ import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.PodcastPlayerOverlay
 import io.tehred5pade.frontporch.ui.player.fetchFastYtmAudioUrl
 import io.tehred5pade.frontporch.ui.player.SpeedLimitOverlay
+import io.tehred5pade.frontporch.ui.player.selectMusicQualityCandidate
 import io.tehred5pade.frontporch.ui.player.VideoDetailsAndCommentsSection
 import io.tehred5pade.frontporch.ui.player.VideoPlayerScreen
 import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionBar
@@ -196,6 +206,7 @@ data class ActiveVideoMeta(
     val startAtMs: Long = 0L,
     val localVideoPath: String? = null,
     val isPodcast: Boolean = false,
+    val isMusicTrack: Boolean = false,
     val artworkUrl: String? = null,
     val mediaUrl: String? = null,
     val description: String? = null
@@ -265,10 +276,10 @@ class MainActivity : ComponentActivity() {
         val database = FrontPorchDatabase.getDatabase(applicationContext)
         val subscriptionDao = database.subscriptionsDao()
         val podcastDao = database.podcastDao()
-        val shortsService = InnerTubeShortsService(app.okHttpClient)
+        val shortsService = InnerTubeShortsService(app.apiHttpClient)
         val cachedFeedDao = database.cachedFeedVideoDao()
         val downloadedDao = database.downloadedVideoDao()
-        val feedService = SubscriptionFeedService(app.okHttpClient, cachedFeedDao, downloadedDao)
+        val feedService = SubscriptionFeedService(app.apiHttpClient, cachedFeedDao, downloadedDao)
         val feedCacheStore = FeedCacheStore(applicationContext)
         val watchProgressRepository = WatchProgressRepository(database.watchHistoryDao(), database.downloadedVideoDao())
 
@@ -285,6 +296,24 @@ class MainActivity : ComponentActivity() {
             val navBackStackEntry by navController.currentBackStackEntryAsState()
             val currentRoute = navBackStackEntry?.destination?.route ?: "tabs"
             val scope = rememberCoroutineScope()
+
+            // Compose stops scheduling frames once the activity is stopped. The player listener
+            // still runs, so background auto-advance needs to know whether it can rely on a
+            // recomposition (foreground) or has to swap the media item on the live player.
+            val lifecycleOwner = LocalLifecycleOwner.current
+            DisposableEffect(lifecycleOwner) {
+                val observer = LifecycleEventObserver { _, event ->
+                    when (event) {
+                        Lifecycle.Event.ON_START -> PlaybackSessionHolder.isAppForeground = true
+                        Lifecycle.Event.ON_STOP -> PlaybackSessionHolder.isAppForeground = false
+                        else -> Unit
+                    }
+                }
+                lifecycleOwner.lifecycle.addObserver(observer)
+                PlaybackSessionHolder.isAppForeground =
+                    lifecycleOwner.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+                onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+            }
 
             var activeVideo by remember { mutableStateOf<ActiveVideoMeta?>(null) }
             // Songs played this session (and artist radio stations) form the music queue
@@ -303,6 +332,10 @@ class MainActivity : ComponentActivity() {
             var maybePrefetchAiRadioRef by remember { mutableStateOf<() -> Unit>({}) }
             var skipMusicTrackRef by remember { mutableStateOf<(Int) -> Unit>({}) }
             var prefetchNextMusicTrackRef by remember { mutableStateOf<() -> Unit>({}) }
+            // Dislikes applied during this session. The DataStore flow can lag a frame behind
+            // the tap, so AI Radio filtering also consults these keys to never re-queue a
+            // track the user just disliked.
+            var sessionDislikedSongKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
             var playbackMode by remember { mutableStateOf(PlaybackMode.NORMAL) }
             val queueController = remember { PlaybackQueueController() }
             var isPlayerMinimized by rememberSaveable { mutableStateOf(false) }
@@ -445,6 +478,8 @@ class MainActivity : ComponentActivity() {
             // Settings keeps the mini-player docked above the tab bar like every other tab.
             val currentTabIndex = pagerState.currentPage
             val settledTabIndex = pagerState.settledPage
+            var lastActiveTabIndex by remember { mutableIntStateOf(currentTabIndex) }
+
             LaunchedEffect(currentTabIndex, settledTabIndex) {
                 val currentTab = tabs.getOrNull(currentTabIndex)
                 val settledTab = tabs.getOrNull(settledTabIndex)
@@ -457,11 +492,17 @@ class MainActivity : ComponentActivity() {
                         playerCollapseProgress = 0f
                         playbackMode = PlaybackMode.NORMAL
                     }
+                } else if (currentTabIndex != lastActiveTabIndex) {
+                    if (activeVideo != null && !isPlayerMinimized) {
+                        isPlayerMinimized = true
+                        playerCollapseProgress = 1f
+                    }
                 }
+                lastActiveTabIndex = currentTabIndex
             }
 
-            val searchRepo = remember { YouTubeSearchRepository(app.okHttpClient) }
-            val podcastRepository = remember { ApplePodcastRepository(app.okHttpClient, podcastDao) }
+            val searchRepo = remember { YouTubeSearchRepository(app.apiHttpClient) }
+            val podcastRepository = remember { ApplePodcastRepository(app.apiHttpClient, podcastDao) }
             // Auto-download newly discovered podcast episodes when the user opted in via Settings.
             LaunchedEffect(userSettings.podcastAutoDownloadEnabled) {
                 if (userSettings.podcastAutoDownloadEnabled) {
@@ -516,6 +557,13 @@ class MainActivity : ComponentActivity() {
             fun selectTab(index: Int, fromTabBar: Boolean = false) {
                 val tab = tabs.getOrNull(index) ?: return
                 val isCurrentTab = pagerState.currentPage == index || pagerState.settledPage == index
+
+                // Clicking any tab while a player is expanded auto-collapses it to the mini player.
+                if (activeVideo != null && !isPlayerMinimized) {
+                    isPlayerMinimized = true
+                    playerCollapseProgress = 1f
+                }
+
                 // Re-selecting the current tab reloads it and returns it to the top.
                 // currentPage and settledPage can briefly disagree right after the pager
                 // reattaches from a detail route, so either one is enough to count.
@@ -611,6 +659,20 @@ class MainActivity : ComponentActivity() {
                 playbackMode = PlaybackMode.NORMAL
             }
 
+            fun effectiveDislikedSongKeys(): Set<String> =
+                userSettings.dislikedSongIds + sessionDislikedSongKeys
+
+            // Once DataStore reports the persisted dislikes, the temporary session cache has
+            // done its job and can be dropped (this also lets the Settings/feedback screen
+            // remove a dislike and immediately re-enable the song).
+            LaunchedEffect(userSettings.dislikedSongIds) {
+                if (sessionDislikedSongKeys.isNotEmpty() &&
+                    userSettings.dislikedSongIds.containsAll(sessionDislikedSongKeys)
+                ) {
+                    sessionDislikedSongKeys = emptySet()
+                }
+            }
+
             fun openQueueVideo(
                 item: QueueVideoItem,
                 contextList: List<QueueVideoItem> = emptyList(),
@@ -635,17 +697,15 @@ class MainActivity : ComponentActivity() {
             // The head unit cannot read the online ExoPlayer through PlaybackSessionHolder, so
             // this bridge is the single source of truth for car-side video.
             LaunchedEffect(activeVideo) {
-                // Only real video goes to the head unit; music and podcast playback is already
-                // handled by the media session, so publishing them here would double-play.
                 CarVideoBridge.publish(
                     context.applicationContext,
-                    activeVideo?.takeIf { !it.isPodcast }?.let { video ->
+                    activeVideo?.let { video ->
                         CarVideoInfo(
                             videoId = video.videoId,
                             title = video.title,
                             channelName = video.channelName,
                             startAtMs = video.startAtMs,
-                            isPodcast = false,
+                            isPodcast = video.isPodcast,
                             localVideoPath = video.localVideoPath,
                             mediaUrl = video.mediaUrl,
                             description = video.description
@@ -668,29 +728,30 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            suspend fun resolveYtmAudioStream(videoId: String, preferredAudioLanguage: String): String? = withContext(Dispatchers.IO) {
+            suspend fun resolveYtmAudioStream(
+                videoId: String,
+                preferredAudioLanguage: String,
+                musicQuality: MusicQuality
+            ): String? = withContext(Dispatchers.IO) {
                 runCatching {
                     val watchUrl = "https://music.youtube.com/watch?v=$videoId"
                     val streamInfo = org.schabi.newpipe.extractor.stream.StreamInfo.getInfo(org.schabi.newpipe.extractor.ServiceList.YouTube, watchUrl)
-                    val audioStream = streamInfo.audioStreams
-                        .filter { !it.content.isNullOrBlank() }
-                        .sortedWith(
-                            compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> {
-                                io.tehred5pade.frontporch.player.AudioLanguageMatcher.score(
-                                    preferred = preferredAudioLanguage,
-                                    trackId = it.audioTrackId,
-                                    trackName = it.audioTrackName,
-                                    locale = it.audioLocale,
-                                    isOriginalType = it.audioTrackType ==
-                                        org.schabi.newpipe.extractor.stream.AudioTrackType.ORIGINAL
-                                )
-                            }.thenByDescending {
-                                it.format == org.schabi.newpipe.extractor.MediaFormat.M4A ||
-                                    it.format == org.schabi.newpipe.extractor.MediaFormat.WEBMA_OPUS
-                            }.thenByDescending { it.averageBitrate }
+                    fun score(stream: org.schabi.newpipe.extractor.stream.AudioStream): Int =
+                        io.tehred5pade.frontporch.player.AudioLanguageMatcher.score(
+                            preferred = preferredAudioLanguage,
+                            trackId = stream.audioTrackId,
+                            trackName = stream.audioTrackName,
+                            locale = stream.audioLocale,
+                            isOriginalType = stream.audioTrackType ==
+                                org.schabi.newpipe.extractor.stream.AudioTrackType.ORIGINAL
                         )
-                        .firstOrNull()
-                    audioStream?.content
+                    val candidates = streamInfo.audioStreams.filter { !it.content.isNullOrBlank() }
+                    val bestScore = candidates.maxOfOrNull { score(it) } ?: return@runCatching null
+                    selectMusicQualityCandidate(
+                        candidates = candidates.filter { score(it) == bestScore },
+                        quality = musicQuality,
+                        bitrate = { it.averageBitrate }
+                    )?.content
                 }.getOrNull()
             }
 
@@ -709,6 +770,7 @@ class MainActivity : ComponentActivity() {
                     title = title,
                     channelName = artist,
                     isPodcast = true,
+                    isMusicTrack = true,
                     artworkUrl = thumbnailUrl,
                     mediaUrl = cachedMediaUrl
                 )
@@ -723,8 +785,58 @@ class MainActivity : ComponentActivity() {
                 // Start player UI immediately; PodcastPlayerOverlay resolves the stream when
                 // mediaUrl is null (fast YT music URL first), avoiding an extra blocking hop.
                 playMusicMeta(meta)
+                isPlayerMinimized = false
+                playerCollapseProgress = 0f
+                podcastExpandTick++
                 maybePrefetchAiRadioRef()
                 prefetchNextMusicTrackRef()
+
+                // While the activity is stopped Compose does not recompose, so the overlay never
+                // sees the new videoId. Advance by swapping the live player's media directly and
+                // refresh the notification metadata; the UI catches up when it comes back.
+                val livePlayer = PlaybackSessionHolder.activeExoPlayer
+                if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
+                    scope.launch(Dispatchers.IO) {
+                        val quality = applicationContext.currentMusicQuality(userSettings)
+                        val url = cachedMediaUrl
+                            ?: fetchFastYtmAudioUrl(
+                                app.apiHttpClient,
+                                videoId,
+                                userSettings.preferredAudioLanguage,
+                                quality
+                            )?.first
+                            ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
+                        if (!url.isNullOrBlank()) {
+                            withContext(Dispatchers.Main) {
+                                val stillCurrent = activeVideo?.videoId == videoId
+                                val alreadyLoaded =
+                                    livePlayer.currentMediaItem?.mediaId == videoId &&
+                                        livePlayer.playbackState != androidx.media3.common.Player.STATE_IDLE
+                                if (
+                                    stillCurrent &&
+                                    !alreadyLoaded &&
+                                    PlaybackSessionHolder.activeExoPlayer === livePlayer
+                                ) {
+                                    runCatching {
+                                        livePlayer.setMediaItem(
+                                            MediaItem.Builder()
+                                                .setMediaId(videoId)
+                                                .setUri(url)
+                                                .build()
+                                        )
+                                        livePlayer.prepare()
+                                        livePlayer.play()
+                                        PlaybackSessionHolder.updateNowPlaying(
+                                            videoId = videoId,
+                                            title = title,
+                                            channelName = artist
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
@@ -762,28 +874,31 @@ class MainActivity : ComponentActivity() {
                     return 0
                 }
 
-                val existingTitles = (musicQueueState.queue.map { "${it.title} ${it.channelName}".trim().lowercase() } +
-                    musicQueueState.pending.map { "${it.title} ${it.artist}".trim().lowercase() }).toMutableSet()
+                val disliked = effectiveDislikedSongKeys()
+
+                val existingTitles = (
+                    musicQueueState.queue.map { SongFeedback.normalize("${it.title} ${it.channelName}") } +
+                        musicQueueState.pending.map { SongFeedback.normalize("${it.title} ${it.artist}") }
+                    ).filter { it.isNotBlank() }.toMutableSet()
 
                 val recent = (userSettings.lastPlayedSongIds +
                     musicQueueState.queue.map { "${it.title} ${it.channelName}".trim() } +
                     musicQueueState.pending.map { "${it.title} ${it.artist}".trim() }).toSet()
 
                 val result = GeminiRadioService.generateRadioStation(
-                    okHttpClient = app.okHttpClient,
+                    okHttpClient = app.apiHttpClient,
                     apiKey = apiKey,
                     likedSongs = userSettings.likedSongIds,
-                    dislikedSongs = userSettings.dislikedSongIds,
+                    // Video-id keys are for matching only; keep the prompt readable.
+                    dislikedSongs = SongFeedback.promptText(disliked),
                     recentSongs = recent,
                     count = targetCount
                 )
 
                 val fresh = result.getOrNull().orEmpty()
                     .filterNot { t ->
-                        val key = "${t.title} ${t.artist}".trim().lowercase()
-                        userSettings.dislikedSongIds.contains(t.title) ||
-                            userSettings.dislikedSongIds.contains("${t.title} ${t.artist}".trim()) ||
-                            !existingTitles.add(key)
+                        SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) ||
+                            !existingTitles.add(SongFeedback.normalize("${t.title} ${t.artist}"))
                     }
 
                 if (result.isSuccess && fresh.isNotEmpty()) {
@@ -808,7 +923,14 @@ class MainActivity : ComponentActivity() {
                     withContext(Dispatchers.Main) {
                         musicQueueState.pending = musicQueueState.pending.drop(1)
                     }
+                    // The user may have disliked this suggestion while it sat in the queue.
+                    if (SongFeedback.isDisliked(effectiveDislikedSongKeys(), next.title, next.artist, next.videoId)) {
+                        continue
+                    }
                     val meta = resolveRadioTrack(next) ?: continue
+                    if (SongFeedback.isDisliked(effectiveDislikedSongKeys(), meta.title, meta.channelName, meta.videoId)) {
+                        continue
+                    }
                     val existingIds = musicQueueState.queue.map { it.videoId }.toHashSet()
                     if (!existingIds.add(meta.videoId)) continue
                     withContext(Dispatchers.Main) {
@@ -831,8 +953,14 @@ class MainActivity : ComponentActivity() {
                 if (!next.mediaUrl.isNullOrBlank() || next.videoId.isBlank()) return
                 val videoId = next.videoId
                 scope.launch(Dispatchers.IO) {
-                    val url = fetchFastYtmAudioUrl(app.okHttpClient, videoId, userSettings.preferredAudioLanguage)?.first
-                        ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage)
+                    val quality = applicationContext.currentMusicQuality(userSettings)
+                    val url = fetchFastYtmAudioUrl(
+                        app.apiHttpClient,
+                        videoId,
+                        userSettings.preferredAudioLanguage,
+                        quality
+                    )?.first
+                        ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
                     if (!url.isNullOrBlank()) {
                         withContext(Dispatchers.Main) {
                             musicQueueState.queue = musicQueueState.queue.map {
@@ -920,6 +1048,27 @@ class MainActivity : ComponentActivity() {
                 if (musicQueueState.queue.isEmpty() && musicQueueState.pending.isEmpty() && !musicQueueState.resolvingTrack && !musicQueueState.resolvingNext) {
                     Toast.makeText(context, "No tracks in queue", Toast.LENGTH_SHORT).show()
                     return
+                }
+
+                // Drop any tracks that were disliked after they entered the queue (for example
+                // from Settings) before picking the next one.
+                val dislikedNow = effectiveDislikedSongKeys()
+                if (dislikedNow.isNotEmpty()) {
+                    val keptQueue = musicQueueState.queue.filterNot {
+                        SongFeedback.isDisliked(dislikedNow, it.title, it.channelName, it.videoId)
+                    }
+                    if (keptQueue.size != musicQueueState.queue.size) {
+                        musicQueueState.queue = keptQueue
+                        musicQueueState.pending = musicQueueState.pending.filterNot {
+                            SongFeedback.isDisliked(dislikedNow, it.title, it.artist, it.videoId)
+                        }
+                        val activeId = activeVideo?.videoId
+                        musicQueueState.index = if (activeId.isNullOrBlank()) {
+                            -1
+                        } else {
+                            keptQueue.indexOfFirst { it.videoId == activeId }
+                        }
+                    }
                 }
 
                 val currentIndex = when {
@@ -1028,28 +1177,96 @@ class MainActivity : ComponentActivity() {
             }
             skipMusicTrackRef = { delta -> skipMusicTrack(delta) }
 
+            /**
+             * Immediately removes a newly disliked song from the resolved queue and pending AI
+             * suggestions. If that song is on screen, the next ready track starts right away
+             * instead of waiting for the settings flow to emit.
+             */
+            fun removeDislikedTrackFromQueues(title: String, artist: String, videoId: String) {
+                val dislikedNow = effectiveDislikedSongKeys()
+                fun isBadMeta(meta: ActiveVideoMeta): Boolean =
+                    SongFeedback.isDisliked(dislikedNow, meta.title, meta.channelName, meta.videoId)
+                fun isBadTrack(track: RadioTrack): Boolean =
+                    SongFeedback.isDisliked(dislikedNow, track.title, track.artist, track.videoId)
+
+                val activeWasDisliked = activeVideo?.let { isBadMeta(it) } == true
+                val originalQueue = musicQueueState.queue
+                val removedIndex = originalQueue.indexOfFirst { it.videoId == videoId }
+                val filteredQueue = originalQueue.filterNot(::isBadMeta)
+                // Position after the removed current item in the filtered queue.
+                val nextIndex = when {
+                    removedIndex >= 0 -> originalQueue.take(removedIndex + 1).count { !isBadMeta(it) }
+                    filteredQueue.isEmpty() -> 0
+                    else -> musicQueueState.index.coerceIn(0, filteredQueue.lastIndex)
+                }
+                musicQueueState.pending = musicQueueState.pending.filterNot(::isBadTrack)
+                musicQueueState.queue = filteredQueue
+
+                if (!activeWasDisliked) return
+
+                if (filteredQueue.isEmpty()) {
+                    musicQueueState.index = -1
+                    if (musicQueueState.isAiRadio) {
+                        // Skips/refills will resolve a fresh suggestion that is not disliked.
+                        skipMusicTrack(1)
+                    } else {
+                        stopPlayback()
+                    }
+                    return
+                }
+
+                if (nextIndex !in filteredQueue.indices) {
+                    if (musicQueueState.isAiRadio) {
+                        skipMusicTrack(1)
+                    } else {
+                        stopPlayback()
+                    }
+                    return
+                }
+                val next = filteredQueue[nextIndex]
+                musicQueueState.index = nextIndex
+                openMusicSong(next.videoId, next.title, next.channelName, next.artworkUrl)
+                if (musicQueueState.isAiRadio) maybePrefetchAiRadio()
+            }
+
+            // Catches dislikes set from anywhere (Music rows, Settings) for the song that is
+            // currently playing, so it is removed and skipped even though the player's own
+            // dislike button was not the trigger.
+            LaunchedEffect(userSettings.dislikedSongIds, activeVideo?.videoId) {
+                val current = activeVideo ?: return@LaunchedEffect
+                if (SongFeedback.isDisliked(
+                        effectiveDislikedSongKeys(),
+                        current.title,
+                        current.channelName,
+                        current.videoId
+                    )
+                ) {
+                    removeDislikedTrackFromQueues(current.title, current.channelName, current.videoId)
+                }
+            }
+
             // Normal music queue (playlist/genre/continue listening) - no Gemini refill.
             fun playNormalMusicQueue(tracks: List<RadioTrack>, startIndex: Int = 0) {
                 if (tracks.isEmpty()) return
                 scope.launch(Dispatchers.IO) {
-                    val resolved = tracks.mapIndexedNotNull { index, track ->
-                        val meta = resolveRadioTrack(track) ?: return@mapIndexedNotNull null
-                        index to meta
+                    val disliked = effectiveDislikedSongKeys()
+                    val allowed = tracks.filterNot {
+                        SongFeedback.isDisliked(disliked, it.title, it.artist, it.resolvedVideoId.ifBlank { it.videoId.orEmpty() })
                     }
-                    if (resolved.isEmpty()) return@launch
-                    val metas = resolved.map { it.second }
-                    val originalStart = startIndex.coerceIn(0, tracks.lastIndex)
-                    val mappedStart = resolved.indexOfFirst { it.first >= originalStart }.takeIf { it >= 0 } ?: 0
+                    if (allowed.isEmpty()) return@launch
+                    val startTrack = allowed.getOrNull(startIndex.coerceIn(0, allowed.lastIndex)) ?: allowed.first()
+                    val firstMeta = resolveRadioTrack(startTrack) ?: return@launch
+                    val remaining = allowed.filter { it !== startTrack && it.title != startTrack.title }
+
                     withContext(Dispatchers.Main) {
-                        musicQueueState.queue = metas
-                        musicQueueState.index = mappedStart
+                        musicQueueState.queue = listOf(firstMeta)
+                        musicQueueState.index = 0
                         musicQueueState.isAiRadio = false
-                        musicQueueState.pending = emptyList()
+                        musicQueueState.pending = remaining
                         musicQueueState.pendingSkipDelta = null
                         musicQueueState.resolvingNext = false
                         musicQueueState.resolvingTrack = false
-                        val meta = metas[mappedStart]
-                        openMusicSong(meta.videoId, meta.title, meta.channelName, meta.artworkUrl)
+                        openMusicSong(firstMeta.videoId, firstMeta.title, firstMeta.channelName, firstMeta.artworkUrl)
                         prefetchNextMusicTrackRef()
                     }
                 }
@@ -1060,7 +1277,10 @@ class MainActivity : ComponentActivity() {
             fun playMusicRadioQueue(tracks: List<RadioTrack>) {
                 if (tracks.isEmpty()) return
                 scope.launch(Dispatchers.IO) {
-                    val first = tracks.firstNotNullOfOrNull { resolveRadioTrack(it) }
+                    val disliked = effectiveDislikedSongKeys()
+                    val first = tracks
+                        .filterNot { SongFeedback.isDisliked(disliked, it.title, it.artist, it.videoId) }
+                        .firstNotNullOfOrNull { resolveRadioTrack(it) }
                     if (first == null) {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(context, "Couldn't start radio station", Toast.LENGTH_SHORT).show()
@@ -1116,26 +1336,30 @@ class MainActivity : ComponentActivity() {
                 val apiKey = userSettings.geminiApiKey
                 if (artist.isBlank() || apiKey.isNullOrBlank()) return
                 scope.launch(Dispatchers.IO) {
+                    val disliked = effectiveDislikedSongKeys()
                     val result = GeminiRadioService.generateRadioStation(
-                        okHttpClient = app.okHttpClient,
+                        okHttpClient = app.apiHttpClient,
                         apiKey = apiKey,
                         likedSongs = setOf(artist),
-                        dislikedSongs = userSettings.dislikedSongIds
+                        dislikedSongs = SongFeedback.promptText(disliked)
                     )
                     result.onSuccess { tracks ->
-                        val metas = tracks.take(10).mapNotNull { track: RadioTrack ->
-                            val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
-                            val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull()
-                                ?: return@mapNotNull null
-                            ActiveVideoMeta(
-                                videoId = video.id,
-                                title = track.title,
-                                channelName = track.artist,
-                                isPodcast = true,
-                                artworkUrl = video.thumbnailUrl.ifBlank { track.thumbnailUrl },
-                                mediaUrl = null
-                            )
-                        }
+                        val metas = tracks.take(10)
+                            .filterNot { SongFeedback.isDisliked(disliked, it.title, it.artist, it.videoId) }
+                            .mapNotNull { track: RadioTrack ->
+                                val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
+                                val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull()
+                                    ?: return@mapNotNull null
+                                ActiveVideoMeta(
+                                    videoId = video.id,
+                                    title = track.title,
+                                    channelName = track.artist,
+                                    isPodcast = true,
+                                    artworkUrl = video.thumbnailUrl.ifBlank { track.thumbnailUrl },
+                                    mediaUrl = null
+                                )
+                            }
+                            .filterNot { SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId) }
                         if (metas.isNotEmpty()) {
                             settingsRepository.incrementGeminiApiUsage()
                             withContext(Dispatchers.Main) {
@@ -1196,11 +1420,23 @@ class MainActivity : ComponentActivity() {
             // Notification / lock-screen Prev and Next taps go through the same queue
             // controller as the in-app transport controls.
             DisposableEffect(queueController) {
+                fun musicTrackActive(): Boolean {
+                    val current = activeVideo ?: return false
+                    return musicQueueState.queue.any { it.videoId == current.videoId }
+                }
                 val skipPrevious: () -> Unit = {
-                    queueController.playPrevious()?.let { switchQueueVideo(it) }
+                    if (musicTrackActive()) {
+                        skipMusicTrackRef(-1)
+                    } else {
+                        queueController.playPrevious()?.let { switchQueueVideo(it) }
+                    }
                 }
                 val skipNext: () -> Unit = {
-                    queueController.playNext()?.let { switchQueueVideo(it) }
+                    if (musicTrackActive()) {
+                        skipMusicTrackRef(1)
+                    } else {
+                        queueController.playNext()?.let { switchQueueVideo(it) }
+                    }
                 }
                 PlaybackSessionHolder.onSkipPrevious = skipPrevious
                 PlaybackSessionHolder.onSkipNext = skipNext
@@ -1220,7 +1456,7 @@ class MainActivity : ComponentActivity() {
                     override fun <T : ViewModel> create(modelClass: Class<T>): T {
                         return ShortsViewModel(
                             application = app,
-                            okHttpClient = app.okHttpClient,
+                            okHttpClient = app.apiHttpClient,
                             shortsService = shortsService,
                             settingsRepository = settingsRepository,
                             subscriptionDao = subscriptionDao
@@ -1288,12 +1524,25 @@ class MainActivity : ComponentActivity() {
                 // In landscape mode, status bar is hidden for maximum viewing area.
                 val showStatusBar = !isShortsSection && !isLandscape
                 DisposableEffect(showStatusBar) {
-                    val activityWindow = (ctx as? android.app.Activity)?.window
-                    val controller = activityWindow?.decorView?.windowInsetsController
-                    if (showStatusBar) {
-                        controller?.show(android.view.WindowInsets.Type.statusBars())
-                    } else {
-                        controller?.hide(android.view.WindowInsets.Type.statusBars())
+                    val activity = ctx as? android.app.Activity
+                    if (activity != null) {
+                        val window = activity.window
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.R) {
+                            val controller = window.decorView.windowInsetsController
+                            if (showStatusBar) {
+                                controller?.show(android.view.WindowInsets.Type.statusBars())
+                            } else {
+                                controller?.hide(android.view.WindowInsets.Type.statusBars())
+                            }
+                        } else {
+                            androidx.core.view.WindowCompat.getInsetsController(window, window.decorView).let { controller ->
+                                if (showStatusBar) {
+                                    controller.show(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                                } else {
+                                    controller.hide(androidx.core.view.WindowInsetsCompat.Type.statusBars())
+                                }
+                            }
+                        }
                     }
                     onDispose { }
                 }
@@ -1440,7 +1689,7 @@ class MainActivity : ComponentActivity() {
                                                         emptyList()
                                                     )
                                                 },
-                                                okHttpClient = app.okHttpClient,
+                                                okHttpClient = app.apiHttpClient,
                                                 hazeState = activeHazeState,
                                                 glassStyle = activeGlassStyle,
                                                 topContentPadding = feedTopClearance,
@@ -1504,14 +1753,19 @@ class MainActivity : ComponentActivity() {
                                                             queueController.clear()
                                                             playbackMode = PlaybackMode.NORMAL
                                                             isOfflineVideoPlaying = false
+                                                            val rawMediaUrl = episode.mediaUrl.ifBlank {
+                                                                if (episode.episodeId.contains("::http")) episode.episodeId.substringAfter("::") else ""
+                                                            }
+                                                            val resolvedMediaUrl = ApplePodcastRepository.cleanMediaUrl(rawMediaUrl)
                                                             activeVideo = ActiveVideoMeta(
                                                                 videoId = episode.episodeId,
                                                                 title = episode.title,
                                                                 channelName = episode.podcastTitle,
                                                                 localVideoPath = episode.localVideoPath,
                                                                 isPodcast = true,
+                                                                isMusicTrack = false,
                                                                 artworkUrl = episode.artworkUrl,
-                                                                mediaUrl = episode.mediaUrl,
+                                                                mediaUrl = resolvedMediaUrl,
                                                                 description = episode.description
                                                             )
                                                         }
@@ -1560,7 +1814,7 @@ class MainActivity : ComponentActivity() {
                                                 query = searchQuery,
                                                 onQueryChange = { searchQuery = it },
                                                 searchRepo = searchRepo,
-                                                okHttpClient = app.okHttpClient,
+                                                okHttpClient = app.apiHttpClient,
                                                 downloadManager = downloadManager,
                                                 subscribedChannelIds = subscriptions.map { it.channelId }.toSet(),
                                                 hazeState = activeHazeState,
@@ -1616,7 +1870,7 @@ class MainActivity : ComponentActivity() {
                                                 dao = database.downloadedVideoDao(),
                                                 downloadManager = downloadManager,
                                                 watchProgressRepository = watchProgressRepository,
-                                                okHttpClient = app.okHttpClient,
+                                                okHttpClient = app.apiHttpClient,
                                                 sortNewestFirst = downloadSortNewestFirst,
                                                 hazeState = activeHazeState,
                                                 glassStyle = activeGlassStyle,
@@ -1747,6 +2001,12 @@ class MainActivity : ComponentActivity() {
                                                         settingsRepository.updateMobileStreamHeight(height)
                                                         settingsRepository.updateMobileStreamTargetFps(fps)
                                                     }
+                                                },
+                                                onWifiMusicQualityChanged = { quality ->
+                                                    scope.launch { settingsRepository.updateWifiMusicQuality(quality) }
+                                                },
+                                                onMobileMusicQualityChanged = { quality ->
+                                                    scope.launch { settingsRepository.updateMobileMusicQuality(quality) }
                                                 },
                                                 onWifiDownloadQualityChanged = { height, fps ->
                                                     scope.launch {
@@ -1967,7 +2227,7 @@ class MainActivity : ComponentActivity() {
                                             videoId = audioVideoId,
                                             audioTitle = audioTitle,
                                             shortsService = shortsService,
-                                            okHttpClient = app.okHttpClient,
+                                            okHttpClient = app.apiHttpClient,
                                             visitorData = app.cachedVisitorData,
                                             preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                             sourceTitle = sourceTitle,
@@ -2086,7 +2346,7 @@ class MainActivity : ComponentActivity() {
                 // 3. Frosted tab bar: NavigationRail on right in landscape, NavigationBar on bottom in portrait.
                 if (!isWatchRoute) {
                     if (isLandscape) {
-                        val hideTabBar = (activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer
+                        val hideTabBar = ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) && !isPlayerMinimized
                         val tabBarAlpha = if (hideTabBar) 0f else 1f
                         val tabBarAlignment = if (isTvByConfig) Alignment.CenterStart else Alignment.CenterEnd
                         Box(
@@ -2134,23 +2394,11 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     } else {
-                        // A podcast player is a compact centered sheet, so the tab bar stays
-                        // visible below it even while the player is expanded. Full-screen
-                        // video still fades the bar out on the collapse curve.
-                        val podcastPlaying = activeVideo?.isPodcast == true
-                        val tabBarAlpha = when {
-                            podcastPlaying -> 1f
-                            activeVideo != null -> (playerCollapseProgress * 2.5f).coerceIn(0f, 1f)
-                            hasOfflineFullscreenPlayer -> 0f
-                            else -> 1f
-                        }
-                        // The tab bar's top corners square off as the mini-player docks,
-                        // so the two panels become one continuous glass bar.
-                        val mergeProgress = if (activeVideo != null) playerCollapseProgress else 0f
-                        val tabTopCorner = lerp(20.dp, 0.dp, mergeProgress)
+                        val isVideoPlaying = ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) && !isPlayerMinimized
+                        val tabBarAlpha = if (isVideoPlaying) 0f else 1f
                         val tabBarShape = RoundedCornerShape(
-                            topStart = tabTopCorner,
-                            topEnd = tabTopCorner,
+                            topStart = 0.dp,
+                            topEnd = 0.dp,
                             bottomStart = 0.dp,
                             bottomEnd = 0.dp
                         )
@@ -2158,7 +2406,7 @@ class MainActivity : ComponentActivity() {
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .fillMaxWidth()
-                                .zIndex(if (podcastPlaying || (activeVideo == null && !hasOfflineFullscreenPlayer) || playerCollapseProgress > 0.3f) 3f else -10f)
+                                .zIndex(if (isVideoPlaying) -10f else 3f)
                                 .graphicsLayer { alpha = tabBarAlpha }
                                 .onSizeChanged { size ->
                                     if (size.height > 0) bottomBarHeightPx = size.height
@@ -2167,7 +2415,7 @@ class MainActivity : ComponentActivity() {
                                     hazeState = if (isTvByConfig) null else hazeState,
                                     glassStyle = if (isTvByConfig) null else sharedGlassStyle,
                                     shape = tabBarShape,
-                                    elevation = 10.dp * (1f - mergeProgress)
+                                    elevation = 10.dp
                                 )
                         ) {
                             NavigationBar(
@@ -2249,6 +2497,7 @@ class MainActivity : ComponentActivity() {
                                     description = video.description,
                                     mediaUrl = video.mediaUrl,
                                     localVideoPath = video.localVideoPath,
+                                    isMusicTrack = video.isMusicTrack,
                                     expandTick = podcastExpandTick,
                                     bottomBarHeightPx = bottomBarHeightPx,
                                     navRailWidth = measuredTabBarDp,
@@ -2258,6 +2507,8 @@ class MainActivity : ComponentActivity() {
                                     startAtMs = video.startAtMs,
                                     okHttpClient = app.okHttpClient,
                                     preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                    musicQuality = applicationContext.currentMusicQuality(userSettings),
+                                    isMinimized = isPlayerMinimized,
                                     onMinimizedChange = { isPlayerMinimized = it },
                                     onCollapseProgressChange = { playerCollapseProgress = it },
                                     onExitPlayback = { pos, dur ->
@@ -2269,23 +2520,69 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onClosePlayer = { stopPlayback() },
-                                    isLiked = userSettings.likedSongIds.contains(video.title),
-                                    isDisliked = userSettings.dislikedSongIds.contains(video.title),
+                                    isLiked = SongFeedback.isLiked(
+                                        userSettings.likedSongIds,
+                                        video.title,
+                                        video.channelName,
+                                        video.videoId
+                                    ),
+                                    isDisliked = SongFeedback.isDisliked(
+                                        effectiveDislikedSongKeys(),
+                                        video.title,
+                                        video.channelName,
+                                        video.videoId
+                                    ),
                                     onLikeChanged = { liked ->
+                                        val songKeys = SongFeedback.storageKeys(
+                                            video.title,
+                                            video.channelName,
+                                            video.videoId
+                                        )
+                                        if (liked) sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
                                         scope.launch {
-                                            settingsRepository.toggleLikeSong(video.title, liked)
+                                            settingsRepository.setSongLiked(
+                                                video.title,
+                                                video.channelName,
+                                                video.videoId,
+                                                liked
+                                            )
                                         }
                                     },
                                     onDislikeChanged = { disliked ->
+                                        val songKeys = SongFeedback.storageKeys(
+                                            video.title,
+                                            video.channelName,
+                                            video.videoId
+                                        )
+                                        if (disliked) {
+                                            sessionDislikedSongKeys = sessionDislikedSongKeys + songKeys
+                                            removeDislikedTrackFromQueues(
+                                                video.title,
+                                                video.channelName,
+                                                video.videoId
+                                            )
+                                        } else {
+                                            sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
+                                        }
                                         scope.launch {
-                                            settingsRepository.toggleDislikeSong(video.title, disliked)
-                                            if (disliked) {
-                                                skipMusicTrack(1)
-                                            }
+                                            settingsRepository.setSongDisliked(
+                                                video.title,
+                                                video.channelName,
+                                                video.videoId,
+                                                disliked
+                                            )
                                         }
                                     },
                                     onPreviousTrack = { skipMusicTrack(-1) },
                                     onNextTrack = { skipMusicTrack(1) },
+                                    hasPreviousTrack = musicQueueState.queue.any { it.videoId == video.videoId } &&
+                                        musicQueueState.index > 0,
+                                    hasNextTrack = musicQueueState.queue.any { it.videoId == video.videoId } &&
+                                        (
+                                            (musicQueueState.index + 1) in musicQueueState.queue.indices ||
+                                                musicQueueState.pending.isNotEmpty() ||
+                                                musicQueueState.isAiRadio
+                                            ),
                                     onPlaybackEnded = {
                                         val idx = when {
                                             musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
@@ -2297,7 +2594,7 @@ class MainActivity : ComponentActivity() {
                                     onStartRadio = { artist -> startArtistRadio(artist) }
                                 )
                             } else {
-                                val metadataRepo = remember { VideoMetadataRepository(app.okHttpClient) }
+                                val metadataRepo = remember { VideoMetadataRepository(app.apiHttpClient) }
                                 DraggableVideoPlayerOverlay(
                                     videoId = video.videoId,
                                     title = video.title,
@@ -2306,7 +2603,7 @@ class MainActivity : ComponentActivity() {
                                     localVideoPath = video.localVideoPath,
                                     fallbackTitle = video.title,
                                     fallbackChannel = video.channelName,
-                                    okHttpClient = app.okHttpClient,
+                                    okHttpClient = app.apiHttpClient,
                                     visitorData = shortsViewModel.visitorData,
                                     watchProgressRepository = watchProgressRepository,
                                     bottomBarHeightPx = bottomBarHeightPx,
@@ -2328,9 +2625,13 @@ class MainActivity : ComponentActivity() {
                                         }
                                     },
                                     onPlaybackEnded = onPlaybackEndedForMode,
+                                    isExternallyMinimized = isPlayerMinimized,
                                     onMinimizedChange = { isPlayerMinimized = it },
                                     onCollapseProgressChange = { playerCollapseProgress = it },
                                     preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                    maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                    targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                    autoQuality = applicationContext.isStreamQualityAuto(userSettings),
                                     playerGesturesEnabled = userSettings.playerGesturesEnabled,
                                     commentsContent = {
                                         VideoDetailsAndCommentsSection(
@@ -2351,10 +2652,13 @@ class MainActivity : ComponentActivity() {
                                 channelName = video.channelName,
                                 startAtMs = video.startAtMs,
                                 localVideoPath = video.localVideoPath,
-                                okHttpClient = app.okHttpClient,
+                                okHttpClient = app.apiHttpClient,
                                 visitorData = shortsViewModel.visitorData,
                                 watchProgressRepository = watchProgressRepository,
                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                autoQuality = applicationContext.isStreamQualityAuto(userSettings),
                                 hasPreviousVideo = queueController.hasPrevious,
                                 hasNextVideo = queueController.hasNext,
                                 onPreviousVideo = {
@@ -2385,10 +2689,13 @@ class MainActivity : ComponentActivity() {
                             ) {
                                 VideoPlayerScreen(
                                     videoId = video.videoId,
-                                    okHttpClient = app.okHttpClient,
+                                    okHttpClient = app.apiHttpClient,
                                     visitorData = shortsViewModel.visitorData,
                                     watchProgressRepository = watchProgressRepository,
                                     preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                    maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                    targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                    autoQuality = applicationContext.isStreamQualityAuto(userSettings),
                                     startAtMs = video.startAtMs,
                                     localVideoPath = video.localVideoPath,
                                     fallbackTitle = video.title,

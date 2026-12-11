@@ -1061,7 +1061,7 @@ fun OfflineVideoPlayer(
             .build()
     }
 
-    val exoPlayer = remember {
+    val exoPlayer = remember(currentVideo.videoId) {
         ExoPlayer.Builder(context)
             .setLoadControl(loadControl)
             .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)

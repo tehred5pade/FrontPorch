@@ -480,7 +480,7 @@ fun ShortsScreen(
         }
     }
 
-    val sponsorBlockRepo = remember { SponsorBlockRepository(app.okHttpClient) }
+    val sponsorBlockRepo = remember { SponsorBlockRepository(app.apiHttpClient) }
     val sponsorBlockEnabled by SponsorBlockPreferences.isEnabled.collectAsState()
     val categoryBehaviors by SponsorBlockPreferences.categoryBehaviors.collectAsState()
 
@@ -505,7 +505,7 @@ fun ShortsScreen(
         // Let a quick swipe settle before spending the watch-page + pivot requests on it.
         delay(350L)
         val pivot = withContext(Dispatchers.IO) {
-            fetchShortsAudioPivot(app.okHttpClient, id)
+            fetchShortsAudioPivot(app.apiHttpClient, id)
         }
         pivot?.let { resolved ->
             val displayLabel = resolved.displayTitle(current.title)

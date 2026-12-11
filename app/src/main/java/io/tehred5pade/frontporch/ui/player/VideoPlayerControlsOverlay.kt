@@ -31,7 +31,9 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -213,22 +215,28 @@ fun VideoPlayerControlsOverlay(
                             .align(Alignment.TopEnd)
                             .padding(16.dp)
                     ) {
-                        IconButton(
+                        Surface(
                             onClick = { qualityMenuExpanded = true },
+                            shape = RoundedCornerShape(16.dp),
+                            color = Color.Black.copy(alpha = 0.5f),
                             modifier = Modifier
-                                .size(40.dp)
                                 .focusRequester(qualityFocusRequester)
                                 .focusProperties {
                                     down = playPauseFocusRequester
                                 }
-                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(16.dp)) else Modifier)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.HighQuality,
-                                contentDescription = "Video Quality",
-                                tint = Color.White,
-                                modifier = Modifier.size(24.dp)
-                            )
+                            Box(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = currentQuality,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
                         }
                         DropdownMenu(
                             expanded = qualityMenuExpanded,

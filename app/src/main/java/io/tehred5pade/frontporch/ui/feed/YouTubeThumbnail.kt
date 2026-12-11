@@ -28,7 +28,12 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import okhttp3.Call
 import okhttp3.Cache
@@ -93,13 +98,21 @@ object ThumbnailDiskCache {
     /** Warm the disk/memory caches before the rows are composed. */
     suspend fun prefetch(context: Context, urls: List<String>) = withContext(Dispatchers.IO) {
         val client = get(context)
-        urls.distinct().take(24).forEach { url ->
-            runCatching {
-                client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
-                    if (response.isSuccessful) response.body?.bytes()
+        val permits = Semaphore(4)
+        coroutineScope {
+            urls.distinct().take(24).map { url ->
+                async {
+                    permits.withPermit {
+                        runCatching {
+                            client.newCall(Request.Builder().url(url).get().build()).execute().use { response ->
+                                if (response.isSuccessful) response.body?.bytes()
+                            }
+                        }
+                    }
                 }
-            }
+            }.awaitAll()
         }
+        Unit
     }
 }
 

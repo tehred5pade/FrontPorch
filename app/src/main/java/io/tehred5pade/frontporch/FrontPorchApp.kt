@@ -9,6 +9,7 @@ import io.tehred5pade.frontporch.data.download.VideoDownloadManager
 import io.tehred5pade.frontporch.data.innertube.CaptionTrack
 import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
+import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.CoroutineScope
@@ -54,7 +55,7 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
         val isTv = context.isTvDevice()
         return ImageLoader.Builder(context)
             .components {
-                add(OkHttpNetworkFetcherFactory(callFactory = { okHttpClient }))
+                add(OkHttpNetworkFetcherFactory(callFactory = { imageHttpClient }))
             }
             .memoryCache {
                 MemoryCache.Builder()
@@ -93,6 +94,22 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
         .readTimeout(12, TimeUnit.SECONDS)
         .writeTimeout(15, TimeUnit.SECONDS)
         .callTimeout(20, TimeUnit.SECONDS)
+        .build()
+    /**
+     * Thumbnails, avatars, and other artwork. Image requests are cheap but numerous, so they
+     * get their own pool and hard deadline. Sharing the media client made a single stalled
+     * image download hold a connection for up to five minutes.
+     */
+    val imageHttpClient = OkHttpClient.Builder()
+        .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
+        .dispatcher(okhttp3.Dispatcher().apply {
+            maxRequests = 24
+            maxRequestsPerHost = 8
+        })
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(10, TimeUnit.SECONDS)
+        .writeTimeout(10, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     var cachedVisitorData: String? = null
@@ -194,6 +211,11 @@ fun Context.currentStreamMaxHeight(settings: UserSettings): Int {
     return if (settings.allowHighResContent) configured else minOf(configured, 1080)
 }
 
+/** Whether the Settings stream quality for the current connection is Auto. */
+fun Context.isStreamQualityAuto(settings: UserSettings): Boolean =
+    if (isUnmeteredConnection()) settings.wifiStreamMaxHeight <= 0
+    else settings.mobileStreamMaxHeight <= 0
+
 /** Preferred frame rate for Shorts on the current connection (0 means no explicit preference). */
 fun Context.currentStreamTargetFps(settings: UserSettings): Int {
     val configuredHeight = if (isUnmeteredConnection()) {
@@ -204,6 +226,10 @@ fun Context.currentStreamTargetFps(settings: UserSettings): Int {
     if (configuredHeight <= 0) return autoStreamQuality(settings.allowHighResContent).targetFps
     return if (isUnmeteredConnection()) settings.wifiStreamTargetFps else settings.mobileStreamTargetFps
 }
+
+/** YouTube Music audio quality for the current connection (separate Wi-Fi / mobile choices). */
+fun Context.currentMusicQuality(settings: UserSettings): MusicQuality =
+    if (isUnmeteredConnection()) settings.wifiMusicQuality else settings.mobileMusicQuality
 
 /**
  * Caps downloads to the quality the user chose in Settings for the current connection.
@@ -256,7 +282,7 @@ suspend fun fetchVisitorData(okHttpClient: OkHttpClient): String? = withContext(
 private fun hasMatchingAudioTrack(root: JSONObject, preferredAudioLanguage: String): Boolean = true
 
 @Volatile
-private var cachedPlayerVisitorData: String? = null
+private var cachedPlayerVisitorData: String? = "CgtCbGR2Rnl3QkVFRSICLUgA"
 @Volatile
 private var cachedPlayerCookie: String? = null
 
@@ -308,9 +334,9 @@ suspend fun resolveShortStream(
     }
 
     val clients = listOf(
-        Triple("IOS", "20.10.4", "5") to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
         Triple("ANDROID_VR", "1.61.48", "28") to "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
-        Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)"
+        Triple("IOS", "20.10.4", "5") to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     )
 
     // Same browser-equivalent session the long-form player uses; the old visitor_id token

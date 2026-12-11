@@ -102,9 +102,13 @@ fun DraggableVideoPlayerOverlay(
     onNextVideo: () -> Unit = {},
     onClosePlayer: () -> Unit,
     onPlaybackEnded: () -> Unit = {},
+    isExternallyMinimized: Boolean = false,
     onMinimizedChange: (Boolean) -> Unit,
     onCollapseProgressChange: (Float) -> Unit = {},
     preferredAudioLanguage: String = "en",
+    maxVideoHeight: Int = 2160,
+    targetVideoFps: Int = 0,
+    autoQuality: Boolean = false,
     startAtMs: Long = 0L,
     localVideoPath: String? = null,
     fallbackTitle: String? = null,
@@ -171,6 +175,14 @@ fun DraggableVideoPlayerOverlay(
 
     LaunchedEffect(isMinimized) {
         onMinimizedChange(isMinimized)
+    }
+
+    LaunchedEffect(isExternallyMinimized) {
+        if (isExternallyMinimized && collapseProgress.floatValue < 0.99f) {
+            settleCollapse(1f)
+        } else if (!isExternallyMinimized && collapseProgress.floatValue > 0.01f) {
+            settleCollapse(0f)
+        }
     }
 
     // Publish the raw drag progress so the bottom tab bar can cross-fade with
@@ -593,6 +605,9 @@ fun DraggableVideoPlayerOverlay(
                         visitorData = visitorData,
                         watchProgressRepository = watchProgressRepository,
                         preferredAudioLanguage = preferredAudioLanguage,
+                        maxVideoHeight = maxVideoHeight,
+                        targetVideoFps = targetVideoFps,
+                        autoQuality = autoQuality,
                         startAtMs = startAtMs,
                         localVideoPath = localVideoPath,
                         fallbackTitle = fallbackTitle,
