@@ -48,7 +48,9 @@ data class ResolvedShortStream(
     val channelTitle: String = "",
     /** Must match the client that produced the URLs; Googlevideo CDN rejects a different UA. */
     val userAgent: String = "",
-    val cookieHeader: String? = null
+    val cookieHeader: String? = null,
+    /** False when no track in the preferred language was available (only original/default audio). */
+    val hasPreferredAudio: Boolean = false
 )
 
 class FrontPorchApp : Application(), SingletonImageLoader.Factory {
@@ -341,6 +343,13 @@ suspend fun resolveShortStream(
         "en"
     }
 
+    // Shorts must start quickly. A dead/bot-gated client should fail in a couple of seconds
+    // instead of holding the shared API client's 20s call timeout.
+    val playerClient = okHttpClient.newBuilder()
+        .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+        .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+
     val clients = listOf(
         Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
         Triple("ANDROID_VR", "1.61.48", "28") to "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
@@ -349,7 +358,7 @@ suspend fun resolveShortStream(
 
     // Same browser-equivalent session the long-form player uses; the old visitor_id token
     // alone is what produced UNPLAYABLE / "not a bot" responses for every Short.
-    val (sessionVisitor, sessionCookie) = fetchPlayerSession(okHttpClient)
+    val (sessionVisitor, sessionCookie) = fetchPlayerSession(playerClient)
     val activeVisitor = sessionVisitor ?: visitorData
 
     var lastError = "Unknown error"
@@ -396,7 +405,7 @@ suspend fun resolveShortStream(
             .post(jsonBody.toRequestBody("application/json".toMediaType()))
             .build()
 
-        val response = runCatching { okHttpClient.newCall(request).execute() }.getOrNull()
+        val response = runCatching { playerClient.newCall(request).execute() }.getOrNull()
         if (response == null) {
             lastError = "$clientName: request failed"
             continue
@@ -484,7 +493,7 @@ suspend fun resolveShortStream(
                     }
                 }
                 if (bestMuxedUrl != null && !preferSpecificAudio) {
-                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
+                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = true))
                 }
             }
 
@@ -495,7 +504,7 @@ suspend fun resolveShortStream(
                 var bestVideoHeight = 0
                 var bestVideoFpsScore = -1
                 var smallestVideoUrl: String? = null
-                var smallestVideoHeight = Int.MAX_VALUE
+                var smallestVideoRank = Int.MAX_VALUE
 
                 var bestAudioUrl: String? = null
                 var bestAudioScore = -1
@@ -506,22 +515,26 @@ suspend fun resolveShortStream(
                     val url = item.optString("url").ifEmpty { continue }
                     val mime = item.optString("mimeType")
 
-                    if (mime.startsWith("video/mp4") && mime.contains("avc1")) {
+                    if (mime.startsWith("video/") && !mime.contains("av01")) {
                         val height = item.optInt("height", 0)
                         val fpsScore = frameRateScore(item.optInt("fps", 30))
+                        // AVC first, but accept VP9/WebM when YouTube has no AVC variant.
+                        val codecScore = if (mime.contains("avc1")) 1 else 0
+                        val rank = codecScore * 1_000_000 + height
                         if (height in 1..maxHeight &&
-                            (height > bestVideoHeight ||
-                                (height == bestVideoHeight && fpsScore > bestVideoFpsScore))
+                            (rank > bestVideoHeight ||
+                                (rank == bestVideoHeight && fpsScore > bestVideoFpsScore))
                         ) {
-                            bestVideoHeight = height
+                            bestVideoHeight = rank
                             bestVideoFpsScore = fpsScore
                             bestVideoUrl = url
                         }
-                        if (height in 1 until smallestVideoHeight) {
-                            smallestVideoHeight = height
+                        val smallestRank = codecScore * 1_000_000 + height
+                        if (height > 0 && smallestRank < smallestVideoRank) {
+                            smallestVideoRank = smallestRank
                             smallestVideoUrl = url
                         }
-                    } else if (mime.startsWith("audio/mp4") && mime.contains("mp4a")) {
+                    } else if (mime.startsWith("audio/")) {
                         val bitrate = item.optInt("bitrate", 0)
                         val audioTrack = item.optJSONObject("audioTrack")
                         val isDefault = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false)
@@ -546,7 +559,15 @@ suspend fun resolveShortStream(
                 // If nothing fits the cap, take the smallest available variant rather than dropping the Short.
                 val videoUrl = bestVideoUrl ?: smallestVideoUrl
                 if (videoUrl != null && bestAudioUrl != null) {
-                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Adaptive(videoUrl, bestAudioUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
+                    return@withContext Result.success(ResolvedShortStream(
+                        ResolvedStream.Adaptive(videoUrl, bestAudioUrl),
+                        captions,
+                        resolvedChannelId,
+                        resolvedChannelTitle,
+                        userAgent,
+                        sessionCookie,
+                        hasPreferredAudio = bestAudioScore >= 3
+                    ))
                 }
             }
 
@@ -554,13 +575,13 @@ suspend fun resolveShortStream(
             //    extra manifest round-trip delays first frame when a direct URL is available.
             val hls = streamingData.optString("hlsManifestUrl")
             if (hls.isNotEmpty()) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = true))
             }
 
             // A specific dub was requested and no adaptive pair was available: a muxed
             // stream still beats dropping playback, even though it carries original audio.
             if (bestMuxedUrl != null) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = false))
             }
         }
 

@@ -4,25 +4,22 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.pm.PackageManager
+import android.location.Location
+import android.location.LocationListener
+import android.location.LocationManager
 import android.os.Looper
 import androidx.car.app.CarContext
 import androidx.car.app.hardware.CarHardwareManager
 import androidx.car.app.hardware.common.CarValue
 import androidx.car.app.hardware.info.Speed
 import androidx.core.content.ContextCompat
-import com.google.android.gms.location.LocationCallback
-import com.google.android.gms.location.LocationRequest
-import com.google.android.gms.location.LocationResult
-import com.google.android.gms.location.LocationServices
-import com.google.android.gms.location.Priority
 import kotlin.math.roundToInt
 
 /**
  * Tracks the current vehicle speed and GPS position.
  *
- * Works with any [Context]: when a car app [CarContext] is available the vehicle speed
- * sensor is preferred, otherwise speed falls back to the GPS fix. The Compose player
- * overlay uses a normal Activity context, so this can no longer require a CarContext.
+ * Uses only platform APIs: the car's speed sensor when a [CarContext] is available, otherwise
+ * Android's [LocationManager]. No Google Play services dependency is required.
  */
 class CarSpeedTracker(private val context: Context) {
 
@@ -44,16 +41,15 @@ class CarSpeedTracker(private val context: Context) {
                 ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) == PackageManager.PERMISSION_GRANTED
 
     private var hasCarSensorSpeed = false
-    private val fusedClient = LocationServices.getFusedLocationProviderClient(context)
+    private val locationManager = context.getSystemService(Context.LOCATION_SERVICE) as? LocationManager
 
-    private val locationCallback = object : LocationCallback() {
-        override fun onLocationResult(result: LocationResult) {
-            val loc = result.lastLocation ?: return
-            lastLat = loc.latitude
-            lastLon = loc.longitude
-            if (!hasCarSensorSpeed && loc.hasSpeed()) {
+    private val locationListener = object : LocationListener {
+        override fun onLocationChanged(location: Location) {
+            lastLat = location.latitude
+            lastLon = location.longitude
+            if (!hasCarSensorSpeed && location.hasSpeed()) {
                 hasSpeedReading = true
-                currentSpeedMph = (loc.speed * 2.23694f).roundToInt()
+                currentSpeedMph = (location.speed * 2.23694f).roundToInt()
             }
         }
     }
@@ -79,21 +75,30 @@ class CarSpeedTracker(private val context: Context) {
             }
         }
 
-        // 2. Run GPS updates only if location permission is granted
+        // 2. Run GPS/network updates only if location permission is granted.
         if (hasLocationPermission) {
             runCatching {
-                val request = LocationRequest.Builder(Priority.PRIORITY_HIGH_ACCURACY, 1_000L)
-                    .setMinUpdateIntervalMillis(500L)
-                    .build()
-
-                fusedClient.requestLocationUpdates(request, locationCallback, Looper.getMainLooper())
+                val provider = if (ContextCompat.checkSelfPermission(
+                        context,
+                        Manifest.permission.ACCESS_FINE_LOCATION
+                    ) == PackageManager.PERMISSION_GRANTED
+                ) {
+                    LocationManager.GPS_PROVIDER
+                } else {
+                    LocationManager.NETWORK_PROVIDER
+                }
+                locationManager?.requestLocationUpdates(
+                    provider,
+                    1_000L,
+                    0f,
+                    locationListener,
+                    Looper.getMainLooper()
+                )
             }
         }
     }
 
     fun stop() {
-        runCatching {
-            fusedClient.removeLocationUpdates(locationCallback)
-        }
+        runCatching { locationManager?.removeUpdates(locationListener) }
     }
 }

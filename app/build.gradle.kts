@@ -41,6 +41,11 @@ android {
         compose = true
     }
     buildToolsVersion = "36.0.0"
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+        }
+    }
 }
 
 ksp {
@@ -73,7 +78,6 @@ dependencies {
     implementation(libs.androidx.media3.session)
     implementation(libs.androidx.media)
     implementation(libs.androidx.car.app)
-    implementation(libs.play.services.location)
     implementation(libs.guava)
 
     // Ktor & Serialization
@@ -103,6 +107,9 @@ dependencies {
     testImplementation(libs.junit)
     // Real org.json implementation for parser tests; the Android stub throws on every method.
     testImplementation("org.json:json:20240303")
+    testImplementation(libs.robolectric)
+    testImplementation(libs.androidx.test.core.ktx)
+    testImplementation(libs.androidx.test.ext.junit.ktx)
     androidTestImplementation(platform(libs.androidx.compose.bom))
     androidTestImplementation(libs.androidx.compose.ui.test.junit4)
     androidTestImplementation(libs.androidx.espresso.core)

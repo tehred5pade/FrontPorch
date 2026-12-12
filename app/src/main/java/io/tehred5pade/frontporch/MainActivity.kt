@@ -57,6 +57,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
@@ -70,6 +71,7 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
@@ -109,8 +111,10 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
 import androidx.compose.ui.zIndex
+import androidx.car.app.connection.CarConnection
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.Observer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.compose.LocalLifecycleOwner
@@ -378,6 +382,19 @@ class MainActivity : ComponentActivity() {
             val isTvByConfig = remember(applicationContext) {
                 applicationContext.isTvDevice()
             }
+
+            // Android Auto projects this Activity onto the head unit. The classic bottom/right
+            // rail is hard to reach there, so car sessions get a docked top tab bar instead.
+            var isAndroidAuto by remember { mutableStateOf(false) }
+            DisposableEffect(Unit) {
+                val connection = CarConnection(applicationContext)
+                val observer = Observer<Int> { type ->
+                    isAndroidAuto = type == CarConnection.CONNECTION_TYPE_PROJECTION
+                }
+                connection.type.observeForever(observer)
+                onDispose { connection.type.removeObserver(observer) }
+            }
+
             val tabs = remember(userSettings.enabledTabs, isTvByConfig) {
                 AppTab.entries.filter { tab ->
                     if (isTvByConfig && (tab == AppTab.SHORTS || tab == AppTab.DOWNLOADS)) {
@@ -2175,9 +2192,6 @@ class MainActivity : ComponentActivity() {
                                                 onSponsorBlockChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateSponsorBlock(enabled) }
                                                 },
-                                                onAudioLanguageChanged = { code ->
-                                                    scope.launch { settingsRepository.updatePreferredAudioLanguage(code) }
-                                                },
                                                 onWifiQualityChanged = { height, fps ->
                                                     scope.launch {
                                                         settingsRepository.updateWifiStreamHeight(height)
@@ -2531,9 +2545,97 @@ class MainActivity : ComponentActivity() {
                 // Search now lives in its own centered tab, Channels is opened from
                 // Settings, and Downloads has its own sort control. No top pill is needed.
 
-                // 3. Frosted tab bar: NavigationRail on right in landscape, NavigationBar on bottom in portrait.
+                // 3. Frosted tab bar. Android Auto gets a docked top bar; a playing video
+                // replaces it with a close button overlaid on the player.
                 if (!isWatchRoute) {
-                    if (isLandscape) {
+                    if (isAndroidAuto) {
+                        val isVideoPlaying =
+                            ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) &&
+                                !isPlayerMinimized
+                        if (isVideoPlaying) {
+                            IconButton(
+                                onClick = { stopPlayback() },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .zIndex(8f)
+                                    .padding(top = 8.dp, end = 12.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                                        CircleShape
+                                    )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Close,
+                                    contentDescription = "Close video",
+                                    tint = scheme.onSurface
+                                )
+                            }
+                        } else {
+                            // Search lives in its own top-right button on Android Auto so it
+                            // never collides with the speed overlay at the lower right.
+                            val autoTabs = tabs.filter { it != AppTab.SEARCH }
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .zIndex(3f)
+                                    .frostedGlass(
+                                        hazeState = if (isTvByConfig) null else hazeState,
+                                        glassStyle = if (isTvByConfig) null else sharedGlassStyle,
+                                        shape = androidx.compose.ui.graphics.RectangleShape,
+                                        elevation = 10.dp
+                                    )
+                            ) {
+                                NavigationBar(
+                                    containerColor = Color.Transparent,
+                                    contentColor = scheme.onSurface,
+                                    tonalElevation = 0.dp,
+                                    windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
+                                    modifier = Modifier
+                                        .height(56.dp)
+                                        .padding(end = 56.dp)
+                                ) {
+                                    autoTabs.forEach { tab ->
+                                        val pageIndex = tabs.indexOf(tab)
+                                        val isSelected = pagerState.currentPage == pageIndex
+                                        NavigationBarItem(
+                                            selected = isSelected,
+                                            onClick = { selectTab(pageIndex, fromTabBar = true) },
+                                            icon = {
+                                                Icon(
+                                                    imageVector = tab.icon,
+                                                    contentDescription = tab.label
+                                                )
+                                            },
+                                            alwaysShowLabel = false,
+                                            colors = NavigationBarItemDefaults.colors(
+                                                selectedIconColor = scheme.primary,
+                                                indicatorColor = scheme.primaryContainer,
+                                                unselectedIconColor = scheme.onSurface
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                            IconButton(
+                                onClick = { selectTabByAppTab(AppTab.SEARCH) },
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .zIndex(4f)
+                                    .padding(top = 8.dp, end = 12.dp)
+                                    .background(
+                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
+                                        CircleShape
+                                    )
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Default.Search,
+                                    contentDescription = "Search",
+                                    tint = scheme.onSurface
+                                )
+                            }
+                        }
+                    } else if (isLandscape) {
                         val hideTabBar = ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) && !isPlayerMinimized
                         val tabBarAlpha = if (hideTabBar) 0f else 1f
                         val tabBarAlignment = if (isTvByConfig) Alignment.CenterStart else Alignment.CenterEnd

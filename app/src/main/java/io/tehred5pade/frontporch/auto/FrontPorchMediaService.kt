@@ -312,6 +312,29 @@ class FrontPorchMediaService : MediaLibraryService() {
     // Media item helpers
     // ------------------------------------------------------------------------------------
 
+    /**
+     * Subscription items are videos, not songs. A MediaBrowser session has no surface to render
+     * video, so resolving them here is what produced audio-only playback. Hand the video to the
+     * Car App video screen instead.
+     */
+    private fun routeVideoToCar(item: MediaItem): Boolean {
+        val kind = item.mediaId.substringBefore(':', "")
+        if (kind != "sub" && kind != KIND_SUBSCRIPTION) return false
+        val videoId = item.mediaId.substringAfter(':', "")
+            .takeIf { it.matches(VIDEO_ID_REGEX) } ?: return false
+        FrontPorchCarAppService.requestVideoPlayback(
+            applicationContext,
+            CarVideoInfo(
+                videoId = videoId,
+                title = item.mediaMetadata.title?.toString().orEmpty().ifBlank { videoId },
+                channelName = item.mediaMetadata.artist?.toString().orEmpty(),
+                startAtMs = 0L
+            )
+        )
+        player?.stop()
+        return true
+    }
+
     private fun placeholderUri(mediaId: String): Uri = Uri.Builder()
         .scheme(RESOLVE_SCHEME)
         .authority("resolve")
@@ -482,6 +505,14 @@ class FrontPorchMediaService : MediaLibraryService() {
         ): ListenableFuture<MediaItemsWithStartPosition> {
             val future = SettableFuture.create<MediaItemsWithStartPosition>()
             serviceScope.launch {
+                // Android Auto's media UI can only render audio. When a subscription *video*
+                // is tapped, hand it to the head-unit video surface and play nothing here.
+                val target = mediaItems.getOrNull(startIndex) ?: mediaItems.firstOrNull()
+                if (target != null && FrontPorchCarAppService.hasActiveSession() && routeVideoToCar(target)) {
+                    prefs.edit().remove(KEY_LAST_MEDIA_ID).apply()
+                    future.set(MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET))
+                    return@launch
+                }
                 val resolved = withContext(Dispatchers.IO) {
                     runCatching { buildPlaybackQueue(mediaItems, startIndex, startPositionMs) }
                         .getOrElse { error ->

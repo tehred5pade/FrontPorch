@@ -64,7 +64,13 @@ suspend fun resolveShortStreamForPlayback(
             preferredAudioLanguage,
             targetFps
         )
-        if (direct.isSuccess) return@withContext direct
+        val stream = direct.getOrNull()
+        // A resolved URL can still 403 on the device (IP/session bound). Verify with a cheap
+        // 1-byte probe before handing it to ExoPlayer; that avoids a failed playback plus a
+        // slow re-resolve after the player reports the error.
+        if (stream != null && directStreamIsPlayable(stream, app.apiHttpClient)) {
+            return@withContext direct
+        }
     }
 
     val proxied = resolveShortStreamViaInvidious(app.apiHttpClient, videoId, maxHeight, targetFps, preferredAudioLanguage)
@@ -73,6 +79,35 @@ suspend fun resolveShortStreamForPlayback(
     val directError = if (forceInvidious) "skipped (CDN 403)" else "no direct stream"
     val proxyError = proxied.exceptionOrNull()?.message ?: "unknown Invidious error"
     Result.failure(Exception("Direct: $directError; Invidious: $proxyError"))
+}
+
+/** Quick check that a resolved URL is actually readable from this device/network. */
+private fun directStreamIsPlayable(
+    stream: ResolvedShortStream,
+    httpClient: OkHttpClient
+): Boolean {
+    val urls = when (val s = stream.stream) {
+        is ResolvedStream.Single -> listOf(s.url)
+        is ResolvedStream.Adaptive -> listOf(s.videoUrl, s.audioUrl)
+    }
+    val probeClient = httpClient.newBuilder()
+        .callTimeout(2, TimeUnit.SECONDS)
+        .build()
+    return urls.all { url ->
+        runCatching {
+            val request = Request.Builder()
+                .url(url)
+                .header("User-Agent", stream.userAgent.ifBlank { INVIDIOUS_UA })
+                .apply {
+                    stream.cookieHeader?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+                    header("Range", "bytes=0-0")
+                }
+                .build()
+            probeClient.newCall(request).execute().use { response ->
+                response.code in 200..299
+            }
+        }.getOrDefault(false)
+    }
 }
 
 /**
@@ -151,10 +186,16 @@ private suspend fun resolveShortStreamViaInvidious(
     val hosts = orderedInvidiousHosts(okHttpClient)
     if (hosts.isEmpty()) return Result.failure(Exception("no Invidious instances available"))
 
+    // One dead instance must not stall the next Short for the full API client timeout.
+    val hostClient = okHttpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(8, TimeUnit.SECONDS)
+        .build()
+
     var lastError = "no Invidious response"
     for (host in hosts) {
         val response = runCatching {
-            okHttpClient.newCall(
+            hostClient.newCall(
                 Request.Builder()
                     .url("$host/api/v1/videos/$videoId$INVIDIOUS_LOCAL_API")
                     .header("User-Agent", INVIDIOUS_UA)
@@ -246,13 +287,13 @@ private fun streamFromInvidiousResponse(
             }
         }
         if (bestProgressiveUrl != null && !preferSpecificAudio) {
-            return ResolvedShortStream(ResolvedStream.Single(bestProgressiveUrl), captions, channelId, channelTitle, INVIDIOUS_UA)
+            return ResolvedShortStream(ResolvedStream.Single(bestProgressiveUrl), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = true)
         }
     }
 
     val adaptive = root.optJSONArray("adaptiveFormats")
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
         }
     var bestVideoUrl: String? = null
     var bestVideoScore = -1
@@ -261,6 +302,7 @@ private fun streamFromInvidiousResponse(
 
     var bestAudioUrl: String? = null
     var bestAudioScore = -1
+    var bestAudioLanguageScore = -1
 
     for (i in 0 until adaptive.length()) {
         val format = adaptive.optJSONObject(i) ?: continue
@@ -300,6 +342,7 @@ private fun streamFromInvidiousResponse(
             val audioScore = languageScore * 1_000_000 + codecBonus + bitrate
             if (audioScore > bestAudioScore) {
                 bestAudioScore = audioScore
+                bestAudioLanguageScore = languageScore
                 bestAudioUrl = url
             }
         }
@@ -307,18 +350,19 @@ private fun streamFromInvidiousResponse(
 
     val videoUrl = bestVideoUrl ?: smallestVideoUrl
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
         }
     val audioUrl = bestAudioUrl
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
         }
     return ResolvedShortStream(
         ResolvedStream.Adaptive(videoUrl, audioUrl),
         captions,
         channelId,
         channelTitle,
-        INVIDIOUS_UA
+        INVIDIOUS_UA,
+        hasPreferredAudio = bestAudioLanguageScore >= 3
     )
 }
 

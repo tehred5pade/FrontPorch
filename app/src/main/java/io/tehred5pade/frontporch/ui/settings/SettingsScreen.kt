@@ -162,7 +162,6 @@ fun SettingsScreen(
     onHighlightColorSelected: (AppHighlightColor) -> Unit,
     onProgressBarThemeSelected: (AppProgressBarTheme) -> Unit,
     onSponsorBlockChanged: (Boolean) -> Unit,
-    onAudioLanguageChanged: (String) -> Unit = {},
     onWifiQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onWifiMusicQualityChanged: (MusicQuality) -> Unit = {},
@@ -250,16 +249,7 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        // 1. Audio Language Section (Top of the list)
-        item {
-            AudioLanguageCard(
-                selectedLanguage = userSettings.preferredAudioLanguage,
-                onLanguageSelected = onAudioLanguageChanged,
-                onExpandedChanged = { onBackOverlayChanged("settings-audio-menu", it) }
-            )
-        }
-
-        // 2. Stream & Download Quality Section (2 columns: Wi-Fi vs Mobile)
+        // Stream & Download Quality Section (2 columns: Wi-Fi vs Mobile)
         item {
             QualitySettingsCard(
                 wifiQualityHeight = userSettings.wifiStreamMaxHeight,
@@ -510,102 +500,6 @@ fun SettingsScreen(
         SponsorBlockSubMenuDialog(
             onDismiss = { showSponsorBlockSubMenu = false }
         )
-    }
-}
-
-@Composable
-fun AudioLanguageCard(
-    selectedLanguage: String,
-    onLanguageSelected: (String) -> Unit,
-    onExpandedChanged: (Boolean) -> Unit = {}
-) {
-    val languages = listOf(
-        "en" to "English",
-        "es" to "Spanish",
-        "fr" to "French",
-        "de" to "German",
-        "ja" to "Japanese",
-        "pt" to "Portuguese",
-        "it" to "Italian",
-        "ru" to "Russian",
-        "ko" to "Korean",
-        "hi" to "Hindi",
-        "zh" to "Chinese",
-        "auto" to "Default / Original"
-    )
-    var expanded by remember { mutableStateOf(false) }
-    DisposableEffect(expanded) {
-        onExpandedChanged(expanded)
-        onDispose { onExpandedChanged(false) }
-    }
-    val currentLabel = languages.firstOrNull { it.first == selectedLanguage }?.second ?: selectedLanguage
-
-    val context = LocalContext.current
-    val isTv = remember(context) { context.isTvDevice() }
-
-    Surface(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        shape = RoundedCornerShape(14.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp)) {
-            SettingsText(
-                text = "Audio Language",
-                style = MaterialTheme.typography.titleMedium
-            )
-            Spacer(modifier = Modifier.height(4.dp))
-            SettingsText(
-                text = "Forced in all streams, shorts, and downloads.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Box(modifier = Modifier.fillMaxWidth()) {
-                OutlinedButton(
-                    onClick = { expanded = true },
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        SettingsText(text = currentLabel, style = MaterialTheme.typography.bodyMedium)
-                        Icon(Icons.Default.ArrowDropDown, contentDescription = null)
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.TopEnd)
-                        .padding(top = 48.dp)
-                        .zIndex(2f)
-                ) {
-                    InlineMenu(
-                        expanded = expanded,
-                        onDismiss = { expanded = false }
-                    ) {
-                        languages.forEach { (code, name) ->
-                            DropdownMenuItem(
-                                text = { SettingsText(name) },
-                                onClick = {
-                                    onLanguageSelected(code)
-                                    expanded = false
-                                },
-                                modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier,
-                                trailingIcon = {
-                                    if (code == selectedLanguage) {
-                                        Icon(Icons.Default.Check, contentDescription = "Selected")
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 

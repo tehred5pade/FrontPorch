@@ -291,7 +291,9 @@ class StreamAutoResolver(
     ): ResolvedPlaybackSource? {
         try {
             val request = Request.Builder()
-                .url("$host/api/v1/videos/$videoId")
+                // local=true makes Invidious proxy the media through its own host; direct
+                // googlevideo URLs are bound to the instance IP and 403 on the device/car.
+                .url("$host/api/v1/videos/$videoId?local=true")
                 .header("User-Agent", "FrontPorch/1.0 (Android video player)")
                 .header("Accept", "application/json")
                 .build()

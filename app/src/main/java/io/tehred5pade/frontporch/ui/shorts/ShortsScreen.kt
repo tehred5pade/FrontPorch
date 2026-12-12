@@ -101,6 +101,7 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.data.util.ShortsAudio
+import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.applyCaptionTrackSelection
@@ -115,8 +116,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-private const val SHORT_PREPARE_TIMEOUT_MS = 40_000L
-private const val SHORT_RENDER_TIMEOUT_MS = 25_000L
+private const val SHORT_PREPARE_TIMEOUT_MS = 25_000L
+private const val SHORT_RENDER_TIMEOUT_MS = 15_000L
 private const val SHORT_WATCHDOG_POLL_MS = 200L
 
 /**
@@ -760,7 +761,15 @@ fun ShortsScreen(
                         maxStreamHeight,
                         preferredAudioLanguage,
                         streamTargetFps
-                    ).getOrNull()?.let { cacheResolvedShort(short.id, it) }
+                    ).getOrNull()?.let { resolved ->
+                        if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !resolved.hasPreferredAudio) {
+                            withContext(Dispatchers.Main) {
+                                failShort(short.id, "no $preferredAudioLanguage audio track")
+                            }
+                        } else {
+                            cacheResolvedShort(short.id, resolved)
+                        }
+                    }
                 } finally {
                     prefetchInFlight.remove(short.id)
                 }
@@ -934,6 +943,12 @@ fun ShortsScreen(
             isResolvingCurrent = false
 
             if (resolved != null) {
+                // English is forced. A Short with no English track must be skipped rather than
+                // played in the creator's original language.
+                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !resolved.hasPreferredAudio) {
+                    failShort(currentShort.id, "no $preferredAudioLanguage audio track")
+                    return@LaunchedEffect
+                }
                 prepareStreamOnPlayer(activeSlot, currentShort.id, resolved, autoPlay = isPageActive)
             } else {
                 failShort(
@@ -958,8 +973,13 @@ fun ShortsScreen(
                 }
 
             if (nextResolved != null) {
-                preloadPlayer.stop()
-                prepareStreamOnPlayer(preloadSlot, nextShort.id, nextResolved, autoPlay = false)
+                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !nextResolved.hasPreferredAudio) {
+                    streamCache.remove(nextShort.id)
+                    failShort(nextShort.id, "no $preferredAudioLanguage audio track")
+                } else {
+                    preloadPlayer.stop()
+                    prepareStreamOnPlayer(preloadSlot, nextShort.id, nextResolved, autoPlay = false)
+                }
             }
         }
     }
@@ -1074,7 +1094,22 @@ fun ShortsScreen(
                 .fillMaxSize()
                 .background(Color.Black)
                 .pointerInput(Unit) {
-                    detectTapGestures(onTap = { showShortsControls = !showShortsControls })
+                    detectTapGestures(onTap = {
+                        if (isCurrentPage && isPageActive) {
+                            // Tap the video to pause/play. Compose control buttons consume their
+                            // own taps, so they don't reach this handler.
+                            val exo = playerPool[activeSlot]
+                            // Don't allow a pause before the first frame: the render watchdog
+                            // would then "fix" a healthy Short by blocking it as broken.
+                            if (exo.playbackState != Player.STATE_IDLE && renderedFirstFrame[activeSlot]) {
+                                val shouldPlay = !exo.playWhenReady
+                                exo.playWhenReady = shouldPlay
+                                if (shouldPlay) exo.play() else exo.pause()
+                            }
+                        } else {
+                            showShortsControls = !showShortsControls
+                        }
+                    })
                 }
         ) {
             // Only attach a surface while Shorts is the visible tab. This keeps video from

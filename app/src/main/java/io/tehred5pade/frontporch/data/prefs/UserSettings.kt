@@ -274,7 +274,9 @@ class UserSettingsRepository(private val context: Context) {
             videoDownloadTreeUri = prefs[PreferencesKeys.VIDEO_DOWNLOAD_URI],
             audioDownloadTreeUri = prefs[PreferencesKeys.AUDIO_DOWNLOAD_URI],
             watchHistoryEnabled = prefs[PreferencesKeys.WATCH_HISTORY] ?: true,
-            preferredAudioLanguage = prefs[PreferencesKeys.PREFERRED_AUDIO_LANGUAGE] ?: "en",
+            // Language selection was removed. English is always preferred; resolvers fall back
+            // to the video's original/default track when no English track exists.
+            preferredAudioLanguage = "en",
             allowHighResContent = prefs[PreferencesKeys.ALLOW_HIGH_RES_CONTENT]
                 ?: prefs[PreferencesKeys.ALLOW_HIGH_RES_DOWNLOADS_LEGACY]
                 ?: true,
@@ -543,8 +545,9 @@ class UserSettingsRepository(private val context: Context) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.SPEED_OVERLAY_ENABLED] = enabled }
     }
 
-    suspend fun updatePreferredAudioLanguage(languageCode: String) {
-        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.PREFERRED_AUDIO_LANGUAGE] = languageCode }
+    /** Kept for compatibility; audio language is fixed to English and cannot be changed. */
+    suspend fun updatePreferredAudioLanguage(@Suppress("UNUSED_PARAMETER") languageCode: String) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.PREFERRED_AUDIO_LANGUAGE] = "en" }
     }
 
     suspend fun updateWifiMusicQuality(quality: MusicQuality) {

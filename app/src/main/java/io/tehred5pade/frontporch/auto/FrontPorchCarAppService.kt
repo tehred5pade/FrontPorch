@@ -1,6 +1,7 @@
 package io.tehred5pade.frontporch.auto
 
 import android.app.Presentation
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.graphics.Color
@@ -83,6 +84,39 @@ import kotlin.math.hypot
  */
 class FrontPorchCarAppService : CarAppService() {
 
+    companion object {
+        private const val TAG = "FrontPorchCarAppService"
+        const val ACTION_PLAY_VIDEO = "io.tehred5pade.frontporch.car.PLAY_VIDEO"
+        const val EXTRA_VIDEO_ID = "videoId"
+        const val EXTRA_TITLE = "title"
+        const val EXTRA_CHANNEL = "channel"
+
+        /** The host only creates a CarContext while a session is alive. */
+        @Volatile
+        private var activeCarContext: CarContext? = null
+
+        fun hasActiveSession(): Boolean = activeCarContext != null
+
+        /**
+         * Hands a video selected in the Android Auto *media* tab to the head-unit video screen.
+         * MediaBrowser playback is audio-only by platform design, so publishing the video and
+         * foregrounding this Car App session is the only way to get picture on the display.
+         */
+        fun requestVideoPlayback(appContext: Context, info: CarVideoInfo) {
+            CarVideoBridge.publish(appContext.applicationContext, info)
+            val carContext = activeCarContext ?: return
+            val intent = Intent(ACTION_PLAY_VIDEO).apply {
+                component = ComponentName(appContext, FrontPorchCarAppService::class.java)
+                putExtra(EXTRA_VIDEO_ID, info.videoId)
+                putExtra(EXTRA_TITLE, info.title)
+                putExtra(EXTRA_CHANNEL, info.channelName)
+                putExtra("startAtMs", info.startAtMs)
+            }
+            runCatching { carContext.startCarApp(intent) }
+                .onFailure { Log.w(TAG, "Unable to foreground car video screen", it) }
+        }
+    }
+
     private val httpClient by lazy {
         OkHttpClient.Builder()
             .dispatcher(okhttp3.Dispatcher().apply {
@@ -102,9 +136,35 @@ class FrontPorchCarAppService : CarAppService() {
     override fun onCreateSession(): Session {
         return object : Session() {
             override fun onCreateScreen(intent: Intent): Screen {
+                activeCarContext = carContext
+                handleVideoIntent(intent)
                 return FrontPorchCarVideoScreen(carContext, httpClient)
             }
+
+            override fun onNewIntent(intent: Intent) {
+                super.onNewIntent(intent)
+                activeCarContext = carContext
+                handleVideoIntent(intent)
+            }
         }
+    }
+
+    private fun handleVideoIntent(intent: Intent) {
+        val videoId = intent.getStringExtra(EXTRA_VIDEO_ID)?.takeIf { it.isNotBlank() } ?: return
+        CarVideoBridge.publish(
+            applicationContext,
+            CarVideoInfo(
+                videoId = videoId,
+                title = intent.getStringExtra(EXTRA_TITLE).orEmpty(),
+                channelName = intent.getStringExtra(EXTRA_CHANNEL).orEmpty(),
+                startAtMs = intent.getLongExtra("startAtMs", 0L)
+            )
+        )
+    }
+
+    override fun onDestroy() {
+        activeCarContext = null
+        super.onDestroy()
     }
 }
 
