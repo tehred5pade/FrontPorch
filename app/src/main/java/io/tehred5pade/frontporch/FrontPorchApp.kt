@@ -66,7 +66,10 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
             .crossfade(false)
             .build()
     }
+    val globalProxySelector = io.tehred5pade.frontporch.network.DynamicProxySelector()
+
     val okHttpClient = OkHttpClient.Builder()
+        .proxySelector(globalProxySelector)
         .connectionPool(ConnectionPool(32, 5, TimeUnit.MINUTES))
         // Parallel ranged chunk downloads issue several requests to the same media host at
         // once. OkHttp's default dispatcher allows only 5 per host, which would queue them.
@@ -85,6 +88,7 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
      * stalled request can never occupy the long-lived media/download connections below.
      */
     val apiHttpClient = OkHttpClient.Builder()
+        .proxySelector(globalProxySelector)
         .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
         .dispatcher(okhttp3.Dispatcher().apply {
             maxRequests = 16
@@ -101,6 +105,7 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
      * image download hold a connection for up to five minutes.
      */
     val imageHttpClient = OkHttpClient.Builder()
+        .proxySelector(globalProxySelector)
         .connectionPool(ConnectionPool(12, 2, TimeUnit.MINUTES))
         .dispatcher(okhttp3.Dispatcher().apply {
             maxRequests = 24

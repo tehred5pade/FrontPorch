@@ -68,6 +68,7 @@ import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import org.schabi.newpipe.extractor.MediaFormat as NewPipeMediaFormat
@@ -188,6 +189,9 @@ private sealed interface DownloadPartState {
         val completedBytes: Long
     ) : DownloadPartState
 }
+
+/** Signals that the CDN refused parallel ranged requests; caller retries with one GET. */
+private class RangeBlockedException : IllegalStateException("Parallel range requests were blocked")
 
 private fun streamIdentity(url: String): String =
     url.substringBefore('?').replace("|", "%7C")
@@ -580,7 +584,8 @@ class VideoDownloadManager(
     ) {
         val cancellation = DownloadCancellation().also { downloadCancellations[video.videoId] = it }
         try {
-            val maxAttempts = if (resume) 2 else 1
+            // A stale or throttled stream URL can fail once and succeed after a fresh resolve.
+            val maxAttempts = 2
             var useResume = resume
             var lastError: Throwable? = null
             var attempt = 0
@@ -715,8 +720,39 @@ class VideoDownloadManager(
         val audioUrl: String?,
         val muxedUrl: String?,
         val userAgent: String,
-        val cookieHeader: String?
+        val cookieHeader: String?,
+        val hlsManifestUrl: String? = null
     )
+
+    /**
+     * Resolves direct media streams via the 5-Tier Resilient Stream Resolver.
+     * Captures the exact winning userAgent to avoid 403 CDN errors during downloading.
+     */
+    private suspend fun resolveViaResilientStreamResolver(
+        videoId: String,
+        quality: DownloadQuality,
+        cancellation: DownloadCancellation
+    ): ResolvedQualityStreams? = withContext(Dispatchers.IO) {
+        cancellation.ensureActive()
+        val resolver = io.tehred5pade.frontporch.extractor.ResilientStreamResolver(okHttpClient, context)
+        val result = resolver.resolveWithAutoPatch(
+            videoId = videoId,
+            audioOnly = quality.audioOnly,
+            maxHeight = quality.maxHeight,
+            targetFps = quality.targetFps
+        ) ?: return@withContext null
+        cancellation.ensureActive()
+        ResolvedQualityStreams(
+            title = "",
+            channelName = "",
+            videoUrl = result.videoUrl,
+            audioUrl = result.audioUrl,
+            muxedUrl = result.muxedUrl,
+            userAgent = result.userAgent,
+            cookieHeader = null,
+            hlsManifestUrl = result.hlsManifestUrl
+        )
+    }
 
     /**
      * Resolves direct googlevideo URLs via NewPipeExtractor. It handles signature/n-parameter
@@ -842,7 +878,11 @@ class VideoDownloadManager(
                             .thenBy { it.bitrate }
                     )
 
-                val fallbackAudio = aacAudio ?: opusAudio ?: info.audioStreams.maxByOrNull { it.averageBitrate }
+                // Keep the audio codec in the same family as the video: WebM muxing rejects
+                // AAC tracks and MP4 muxing can reject Opus tracks.
+                val fallbackIsAvc = fallbackVideo?.format == NewPipeMediaFormat.MPEG_4 ||
+                    fallbackVideo?.codec.orEmpty().startsWith("avc", ignoreCase = true)
+                val fallbackAudio = if (fallbackIsAvc) aacAudio else opusAudio
 
                 if (fallbackVideo != null && fallbackAudio != null) {
                     return@withContext ResolvedQualityStreams(
@@ -967,19 +1007,25 @@ class VideoDownloadManager(
             if (resume) "Resuming stream..." else "Resolving stream..."
         )
 
-        // 1. Primary: NewPipeExtractor resolves direct, decipher-signed MP4 URLs.
-        var resolved = resolveViaNewPipe(video.videoId, quality, cancellation, preferredAudioLanguage)
+        // 1. Primary: 5-Tier Resilient Stream Resolver (ANDROID_VR, IOS, TV_EMBED, ANDROID, NewPipe)
+        var resolved = resolveViaResilientStreamResolver(video.videoId, quality, cancellation)
         cancellation.ensureActive()
 
         if (resolved == null) {
-            // 2. Fallback: iOS HLS manifest
+            // 2. NewPipeExtractor resolves direct, decipher-signed MP4 URLs.
+            resolved = resolveViaNewPipe(video.videoId, quality, cancellation, preferredAudioLanguage)
+            cancellation.ensureActive()
+        }
+
+        if (resolved == null) {
+            // 3. Fallback: iOS HLS manifest
             val hlsInfo = fetchIosHlsManifest(video.videoId, cancellation)
             if (hlsInfo != null) {
                 downloadFromHls(video, quality, hlsInfo, rawVideoFile, rawAudioFile, tempMuxed, cancellation, resume)
                 return
             }
 
-            // 3. Last resort: extract ytInitialPlayerResponse + live PO token (pot) via mobile web session
+            // 4. Last resort: extract ytInitialPlayerResponse + live PO token (pot) via mobile web session
             updateProgress(video, quality.label, startingProgress, "Authorizing stream...")
             resolved = resolveViaWebSession(video.videoId, quality, cancellation)
             cancellation.ensureActive()
@@ -987,6 +1033,24 @@ class VideoDownloadManager(
 
         val resolvedStreams = resolved
             ?: throw IllegalStateException("Could not authorize video stream")
+
+        // A resolver tier can fall back to an HLS manifest when YouTube serves no direct
+        // googlevideo URLs. Download it as HLS instead of treating the playlist as media.
+        if (resolvedStreams.videoUrl == null && resolvedStreams.audioUrl == null &&
+            resolvedStreams.muxedUrl == null && !resolvedStreams.hlsManifestUrl.isNullOrBlank()
+        ) {
+            downloadFromHls(
+                video,
+                quality,
+                HlsMasterResult(video.title, video.channelName, resolvedStreams.hlsManifestUrl),
+                rawVideoFile,
+                rawAudioFile,
+                tempMuxed,
+                cancellation,
+                resume
+            )
+            return
+        }
 
         val displayTitle = resolvedStreams.title.ifBlank { video.title }
         val displayChannel = resolvedStreams.channelName.ifBlank { video.channelName }
@@ -1026,51 +1090,72 @@ class VideoDownloadManager(
         val adaptiveAudioUrl = resolvedStreams.audioUrl
         var isWebmResult = false
         val finalTempFile: File = if (adaptiveVideoUrl != null && adaptiveAudioUrl != null) {
-            // 1080p+ has no muxed stream: video and audio are separate files. Download
-            // them concurrently instead of waiting for the whole video first.
-            val videoPct = AtomicInteger(0)
-            val audioPct = AtomicInteger(0)
-            fun reportCombined(speed: Long) {
-                val fraction = (videoPct.get() + audioPct.get()) / 200f
-                updateProgress(
-                    video, quality.label,
-                    0.08f + fraction * 0.60f,
-                    "Video + Audio ${(fraction * 100).toInt()}% · ${formatSpeed(speed)}"
-                )
-            }
-            coroutineScope {
-                val videoJob = async(Dispatchers.IO) {
+            try {
+                // 1080p+ has no muxed stream: video and audio are separate files. Download
+                // them concurrently instead of waiting for the whole video first.
+                val videoPct = AtomicInteger(0)
+                val audioPct = AtomicInteger(0)
+                fun reportCombined(speed: Long) {
+                    val fraction = (videoPct.get() + audioPct.get()) / 200f
+                    updateProgress(
+                        video, quality.label,
+                        0.08f + fraction * 0.60f,
+                        "Video + Audio ${(fraction * 100).toInt()}% · ${formatSpeed(speed)}"
+                    )
+                }
+                coroutineScope {
+                    val videoJob = async(Dispatchers.IO) {
+                        downloadDirectStream(
+                            adaptiveVideoUrl,
+                            resolvedStreams.userAgent,
+                            resolvedStreams.cookieHeader,
+                            rawVideoFile,
+                            cancellation,
+                            resume = resume
+                        ) { p, speed ->
+                            videoPct.set((p * 100).toInt())
+                            reportCombined(speed)
+                        }
+                    }
+                    val audioJob = async(Dispatchers.IO) {
+                        downloadDirectStream(
+                            adaptiveAudioUrl,
+                            resolvedStreams.userAgent,
+                            resolvedStreams.cookieHeader,
+                            rawAudioFile,
+                            cancellation,
+                            resume = resume
+                        ) { p, speed ->
+                            audioPct.set((p * 100).toInt())
+                            reportCombined(speed)
+                        }
+                    }
+                    awaitAll(videoJob, audioJob)
+                }
+                updateProgress(video, quality.label, 0.90f, "Muxing media...")
+                val outputFormat = remuxTracksToMp4(rawVideoFile, rawAudioFile, tempMuxed, cancellation)
+                isWebmResult = outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
+                tempMuxed
+            } catch (e: Exception) {
+                if (e is CancellationException) throw e
+                Log.w("VideoDownloadManager", "Muxing failed, falling back to muxedUrl", e)
+                if (resolvedStreams.muxedUrl != null) {
+                    tempMuxed.delete()
                     downloadDirectStream(
-                        adaptiveVideoUrl,
+                        resolvedStreams.muxedUrl,
                         resolvedStreams.userAgent,
                         resolvedStreams.cookieHeader,
-                        rawVideoFile,
+                        tempMuxed,
                         cancellation,
                         resume = resume
                     ) { p, speed ->
-                        videoPct.set((p * 100).toInt())
-                        reportCombined(speed)
+                        updateProgress(video, quality.label, 0.08f + p * 0.84f, "Video ${(p * 100).toInt()}% · ${formatSpeed(speed)}")
                     }
+                    tempMuxed
+                } else {
+                    throw e
                 }
-                val audioJob = async(Dispatchers.IO) {
-                    downloadDirectStream(
-                        adaptiveAudioUrl,
-                        resolvedStreams.userAgent,
-                        resolvedStreams.cookieHeader,
-                        rawAudioFile,
-                        cancellation,
-                        resume = resume
-                    ) { p, speed ->
-                        audioPct.set((p * 100).toInt())
-                        reportCombined(speed)
-                    }
-                }
-                awaitAll(videoJob, audioJob)
             }
-            updateProgress(video, quality.label, 0.90f, "Muxing media...")
-            val outputFormat = remuxTracksToMp4(rawVideoFile, rawAudioFile, tempMuxed, cancellation)
-            isWebmResult = outputFormat == MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM
-            tempMuxed
         } else if (resolvedStreams.muxedUrl != null) {
             downloadDirectStream(
                 resolvedStreams.muxedUrl,
@@ -1385,27 +1470,7 @@ class VideoDownloadManager(
             return builder.get().build()
         }
 
-        // A 1-byte range probe tells us whether the CDN supports ranged requests and the
-        // real file size. Most YouTube media hosts do; when they don't we fall back to a
-        // single ordinary GET (which cannot be resumed safely).
-        var totalBytes = -1L
-        var rangeSupported = false
-        okHttpClient.newCall(requestFor("bytes=0-0")).executeCancellable(cancellation).use { probe ->
-            val contentRange = probe.header("Content-Range")
-            val contentLength = probe.header("Content-Length")?.toLongOrNull() ?: -1L
-            if (probe.code == 206 && contentRange != null) {
-                totalBytes = contentRange.substringAfterLast('/').trim().toLongOrNull() ?: -1L
-                rangeSupported = totalBytes > 0L
-            } else if (probe.code == 200 && contentLength > 0L) {
-                totalBytes = contentLength
-                rangeSupported = false
-            }
-        }
-        cancellation.ensureActive()
-
-        val identity = streamIdentity(url)
-
-        if (!rangeSupported || totalBytes <= 0L) {
+        suspend fun sequentialGet() {
             deletePartState(destination)
             if (destination.exists()) destination.delete()
             okHttpClient.newCall(requestFor()).executeCancellable(cancellation).use { response ->
@@ -1428,6 +1493,30 @@ class VideoDownloadManager(
                 }
                 progress.finish(downloaded)
             }
+        }
+
+        // A 1-byte range probe tells us whether the CDN supports ranged requests and the
+        // real file size. Most YouTube media hosts do; when they don't we fall back to a
+        // single ordinary GET (which cannot be resumed safely).
+        var totalBytes = -1L
+        var rangeSupported = false
+        okHttpClient.newCall(requestFor("bytes=0-0")).executeCancellable(cancellation).use { probe ->
+            val contentRange = probe.header("Content-Range")
+            val contentLength = probe.header("Content-Length")?.toLongOrNull() ?: -1L
+            if (probe.code == 206 && contentRange != null) {
+                totalBytes = contentRange.substringAfterLast('/').trim().toLongOrNull() ?: -1L
+                rangeSupported = totalBytes > 0L
+            } else if (probe.code == 200 && contentLength > 0L) {
+                totalBytes = contentLength
+                rangeSupported = false
+            }
+        }
+        cancellation.ensureActive()
+
+        val identity = streamIdentity(url)
+
+        if (!rangeSupported || totalBytes <= 0L) {
+            sequentialGet()
             return@withContext
         }
 
@@ -1484,10 +1573,12 @@ class VideoDownloadManager(
         // Parallel ranged chunks. Each coroutine writes to its own disjoint offset of the
         // same file via RandomAccessFile, so no merge pass is needed. Completed chunk indexes
         // live in a sidecar file so a retry can skip them instead of re-downloading everything.
+        // YouTube's CDN throttles bursts of ranged requests from one client. Keep the fan-out
+        // small; the old 12-way split regularly earned HTTP 403 on every chunk.
         val chunkCount = when {
-            totalBytes >= 64L * 1024 * 1024 -> 12
-            totalBytes >= 16L * 1024 * 1024 -> 8
-            else -> 4
+            totalBytes >= 64L * 1024 * 1024 -> 8
+            totalBytes >= 16L * 1024 * 1024 -> 4
+            else -> 2
         }.coerceAtLeast(2)
         val chunkSize = totalBytes / chunkCount
 
@@ -1515,28 +1606,34 @@ class VideoDownloadManager(
 
         val progress = ThrottledProgress(initialBytes = initialBytes, onReport = onProgress)
         val downloaded = AtomicLong(initialBytes)
+        val rangeBlocked = AtomicBoolean(false)
         onProgress(initialBytes.toFloat() / totalBytes, 0L)
 
-        coroutineScope {
-            (0 until chunkCount).filterNot(completedChunks::contains).map { index ->
-                async(Dispatchers.IO) {
-                    val start = index * chunkSize
-                    val end = chunkEnd(index)
-                    var attempt = 0
-                    var completed = false
-                    var lastError: Exception? = null
-                    while (attempt < 3 && !completed) {
-                        attempt++
-                        var attemptWritten = 0L
-                        try {
-                            cancellation.ensureActive()
-                            okHttpClient.newCall(requestFor("bytes=$start-$end"))
-                                .executeCancellable(cancellation).use { response ->
-                                    if (response.code != 206) {
-                                        throw IllegalStateException("[ChunkDownload] HTTP ${response.code} for range $start-$end")
-                                    }
-                                    val body = response.body
-                                        ?: throw IllegalStateException("[ChunkDownload] Empty response body for range $start-$end")
+        try {
+            coroutineScope {
+                (0 until chunkCount).filterNot(completedChunks::contains).map { index ->
+                    async(Dispatchers.IO) {
+                        val start = index * chunkSize
+                        val end = chunkEnd(index)
+                        var attempt = 0
+                        var completed = false
+                        var lastError: Exception? = null
+                        while (attempt < 3 && !completed) {
+                            attempt++
+                            var attemptWritten = 0L
+                            try {
+                                cancellation.ensureActive()
+                                okHttpClient.newCall(requestFor("bytes=$start-$end"))
+                                    .executeCancellable(cancellation).use { response ->
+                                        if (response.code == 403 || response.code == 429) {
+                                            rangeBlocked.set(true)
+                                            throw RangeBlockedException()
+                                        }
+                                        if (response.code != 206) {
+                                            throw IllegalStateException("[ChunkDownload] HTTP ${response.code} for range $start-$end")
+                                        }
+                                        val body = response.body
+                                            ?: throw IllegalStateException("[ChunkDownload] Empty response body for range $start-$end")
 
                                     RandomAccessFile(destination, "rw").use { file ->
                                         file.seek(start)
@@ -1564,7 +1661,7 @@ class VideoDownloadManager(
                             )
                             completed = true
                         } catch (e: Exception) {
-                            if (e is CancellationException) throw e
+                            if (e is CancellationException || e is RangeBlockedException) throw e
                             cancellation.ensureActive()
                             lastError = e
                             val failureMessage = lastError?.message.orEmpty()
@@ -1582,7 +1679,14 @@ class VideoDownloadManager(
                     }
                     if (!completed) throw (lastError ?: IllegalStateException("[ChunkDownload] Chunk $index failed"))
                 }
-            }.awaitAll()
+                }.awaitAll()
+            }
+        } catch (e: RangeBlockedException) {
+            // The CDN refused parallel ranges for this URL. A single sequential GET is slower
+            // but avoids the per-host throttle that produced HTTP 403 on every chunk.
+            if (cancellation.isCancelled) throw e
+            sequentialGet()
+            return@withContext
         }
         writePartState(destination, DownloadPartState.Direct(identity, totalBytes, chunkSize, chunkCount, (0 until chunkCount).toSet()))
         progress.finish(downloaded.get())
@@ -1791,10 +1895,21 @@ class VideoDownloadManager(
             }.find { it.startsWith("audio/") }
         }.orEmpty()
 
-        val isWebm = videoMime.contains("vp9", ignoreCase = true) ||
+        val videoIsWebm = videoMime.contains("vp9", ignoreCase = true) ||
                 videoMime.contains("vp8", ignoreCase = true) ||
-                audioMime.contains("opus", ignoreCase = true) ||
-                audioMime.contains("vorbis", ignoreCase = true)
+                videoMime.contains("av01", ignoreCase = true) ||
+                videoMime.contains("webm", ignoreCase = true)
+        val audioIsWebm = audioMime.contains("opus", ignoreCase = true) ||
+                audioMime.contains("vorbis", ignoreCase = true) ||
+                audioMime.contains("webm", ignoreCase = true)
+        // MediaMuxer rejects a track whose codec cannot live in the chosen container. AVP video
+        // must be paired with AAC in MP4; VP9/AV1 video must be paired with Opus/Vorbis in WebM.
+        if (audioMime.isNotBlank() && videoMime.isNotBlank() && videoIsWebm != audioIsWebm) {
+            throw IllegalStateException(
+                "Incompatible stream codecs for muxing: video=$videoMime audio=$audioMime"
+            )
+        }
+        val isWebm = videoIsWebm || audioIsWebm
 
         val outputFormat = if (isWebm) MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM else MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4
 
@@ -1803,7 +1918,7 @@ class VideoDownloadManager(
         val muxer: DownloadMuxerWrapper = if (isWebm) {
             PlatformMuxerWrapper(MediaMuxer(outMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_WEBM))
         } else {
-            Media3MuxerWrapper(MediaMuxerCompat(outMp4.absolutePath, MediaMuxerCompat.OUTPUT_FORMAT_MP4))
+            PlatformMuxerWrapper(MediaMuxer(outMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4))
         }
 
         try {

@@ -4,6 +4,7 @@ import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
 import androidx.media3.exoplayer.ExoPlayer
+import io.tehred5pade.frontporch.auto.FrontPorchMediaService
 import io.tehred5pade.frontporch.ui.player.BackgroundWebView
 import io.tehred5pade.frontporch.ui.player.WebViewPool
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -59,6 +60,9 @@ object PlaybackSessionHolder {
     var onSkipPrevious: (() -> Unit)? = null
     var onSkipNext: (() -> Unit)? = null
     var onSeekToMs: ((Long) -> Unit)? = null
+    // Registered by MainActivity for lockscreen like/dislike (thumbs up/down) taps
+    var onLikeCurrent: (() -> Unit)? = null
+    var onDislikeCurrent: (() -> Unit)? = null
     var onRequestAudioFocus: (() -> Unit)? = null
 
     /**
@@ -239,5 +243,23 @@ object PlaybackSessionHolder {
     private fun startForegroundService(context: Context) {
         val intent = Intent(context.applicationContext, BackgroundPlaybackService::class.java)
         ContextCompat.startForegroundService(context.applicationContext, intent)
+    }
+
+    fun playViaMediaController(context: Context, mediaItem: androidx.media3.common.MediaItem, resumeMs: Long) {
+        val appContext = context.applicationContext
+        val token = androidx.media3.session.SessionToken(
+            appContext,
+            android.content.ComponentName(appContext, FrontPorchMediaService::class.java)
+        )
+        val controllerFuture = androidx.media3.session.MediaController.Builder(appContext, token).buildAsync()
+        controllerFuture.addListener({
+            runCatching {
+                val controller = controllerFuture.get()
+                controller.setMediaItem(mediaItem)
+                if (resumeMs > 0L) controller.seekTo(resumeMs)
+                controller.prepare()
+                controller.play()
+            }
+        }, androidx.core.content.ContextCompat.getMainExecutor(appContext))
     }
 }

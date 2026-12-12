@@ -16,6 +16,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
+import android.util.Log
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
@@ -24,6 +25,7 @@ import androidx.core.app.ServiceCompat
 import androidx.media.app.NotificationCompat.MediaStyle
 import androidx.media.session.MediaButtonReceiver
 import io.tehred5pade.frontporch.MainActivity
+import io.tehred5pade.frontporch.R
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -36,7 +38,7 @@ import okhttp3.Request
 class BackgroundPlaybackService : Service() {
 
     companion object {
-        const val CHANNEL_ID = "frontporch_media_panel"
+        const val CHANNEL_ID = "frontporch_media_playback_v4"
         const val NOTIFICATION_ID = 4102
         const val ACTION_PREV = "io.tehred5pade.frontporch.ACTION_PREV"
         const val ACTION_REWIND_10 = "io.tehred5pade.frontporch.ACTION_REWIND_10"
@@ -51,7 +53,7 @@ class BackgroundPlaybackService : Service() {
 
     private var cachedArtworkVideoId: String? = null
     private var cachedArtworkBitmap: Bitmap? = null
-    private var lastPostedSecond: Long = -1L
+    private var lastPostedVideoId: String? = null
     private var lastPostedPlaying: Boolean? = null
 
     private lateinit var audioManager: AudioManager
@@ -132,6 +134,7 @@ class BackgroundPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        Log.d("BackgroundPlaybackService", "onCreate called, areNotificationsEnabled=${androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()}")
         ensureNotificationChannel()
         PlaybackSessionHolder.onRequestAudioFocus = { requestMediaAudioFocus() }
         requestMediaAudioFocus()
@@ -180,6 +183,7 @@ class BackgroundPlaybackService : Service() {
                     releasePlaybackWakeLock()
                     stopForegroundAndSelf()
                 }
+
             })
             isActive = true
         }
@@ -187,6 +191,8 @@ class BackgroundPlaybackService : Service() {
         serviceScope.launch {
             PlaybackSessionHolder.nowPlaying.collect { meta ->
                 if (meta == null) {
+                    lastPostedVideoId = null
+                    lastPostedPlaying = null
                     releasePlaybackWakeLock()
                     stopForegroundAndSelf()
                 } else {
@@ -201,11 +207,10 @@ class BackgroundPlaybackService : Service() {
                     }
                     syncMediaSession(meta, cachedArtworkBitmap)
 
-                    // Avoid spamming NotificationManager every sub-second unless play state or video changed
-                    val currentSec = meta.positionMs / 1000L
-                    if (lastPostedPlaying != meta.isPlaying || currentSec != lastPostedSecond) {
+                    // Post or update notification only when video or play/pause state changes
+                    if (lastPostedVideoId != meta.videoId || lastPostedPlaying != meta.isPlaying) {
+                        lastPostedVideoId = meta.videoId
                         lastPostedPlaying = meta.isPlaying
-                        lastPostedSecond = currentSec
                         postForegroundNotification(meta, cachedArtworkBitmap)
                     }
                 }
@@ -325,12 +330,11 @@ class BackgroundPlaybackService : Service() {
         if (meta.hasNext) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
 
         val state = if (meta.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
-        val playbackState = PlaybackStateCompat.Builder()
+        val stateBuilder = PlaybackStateCompat.Builder()
             .setActions(actions)
             .setState(state, meta.positionMs, if (meta.isPlaying) 1.0f else 0.0f)
-            .build()
 
-        mediaSession.setPlaybackState(playbackState)
+        mediaSession.setPlaybackState(stateBuilder.build())
     }
 
     private fun postForegroundNotification(
@@ -338,16 +342,23 @@ class BackgroundPlaybackService : Service() {
         artwork: Bitmap?
     ) {
         val notification = buildMediaNotification(meta, artwork)
-        ServiceCompat.startForeground(
-            this,
-            NOTIFICATION_ID,
-            notification,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            } else {
-                0
-            }
-        )
+        try {
+            Log.d("BackgroundPlaybackService", "startForeground called for videoId=${meta.videoId}, areNotificationsEnabled=${androidx.core.app.NotificationManagerCompat.from(this).areNotificationsEnabled()}")
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                } else {
+                    0
+                }
+            )
+            val notificationManager = getSystemService(NotificationManager::class.java)
+            notificationManager?.notify(NOTIFICATION_ID, notification)
+        } catch (e: Exception) {
+            Log.e("BackgroundPlaybackService", "Failed to start foreground notification", e)
+        }
     }
 
     private fun buildMediaNotification(
@@ -365,7 +376,7 @@ class BackgroundPlaybackService : Service() {
         )
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.ic_media_play)
+            .setSmallIcon(R.mipmap.ic_launcher)
             .setLargeIcon(artwork)
             .setContentTitle(meta.title.ifBlank { "Playing video" })
             .setContentText(meta.channelName)
@@ -381,7 +392,7 @@ class BackgroundPlaybackService : Service() {
         val compactIndices = mutableListOf<Int>()
         var actionIndex = 0
 
-        // Slot 0: Previous Video (if available) or Rewind 10s
+        // Slot 0: Last track (if available) or Rewind 10s
         if (meta.hasPrevious) {
             builder.addAction(
                 android.R.drawable.ic_media_previous,
@@ -408,7 +419,7 @@ class BackgroundPlaybackService : Service() {
         )
         compactIndices.add(actionIndex++)
 
-        // Slot 2: Next Video (if available) or Forward 10s
+        // Slot 2: Next track (if available) or Forward 10s
         if (meta.hasNext) {
             builder.addAction(
                 android.R.drawable.ic_media_next,
@@ -435,7 +446,7 @@ class BackgroundPlaybackService : Service() {
         builder.setStyle(
             MediaStyle()
                 .setMediaSession(mediaSession.sessionToken)
-                .setShowActionsInCompactView(*compactIndices.take(3).toIntArray())
+                .setShowActionsInCompactView(*compactIndices.toIntArray())
         )
 
         return builder.build()
@@ -486,10 +497,11 @@ class BackgroundPlaybackService : Service() {
             val channel = NotificationChannel(
                 CHANNEL_ID,
                 "Media Playback Controls",
-                NotificationManager.IMPORTANCE_LOW
+                NotificationManager.IMPORTANCE_HIGH
             ).apply {
                 description = "Lock screen and notification panel media player"
-                setShowBadge(false)
+                setShowBadge(true)
+                setSound(null, null)
             }
             getSystemService(NotificationManager::class.java)?.createNotificationChannel(channel)
         }

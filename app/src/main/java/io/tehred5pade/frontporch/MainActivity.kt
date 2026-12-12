@@ -1,11 +1,18 @@
 package io.tehred5pade.frontporch
 
+import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.ContextCompat
+import androidx.compose.ui.platform.LocalContext
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
 import io.tehred5pade.frontporch.auto.CarVideoBridge
 import io.tehred5pade.frontporch.auto.CarVideoInfo
@@ -285,6 +292,22 @@ class MainActivity : ComponentActivity() {
 
         enableEdgeToEdge()
         setContent {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val context = LocalContext.current
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission()
+                ) { _ -> }
+                LaunchedEffect(Unit) {
+                    if (ContextCompat.checkSelfPermission(
+                            context,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                        notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    }
+                }
+            }
+
             val nowPlayingMeta by PlaybackSessionHolder.nowPlaying.collectAsState()
             KeepScreenOnEffect(keepScreenOn = nowPlayingMeta?.isPlaying == true)
 
@@ -804,7 +827,7 @@ class MainActivity : ComponentActivity() {
                                 videoId,
                                 userSettings.preferredAudioLanguage,
                                 quality
-                            )?.first
+                            )?.url
                             ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
                         if (!url.isNullOrBlank()) {
                             withContext(Dispatchers.Main) {
@@ -840,7 +863,10 @@ class MainActivity : ComponentActivity() {
             }
 
             suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
-                val knownId = track.videoId?.takeIf { it.isNotBlank() }
+                // Most local catalog entries carry their video id only in the thumbnail URL.
+                // Use resolvedVideoId so the seed (and any suggested track with a known id) can
+                // start without a network search; AI-generated tracks fall through to search.
+                val knownId = track.resolvedVideoId.takeIf { it.isNotBlank() }
                 if (knownId != null) {
                     return ActiveVideoMeta(
                         videoId = knownId,
@@ -851,16 +877,39 @@ class MainActivity : ComponentActivity() {
                         mediaUrl = null
                     )
                 }
-                val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
-                val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull() ?: return null
-                return ActiveVideoMeta(
-                    videoId = video.id,
-                    title = track.title,
-                    channelName = track.artist,
-                    isPodcast = true,
-                    artworkUrl = video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
-                    mediaUrl = null
-                )
+
+                // Generated suggestions have no id/artwork, so resolution depends entirely on
+                // search. Retry with a plain "title artist" query and accept Shorts as audio
+                // tracks before giving up on the suggestion.
+                val queries = listOf(track.searchQuery.trim(), "${track.title} ${track.artist}".trim())
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                for (query in queries) {
+                    val items = runCatching { searchRepo.searchFirstPage(query) }.getOrNull()?.items.orEmpty()
+                    val video = items.filterIsInstance<YouTubeSearchResult.Video>().firstOrNull()
+                        ?: items.filterIsInstance<YouTubeSearchResult.Short>().firstOrNull()?.let { short ->
+                            YouTubeSearchResult.Video(
+                                id = short.id,
+                                title = short.title,
+                                channelName = short.channelTitle,
+                                channelId = short.channelId,
+                                durationText = "",
+                                metaText = short.viewsText,
+                                thumbnailUrl = short.thumbnailUrl
+                            )
+                        }
+                    if (video != null) {
+                        return ActiveVideoMeta(
+                            videoId = video.id,
+                            title = track.title,
+                            channelName = track.artist,
+                            isPodcast = true,
+                            artworkUrl = video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
+                            mediaUrl = null
+                        )
+                    }
+                }
+                return null
             }
 
             // Fetches AI suggestions and stores them as unresolved pending tracks.
@@ -959,7 +1008,7 @@ class MainActivity : ComponentActivity() {
                         videoId,
                         userSettings.preferredAudioLanguage,
                         quality
-                    )?.first
+                    )?.url
                         ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
                     if (!url.isNullOrBlank()) {
                         withContext(Dispatchers.Main) {
@@ -1096,13 +1145,8 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
-                // Past end.
-                if (!musicQueueState.isAiRadio) {
-                    Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
-                    return
-                }
-
-                // If a pending suggestion exists, resolve it on-demand (one track only) for fast skip.
+                // Past end of resolved queue: if pending tracks exist (for playlists, genres, continue listening, or AI radio),
+                // resolve the next pending track on demand.
                 if (musicQueueState.pending.isNotEmpty()) {
                     if (musicQueueState.resolvingTrack) {
                         musicQueueState.pendingSkipDelta = delta
@@ -1133,7 +1177,10 @@ class MainActivity : ComponentActivity() {
                                     return@withContext
                                 }
                             }
-                            if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext) {
+                            if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext && !musicQueueState.isAiRadio) {
+                                musicQueueState.pendingSkipDelta = null
+                                Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
+                            } else if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext) {
                                 musicQueueState.pendingSkipDelta = null
                                 Toast.makeText(context, "No more radio tracks found", Toast.LENGTH_SHORT).show()
                             } else {
@@ -1143,6 +1190,12 @@ class MainActivity : ComponentActivity() {
                             }
                         }
                     }
+                    return
+                }
+
+                // Past end of queue with no pending tracks: non-AI radio queues stop here.
+                if (!musicQueueState.isAiRadio) {
+                    Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
                     return
                 }
 
@@ -1256,7 +1309,12 @@ class MainActivity : ComponentActivity() {
                     if (allowed.isEmpty()) return@launch
                     val startTrack = allowed.getOrNull(startIndex.coerceIn(0, allowed.lastIndex)) ?: allowed.first()
                     val firstMeta = resolveRadioTrack(startTrack) ?: return@launch
-                    val remaining = allowed.filter { it !== startTrack && it.title != startTrack.title }
+                    val startIdx = allowed.indexOf(startTrack).takeIf { it >= 0 } ?: 0
+                    val remaining = if (startIdx < allowed.lastIndex) {
+                        allowed.drop(startIdx + 1) + allowed.take(startIdx)
+                    } else {
+                        allowed.take(startIdx)
+                    }
 
                     withContext(Dispatchers.Main) {
                         musicQueueState.queue = listOf(firstMeta)
@@ -1272,15 +1330,55 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // AI Radio: play 1 song now, then fetch Gemini suggestions in background.
-            // Suggestions are unresolved (fast); we resolve only the next track on demand.
+            // AI Radio: ask Gemini first so the station opens with an AI pick rather than the
+            // local Continue Listening seed. The seed is only a fallback when Gemini is
+            // unavailable or returns nothing playable. Only one suggestion is resolved ahead.
             fun playMusicRadioQueue(tracks: List<RadioTrack>) {
                 if (tracks.isEmpty()) return
                 scope.launch(Dispatchers.IO) {
                     val disliked = effectiveDislikedSongKeys()
-                    val first = tracks
-                        .filterNot { SongFeedback.isDisliked(disliked, it.title, it.artist, it.videoId) }
-                        .firstNotNullOfOrNull { resolveRadioTrack(it) }
+
+                    // Start from a clean station so the prompt is not biased by a previous queue.
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.queue = emptyList()
+                        musicQueueState.index = -1
+                        musicQueueState.pending = emptyList()
+                        musicQueueState.pendingSkipDelta = null
+                        musicQueueState.resolvingNext = true
+                        musicQueueState.resolvingTrack = false
+                    }
+                    if (userSettings.geminiApiKey.orEmpty().isNotBlank()) {
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(context, "Finding songs for your AI station…", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+
+                    val added = try {
+                        refillAiRadioQueue(targetCount = 20)
+                    } finally {
+                        withContext(Dispatchers.Main) { musicQueueState.resolvingNext = false }
+                    }
+
+                    // Resolve the first AI suggestion; resolveNextPendingTrack appends it to the queue.
+                    var first: ActiveVideoMeta? = null
+                    if (added > 0 && musicQueueState.pending.isNotEmpty()) {
+                        withContext(Dispatchers.Main) { musicQueueState.resolvingTrack = true }
+                        try {
+                            first = resolveNextPendingTrack()
+                        } finally {
+                            withContext(Dispatchers.Main) { musicQueueState.resolvingTrack = false }
+                        }
+                    }
+
+                    if (first == null) {
+                        first = tracks
+                            .filterNot {
+                                SongFeedback.isDisliked(
+                                    disliked, it.title, it.artist, it.resolvedVideoId.ifBlank { it.videoId.orEmpty() }
+                                )
+                            }
+                            .firstNotNullOfOrNull { resolveRadioTrack(it) }
+                    }
                     if (first == null) {
                         withContext(Dispatchers.Main) {
                             Toast.makeText(context, "Couldn't start radio station", Toast.LENGTH_SHORT).show()
@@ -1292,22 +1390,12 @@ class MainActivity : ComponentActivity() {
                         musicQueueState.queue = listOf(first)
                         musicQueueState.index = 0
                         musicQueueState.isAiRadio = true
-                        musicQueueState.pending = emptyList()
                         musicQueueState.pendingSkipDelta = null
                         musicQueueState.resolvingTrack = false
-                        musicQueueState.resolvingNext = true
                         openMusicSong(first.videoId, first.title, first.channelName, first.artworkUrl)
                     }
 
-                    // Background: get Gemini suggestions (1 request), then resolve only next track.
-                    try {
-                        refillAiRadioQueue(targetCount = 20)
-                    } finally {
-                        withContext(Dispatchers.Main) {
-                            musicQueueState.resolvingNext = false
-                        }
-                    }
-                    // Resolve one next track so "Next" is instant, then prefetch its URL.
+                    // Keep one more AI track resolved + prefetched so Next/auto-advance is instant.
                     val nextMeta = withContext(Dispatchers.Main) {
                         val hasNext = 1 in musicQueueState.queue.indices
                         if (hasNext) null else musicQueueState.pending.firstOrNull()
@@ -1332,40 +1420,74 @@ class MainActivity : ComponentActivity() {
             }
 
             // The radio button next to the artist starts a station built around that artist.
+            // This one does not use AI: it gathers the artist's songs from the current queue,
+            // pending suggestions, and YouTube search, then plays them.
             fun startArtistRadio(artist: String) {
-                val apiKey = userSettings.geminiApiKey
-                if (artist.isBlank() || apiKey.isNullOrBlank()) return
+                if (artist.isBlank()) return
                 scope.launch(Dispatchers.IO) {
                     val disliked = effectiveDislikedSongKeys()
-                    val result = GeminiRadioService.generateRadioStation(
-                        okHttpClient = app.apiHttpClient,
-                        apiKey = apiKey,
-                        likedSongs = setOf(artist),
-                        dislikedSongs = SongFeedback.promptText(disliked)
-                    )
-                    result.onSuccess { tracks ->
-                        val metas = tracks.take(10)
-                            .filterNot { SongFeedback.isDisliked(disliked, it.title, it.artist, it.videoId) }
-                            .mapNotNull { track: RadioTrack ->
-                                val search = runCatching { searchRepo.searchFirstPage(track.searchQuery) }.getOrNull()
-                                val video = search?.items?.filterIsInstance<YouTubeSearchResult.Video>()?.firstOrNull()
-                                    ?: return@mapNotNull null
-                                ActiveVideoMeta(
-                                    videoId = video.id,
-                                    title = track.title,
-                                    channelName = track.artist,
-                                    isPodcast = true,
-                                    artworkUrl = video.thumbnailUrl.ifBlank { track.thumbnailUrl },
-                                    mediaUrl = null
+                    val seenIds = mutableSetOf<String>()
+                    val candidates = mutableListOf<RadioTrack>()
+
+                    fun addKnownTrack(track: RadioTrack) {
+                        val id = track.videoId?.takeIf { it.isNotBlank() } ?: track.resolvedVideoId
+                        if (id.isNullOrBlank() || !seenIds.add(id)) return
+                        candidates.add(track)
+                    }
+
+                    // Already-known tracks (current queue + pending suggestions) that match the artist.
+                    musicQueueState.queue.forEach { meta ->
+                        if (meta.channelName == artist) {
+                            addKnownTrack(
+                                RadioTrack(
+                                    title = meta.title,
+                                    artist = meta.channelName,
+                                    reason = "",
+                                    searchQuery = meta.title,
+                                    thumbnailUrl = meta.artworkUrl,
+                                    videoId = meta.videoId
+                                )
+                            )
+                        }
+                    }
+                    musicQueueState.pending.forEach {
+                        if (it.artist == artist) addKnownTrack(it)
+                    }
+
+                    // Additional songs by the artist via search (no AI).
+                    if (candidates.size < 10) {
+                        for (query in listOf(artist, "$artist official audio")) {
+                            if (candidates.size >= 10) break
+                            val page = runCatching { searchRepo.searchFirstPage(query) }.getOrNull() ?: continue
+                            for (item in page.items) {
+                                if (candidates.size >= 10 || item !is YouTubeSearchResult.Video) continue
+                                if (!seenIds.add(item.id)) continue
+                                candidates += RadioTrack(
+                                    title = item.title,
+                                    artist = item.channelName.ifBlank { artist },
+                                    reason = "Artist radio",
+                                    searchQuery = item.title,
+                                    thumbnailUrl = item.thumbnailUrl,
+                                    videoId = item.id
                                 )
                             }
-                            .filterNot { SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId) }
-                        if (metas.isNotEmpty()) {
-                            settingsRepository.incrementGeminiApiUsage()
-                            withContext(Dispatchers.Main) {
-                                musicQueueState.queue = metas
-                                openMusicSong(metas[0].videoId, metas[0].title, metas[0].channelName, metas[0].artworkUrl)
-                            }
+                        }
+                    }
+
+                    val metas = candidates
+                        .filterNot { SongFeedback.isDisliked(disliked, it.title, it.artist, it.videoId) }
+                        .mapNotNull { track -> resolveRadioTrack(track) }
+                        .distinctBy { it.videoId }
+                    if (metas.isNotEmpty()) {
+                        withContext(Dispatchers.Main) {
+                            musicQueueState.queue = metas
+                            musicQueueState.index = 0
+                            musicQueueState.isAiRadio = false
+                            musicQueueState.pending = emptyList()
+                            musicQueueState.pendingSkipDelta = null
+                            musicQueueState.resolvingTrack = false
+                            musicQueueState.resolvingNext = false
+                            openMusicSong(metas[0].videoId, metas[0].title, metas[0].channelName, metas[0].artworkUrl)
                         }
                     }
                 }
@@ -1440,12 +1562,78 @@ class MainActivity : ComponentActivity() {
                 }
                 PlaybackSessionHolder.onSkipPrevious = skipPrevious
                 PlaybackSessionHolder.onSkipNext = skipNext
+
+                // Thumbs up/down for the currently playing video, mirroring the in-app
+                // like/dislike controls (they toggle the current track).
+                fun currentFeedbackVideo(): ActiveVideoMeta? {
+                    activeVideo?.let { return it }
+                    val meta = PlaybackSessionHolder.nowPlaying.value ?: return null
+                    return ActiveVideoMeta(
+                        videoId = meta.videoId,
+                        title = meta.title,
+                        channelName = meta.channelName
+                    )
+                }
+                fun likeCurrentVideo(current: ActiveVideoMeta) {
+                    val songKeys = SongFeedback.storageKeys(current.title, current.channelName, current.videoId)
+                    val liked = SongFeedback.isLiked(
+                        userSettings.likedSongIds,
+                        current.title,
+                        current.channelName,
+                        current.videoId
+                    )
+                    if (liked) {
+                        // Toggle off: clear the like.
+                        scope.launch {
+                            settingsRepository.setSongLiked(current.title, current.channelName, current.videoId, false)
+                        }
+                    } else {
+                        // Toggle on: also drop the track from the disliked set.
+                        sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
+                        scope.launch {
+                            settingsRepository.setSongLiked(current.title, current.channelName, current.videoId, true)
+                        }
+                    }
+                }
+                fun dislikeCurrentVideo(current: ActiveVideoMeta) {
+                    val songKeys = SongFeedback.storageKeys(current.title, current.channelName, current.videoId)
+                    val disliked = SongFeedback.isDisliked(
+                        effectiveDislikedSongKeys(),
+                        current.title,
+                        current.channelName,
+                        current.videoId
+                    )
+                    if (disliked) {
+                        // Toggle off: clear the dislike.
+                        sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
+                        scope.launch {
+                            settingsRepository.setSongDisliked(current.title, current.channelName, current.videoId, false)
+                        }
+                    } else {
+                        // Toggle on: also mark the track as disliked and remove it from the queues.
+                        sessionDislikedSongKeys = sessionDislikedSongKeys + songKeys
+                        removeDislikedTrackFromQueues(current.title, current.channelName, current.videoId)
+                        scope.launch {
+                            settingsRepository.setSongDisliked(current.title, current.channelName, current.videoId, true)
+                        }
+                    }
+                }
+                val likeCurrent: () -> Unit = { currentFeedbackVideo()?.let(::likeCurrentVideo) }
+                val dislikeCurrent: () -> Unit = { currentFeedbackVideo()?.let(::dislikeCurrentVideo) }
+                PlaybackSessionHolder.onLikeCurrent = likeCurrent
+                PlaybackSessionHolder.onDislikeCurrent = dislikeCurrent
                 onDispose {
                     if (PlaybackSessionHolder.onSkipPrevious === skipPrevious) {
                         PlaybackSessionHolder.onSkipPrevious = null
                     }
                     if (PlaybackSessionHolder.onSkipNext === skipNext) {
                         PlaybackSessionHolder.onSkipNext = null
+                    }
+                    if (PlaybackSessionHolder.onLikeCurrent === likeCurrent) {
+                        PlaybackSessionHolder.onLikeCurrent = null
+                    }
+                    if (PlaybackSessionHolder.onDislikeCurrent === dislikeCurrent) {
+                        PlaybackSessionHolder.onDislikeCurrent = null
                     }
                 }
             }
@@ -2588,8 +2776,10 @@ class MainActivity : ComponentActivity() {
                                             musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
                                             else -> musicQueueState.queue.indexOfFirst { it.videoId == video?.videoId }
                                         }
-                                        val hasNext = idx + 1 in musicQueueState.queue.indices
-                                        if (hasNext || musicQueueState.isAiRadio) skipMusicTrack(1)
+                                        val hasNext = (idx + 1 in musicQueueState.queue.indices) ||
+                                            musicQueueState.pending.isNotEmpty() ||
+                                            musicQueueState.isAiRadio
+                                        if (hasNext) skipMusicTrack(1)
                                     },
                                     onStartRadio = { artist -> startArtistRadio(artist) }
                                 )
