@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<automotiveApp>
+    <!-- Audio media service (Music/Podcasts tabs + steering-wheel controls). -->
+    <uses name="media" />
+    <!-- Car App Library templates, used by the navigation-surface video host. -->
+    <uses name="template" />
+</automotiveApp>

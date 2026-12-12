@@ -1,0 +1,403 @@
+package io.tehred5pade.frontporch.extractor
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import org.schabi.newpipe.extractor.ServiceList
+import org.schabi.newpipe.extractor.stream.StreamInfo
+import org.schabi.newpipe.extractor.MediaFormat as NewPipeMediaFormat
+
+data class ResolvedMediaStreams(
+    val videoUrl: String?,
+    val audioUrl: String?,
+    val hlsManifestUrl: String?,
+    val userAgent: String,
+    val sourceTier: String,
+    /** MIME of [videoUrl]; kept so the downloader never pairs AVC video with Opus audio. */
+    val videoMimeType: String? = null,
+    /** MIME of [audioUrl]; kept so the downloader never pairs Opus audio with AVC video. */
+    val audioMimeType: String? = null,
+    /** Progressive stream that already carries both audio and video. */
+    val muxedUrl: String? = null
+)
+
+class ResilientStreamResolver(
+    private val httpClient: OkHttpClient,
+    private val context: android.content.Context? = null
+) {
+    // Remotely overridable via a small JSON file in your GitHub repo or auto-scraped from yt-dlp/YouTube
+    @Volatile var vrClientVersion = "1.60.19"
+    @Volatile var iosClientVersion = "20.10.4"
+    @Volatile var androidClientVersion = "20.10.38"
+    @Volatile var cachedVisitorData: String? = null
+
+    init {
+        if (context != null) {
+            runCatching {
+                val prefs = context?.getSharedPreferences("auto_innertube_versions", android.content.Context.MODE_PRIVATE)
+                prefs?.getString("vr", null)?.let { vrClientVersion = it }
+                prefs?.getString("ios", null)?.let { iosClientVersion = it }
+                prefs?.getString("android", null)?.let { androidClientVersion = it }
+            }
+        }
+    }
+
+    suspend fun resolveWithAutoPatch(
+        videoId: String,
+        audioOnly: Boolean = false,
+        maxHeight: Int = 2160,
+        targetFps: Int = 0
+    ): ResolvedMediaStreams? = withContext(Dispatchers.IO) {
+        // Attempt 1: Use currently active client versions
+        resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps)?.let { return@withContext it }
+
+        // Attempt 2: All tiers failed -> scrape fresh versions from yt-dlp/YouTube and retry once
+        if (context != null) {
+            runCatching {
+                AutoVersionScraper(context, httpClient, this@ResilientStreamResolver).autoUpdateVersions(force = true)
+            }
+            resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps)?.let { return@withContext it }
+        }
+
+        null
+    }
+
+    suspend fun resolvePlayableStreams(
+        videoId: String,
+        audioOnly: Boolean = false,
+        maxHeight: Int = 2160,
+        targetFps: Int = 0
+    ): ResolvedMediaStreams? = withContext(Dispatchers.IO) {
+        val tiers: List<Pair<String, suspend () -> ResolvedMediaStreams?>> = listOf(
+            "Tier1_ANDROID_VR" to { queryInnerTubeClient(videoId, ClientProfile.ANDROID_VR, audioOnly, maxHeight, targetFps) },
+            "Tier2_IOS" to { queryInnerTubeClient(videoId, ClientProfile.IOS, audioOnly, maxHeight, targetFps) },
+            "Tier3_TV_EMBED" to { queryInnerTubeClient(videoId, ClientProfile.TV_EMBED, audioOnly, maxHeight, targetFps) },
+            "Tier4_ANDROID_FRESH_VISITOR" to {
+                cachedVisitorData = fetchFreshVisitorData()
+                queryInnerTubeClient(videoId, ClientProfile.ANDROID, audioOnly, maxHeight, targetFps)
+            },
+            "Tier5_NEWPIPE_EXTRACTOR" to { queryNewPipeFallback(videoId, audioOnly, maxHeight, targetFps) }
+        )
+
+        for ((tierName, resolver) in tiers) {
+            val result = runCatching { resolver() }.getOrNull()
+            if (result != null && (!result.videoUrl.isNullOrBlank() || !result.audioUrl.isNullOrBlank() ||
+                    !result.muxedUrl.isNullOrBlank() || !result.hlsManifestUrl.isNullOrBlank())
+            ) {
+                return@withContext result.copy(sourceTier = tierName)
+            }
+        }
+        null
+    }
+
+    private enum class ClientProfile { ANDROID_VR, IOS, TV_EMBED, ANDROID }
+
+    /** A direct format entry with the fields needed for quality and codec-family selection. */
+    private data class FormatCandidate(
+        val url: String,
+        val mime: String,
+        val width: Int,
+        val height: Int,
+        val fps: Int,
+        val bitrate: Long
+    ) {
+        val isVideo: Boolean get() = mime.startsWith("video/")
+        val isAudio: Boolean get() = mime.startsWith("audio/")
+        val isProgressive: Boolean get() = isVideo && isAudio
+        val isAvc: Boolean get() = mime.contains("avc1", ignoreCase = true) || mime.contains("avc", ignoreCase = true)
+        val isMp4Audio: Boolean get() = mime.contains("mp4", ignoreCase = true) || mime.contains("mp4a", ignoreCase = true)
+    }
+
+    private fun JSONArray.asCandidates(): List<FormatCandidate> = (0 until length()).mapNotNull { i ->
+        val fmt = optJSONObject(i) ?: return@mapNotNull null
+        val url = fmt.optString("url")
+        if (url.isBlank()) return@mapNotNull null // Skip ciphered/SABR-only entries
+        FormatCandidate(
+            url = url,
+            mime = fmt.optString("mimeType"),
+            width = fmt.optInt("width", 0),
+            height = fmt.optInt("height", 0),
+            fps = fmt.optInt("fps", 30),
+            bitrate = fmt.optLong("bitrate", 0L)
+        )
+    }
+
+    private fun videoComparator(targetFps: Int) =
+        compareBy<FormatCandidate> { it.height }
+            .thenBy { if (targetFps > 0 && it.fps >= targetFps) 1 else 0 }
+            .thenBy { it.fps }
+            .thenBy { it.bitrate }
+
+    private fun audioComparator() =
+        compareBy<FormatCandidate> { it.bitrate }
+
+    /**
+     * Picks a muxable pair. MP4 muxing requires AVC video + AAC audio; WebM requires VP9/AV1
+     * video + Opus/Vorbis audio. Mixing families (for example AVC video with Opus audio) makes
+     * MediaMuxer.addTrack throw, so audio is always chosen to match the selected video.
+     */
+    private fun selectFromAdaptive(
+        formats: List<FormatCandidate>,
+        audioOnly: Boolean,
+        maxHeight: Int,
+        targetFps: Int,
+        hlsUrl: String?,
+        userAgent: String
+    ): ResolvedMediaStreams? {
+        val usableHeight = if (maxHeight > 0) maxHeight else 2160
+
+        if (audioOnly) {
+            val audio = formats.filter { it.isAudio }
+                .maxWithOrNull(compareBy<FormatCandidate> { it.isMp4Audio }.thenBy { it.bitrate })
+                ?: return hlsOnly(hlsUrl, userAgent)
+            return ResolvedMediaStreams(
+                videoUrl = null,
+                audioUrl = audio.url,
+                hlsManifestUrl = hlsUrl,
+                userAgent = userAgent,
+                sourceTier = "",
+                audioMimeType = audio.mime
+            )
+        }
+
+        val videos = formats.filter { it.isVideo && !it.isProgressive && it.height in 1..usableHeight }
+        if (videos.isEmpty()) return hlsOnly(hlsUrl, userAgent)
+
+        val audios = formats.filter { it.isAudio }
+        val avcVideos = videos.filter { it.isAvc }
+        val webmVideos = videos.filterNot { it.isAvc }
+        val mp4Audios = audios.filter { it.isMp4Audio }
+        val webmAudios = audios.filterNot { it.isMp4Audio }
+
+        // Never return AVC video with Opus audio (or VP9 with AAC): neither MediaMuxer
+        // container accepts that mix. Fall through to another tier when no compatible pair exists.
+        val pair: Pair<FormatCandidate, FormatCandidate>? = when {
+            avcVideos.isNotEmpty() && mp4Audios.isNotEmpty() ->
+                avcVideos.maxWithOrNull(videoComparator(targetFps))!! to mp4Audios.maxWithOrNull(audioComparator())!!
+            webmVideos.isNotEmpty() && webmAudios.isNotEmpty() ->
+                webmVideos.maxWithOrNull(videoComparator(targetFps))!! to webmAudios.maxWithOrNull(audioComparator())!!
+            else -> null
+        }
+        if (pair == null) return hlsOnly(hlsUrl, userAgent)
+
+        val (video, audio) = pair
+        return ResolvedMediaStreams(
+            videoUrl = video.url,
+            audioUrl = audio.url,
+            hlsManifestUrl = hlsUrl,
+            userAgent = userAgent,
+            sourceTier = "",
+            videoMimeType = video.mime,
+            audioMimeType = audio.mime
+        )
+    }
+
+    private fun hlsOnly(hlsUrl: String?, userAgent: String): ResolvedMediaStreams? =
+        hlsUrl?.takeIf { it.isNotBlank() }?.let {
+            ResolvedMediaStreams(null, null, it, userAgent, "")
+        }
+
+    private fun queryInnerTubeClient(
+        videoId: String,
+        profile: ClientProfile,
+        audioOnly: Boolean,
+        maxHeight: Int,
+        targetFps: Int
+    ): ResolvedMediaStreams? {
+        val (clientName, clientVersion, userAgent, extraClientFields, thirdPartyBlock) = when (profile) {
+            ClientProfile.ANDROID_VR -> ClientSpec(
+                name = "ANDROID_VR",
+                version = vrClientVersion,
+                ua = "com.google.android.apps.youtube.vr.oculus/$vrClientVersion (Linux; U; Android 12L; Quest 3) gzip",
+                extra = """"deviceMake":"Oculus","deviceModel":"Quest 3","osName":"Android","osVersion":"12L","androidSdkVersion":32""",
+                thirdParty = ""
+            )
+            ClientProfile.IOS -> ClientSpec(
+                name = "IOS",
+                version = iosClientVersion,
+                ua = "com.google.ios.youtube/$iosClientVersion (iPhone16,2; U; CPU iOS 18_2 like Mac OS X)",
+                extra = """"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iOS","osVersion":"18.2"""",
+                thirdParty = ""
+            )
+            ClientProfile.TV_EMBED -> ClientSpec(
+                name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
+                version = "2.0",
+                ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 Chrome/120.0.0.0 TV Safari/537.36",
+                extra = """"clientScreen":"EMBED"""",
+                thirdParty = ""","thirdParty":{"embedUrl":"https://www.youtube.com/"}"""
+            )
+            ClientProfile.ANDROID -> ClientSpec(
+                name = "ANDROID",
+                version = androidClientVersion,
+                ua = "com.google.android.youtube/$androidClientVersion (Linux; U; Android 14) gzip",
+                extra = """"osName":"Android","osVersion":"14","androidSdkVersion":34""",
+                thirdParty = ""
+            )
+        }
+
+        val visitorField = cachedVisitorData?.let { ""","visitorData":"$it"""" }.orEmpty()
+        val bodyJson = """
+            {
+              "context": {
+                "client": {
+                  "clientName": "$clientName",
+                  "clientVersion": "$clientVersion",
+                  "hl": "en",
+                  "gl": "US",
+                  $extraClientFields
+                  $visitorField
+                }$thirdPartyBlock
+              },
+              "videoId": "$videoId",
+              "contentCheckOk": true,
+              "racyCheckOk": true
+            }
+        """.trimIndent()
+
+        val request = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .header("User-Agent", userAgent)
+            .header("Content-Type", "application/json")
+            .apply {
+                cachedVisitorData?.let { header("X-Goog-Visitor-Id", it) }
+            }
+            .post(bodyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        httpClient.newCall(request).execute().use { response ->
+            if (!response.isSuccessful) return null
+            val root = JSONObject(response.body?.string().orEmpty())
+
+            // Abort this tier immediately if YouTube returns LOGIN_REQUIRED / bot check
+            val status = root.optJSONObject("playabilityStatus")?.optString("status").orEmpty()
+            if (status != "OK") return null
+
+            val streamingData = root.optJSONObject("streamingData") ?: return null
+            val hlsUrl = streamingData.optString("hlsManifestUrl").takeIf { it.isNotBlank() }
+            val adaptive = streamingData.optJSONArray("adaptiveFormats")?.asCandidates().orEmpty()
+            val progressive = streamingData.optJSONArray("formats")?.asCandidates().orEmpty()
+
+            if (!audioOnly) {
+                val usableHeight = if (maxHeight > 0) maxHeight else 2160
+                val muxed = progressive.filter { it.isProgressive && it.height in 1..usableHeight }
+                    .maxWithOrNull(videoComparator(targetFps))
+                if (muxed != null) {
+                    return ResolvedMediaStreams(
+                        videoUrl = null,
+                        audioUrl = null,
+                        hlsManifestUrl = hlsUrl,
+                        userAgent = userAgent,
+                        sourceTier = "",
+                        muxedUrl = muxed.url
+                    )
+                }
+            }
+
+            return selectFromAdaptive(adaptive, audioOnly, maxHeight, targetFps, hlsUrl, userAgent)
+        }
+    }
+
+    private fun fetchFreshVisitorData(): String? {
+        val payload = """{"context":{"client":{"clientName":"WEB","clientVersion":"2.20261201.01.00"}}}"""
+        val req = Request.Builder()
+            .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        return runCatching {
+            httpClient.newCall(req).execute().use { res ->
+                JSONObject(res.body?.string().orEmpty())
+                    .optJSONObject("responseContext")
+                    ?.optString("visitorData")
+                    ?.takeIf { it.isNotBlank() }
+            }
+        }.getOrNull()
+    }
+
+    private fun queryNewPipeFallback(
+        videoId: String,
+        audioOnly: Boolean,
+        maxHeight: Int,
+        targetFps: Int
+    ): ResolvedMediaStreams? {
+        val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
+        val usableHeight = if (maxHeight > 0) maxHeight else 2160
+
+        fun audioMime(url: String?): String =
+            if (url.orEmpty().contains("mime=audio%2Fwebm") || url.orEmpty().contains("mime=audio/webm")) "audio/webm" else "audio/mp4"
+
+        val aacStreams = info.audioStreams.filter {
+            it.format == NewPipeMediaFormat.M4A || it.codec.orEmpty().startsWith("mp4a", ignoreCase = true)
+        }
+        val opusStreams = info.audioStreams.filter {
+            it.format == NewPipeMediaFormat.WEBMA || it.codec.orEmpty().contains("opus", ignoreCase = true)
+        }
+        val anyAudio = info.audioStreams.filter { !it.content.isNullOrBlank() }
+
+        if (audioOnly) {
+            val audio = aacStreams.maxByOrNull { it.averageBitrate }
+                ?: anyAudio.maxByOrNull { it.averageBitrate }
+                ?: opusStreams.maxByOrNull { it.averageBitrate }
+                ?: return null
+            return ResolvedMediaStreams(
+                null, audio.content, null, "Mozilla/5.0", "NewPipe",
+                audioMimeType = audioMime(audio.content)
+            )
+        }
+
+        // Progressive streams play as-is and need no muxing at all.
+        val muxed = info.videoStreams.filter {
+            it.format == NewPipeMediaFormat.MPEG_4 && it.height in 1..usableHeight && !it.content.isNullOrBlank()
+        }.maxWithOrNull(compareBy<org.schabi.newpipe.extractor.stream.VideoStream> { it.height }.thenBy { it.fps })
+        if (muxed != null) {
+            return ResolvedMediaStreams(null, null, null, "Mozilla/5.0", "NewPipe", muxedUrl = muxed.content)
+        }
+
+        val avcVideo = info.videoOnlyStreams.filter {
+            it.format == NewPipeMediaFormat.MPEG_4 &&
+                (it.codec.isNullOrBlank() || it.codec.startsWith("avc", ignoreCase = true)) &&
+                it.height in 1..usableHeight && !it.content.isNullOrBlank()
+        }.maxWithOrNull(
+            compareBy<org.schabi.newpipe.extractor.stream.VideoStream> { it.height }
+                .thenBy { if (targetFps > 0 && it.fps >= targetFps) 1 else 0 }
+                .thenBy { it.fps }
+        )
+        val webmVideo = if (avcVideo != null) null else info.videoOnlyStreams.filter {
+            (it.format == NewPipeMediaFormat.WEBMA || it.codec.orEmpty().contains("vp", ignoreCase = true) ||
+                it.codec.orEmpty().contains("av01", ignoreCase = true)) &&
+                it.height in 1..usableHeight && !it.content.isNullOrBlank()
+        }.maxWithOrNull(
+            compareBy<org.schabi.newpipe.extractor.stream.VideoStream> { it.height }
+                .thenBy { if (targetFps > 0 && it.fps >= targetFps) 1 else 0 }
+                .thenBy { it.fps }
+        )
+
+        // Keep codecs muxable: AVC must pair with AAC, VP9/AV1 with Opus/Vorbis.
+        val pair = when {
+            avcVideo != null && aacStreams.isNotEmpty() ->
+                avcVideo to aacStreams.maxByOrNull { it.averageBitrate }!!
+            webmVideo != null && opusStreams.isNotEmpty() ->
+                webmVideo to opusStreams.maxByOrNull { it.averageBitrate }!!
+            else -> null
+        } ?: return null
+        val (video, audio) = pair
+
+        return ResolvedMediaStreams(
+            video.content, audio.content, null, "Mozilla/5.0", "NewPipe",
+            videoMimeType = if (avcVideo != null) "video/mp4" else "video/webm",
+            audioMimeType = if (avcVideo != null) "audio/mp4" else "audio/webm"
+        )
+    }
+
+    private data class ClientSpec(
+        val name: String,
+        val version: String,
+        val ua: String,
+        val extra: String,
+        val thirdParty: String
+    )
+}

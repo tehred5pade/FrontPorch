@@ -45,7 +45,10 @@ data class ResolvedShortStream(
     val stream: ResolvedStream,
     val captions: List<CaptionTrack> = emptyList(),
     val channelId: String = "",
-    val channelTitle: String = ""
+    val channelTitle: String = "",
+    /** Must match the client that produced the URLs; Googlevideo CDN rejects a different UA. */
+    val userAgent: String = "",
+    val cookieHeader: String? = null
 )
 
 class FrontPorchApp : Application(), SingletonImageLoader.Factory {
@@ -481,7 +484,7 @@ suspend fun resolveShortStream(
                     }
                 }
                 if (bestMuxedUrl != null && !preferSpecificAudio) {
-                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle))
+                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
                 }
             }
 
@@ -543,7 +546,7 @@ suspend fun resolveShortStream(
                 // If nothing fits the cap, take the smallest available variant rather than dropping the Short.
                 val videoUrl = bestVideoUrl ?: smallestVideoUrl
                 if (videoUrl != null && bestAudioUrl != null) {
-                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Adaptive(videoUrl, bestAudioUrl), captions, resolvedChannelId, resolvedChannelTitle))
+                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Adaptive(videoUrl, bestAudioUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
                 }
             }
 
@@ -551,13 +554,13 @@ suspend fun resolveShortStream(
             //    extra manifest round-trip delays first frame when a direct URL is available.
             val hls = streamingData.optString("hlsManifestUrl")
             if (hls.isNotEmpty()) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle))
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
             }
 
             // A specific dub was requested and no adaptive pair was available: a muxed
             // stream still beats dropping playback, even though it carries original audio.
             if (bestMuxedUrl != null) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle))
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie))
             }
         }
 

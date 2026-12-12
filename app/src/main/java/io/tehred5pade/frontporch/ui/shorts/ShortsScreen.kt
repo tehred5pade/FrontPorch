@@ -82,6 +82,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultHttpDataSource
+import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MergingMediaSource
@@ -408,16 +409,42 @@ fun ShortsScreen(
     // the error listener can map a failing slot back to the Short that caused it.
     val preparedVideoIds = remember { mutableStateListOf<String?>(null, null) }
 
+    // A 403 means a URL/UA pair went stale. Give that Short one fresh resolve before hiding it;
+    // otherwise a single throttled response skips it and cascades through the whole feed.
+    val recoveredShortIds = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+    // Player listeners are created once; hold the recovery callback in a stable State holder so
+    // later recompositions can replace it without rebuilding the players.
+    val errorHandlerRef = remember { mutableStateOf<((Int, String, PlaybackException) -> Unit)?>(null) }
+
     // Set once a slot actually paints a frame. A Short that resolves but never reaches this
     // point is the blank-black-screen case the watchdog blocks.
     val renderedFirstFrame = remember { mutableStateListOf(false, false) }
     val slotReady = remember { mutableStateListOf(false, false) }
 
-    val mediaSourceFactory = remember {
+    val defaultShortsUserAgent =
+        "Mozilla/5.0 (Linux; Android 15; mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    // Googlevideo URLs are bound to the client that resolved them. Replaying a URL with a
+    // different User-Agent earns an immediate HTTP 403, so each Short keeps the exact UA (and
+    // session cookie) captured by its resolver instead of sharing this one factory.
+    fun mediaSourceFactoryFor(resolved: ResolvedShortStream): DefaultMediaSourceFactory {
         val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent("Mozilla/5.0 (Linux; Android 15; mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
+            .setUserAgent(resolved.userAgent.ifBlank { defaultShortsUserAgent })
             .setAllowCrossProtocolRedirects(true)
-        DefaultMediaSourceFactory(httpFactory)
+            .apply {
+                if (!resolved.cookieHeader.isNullOrBlank()) {
+                    setDefaultRequestProperties(mapOf("Cookie" to resolved.cookieHeader!!))
+                }
+            }
+        return DefaultMediaSourceFactory(httpFactory)
+    }
+
+    val defaultMediaSourceFactory = remember {
+        DefaultMediaSourceFactory(
+            DefaultHttpDataSource.Factory()
+                .setUserAgent(defaultShortsUserAgent)
+                .setAllowCrossProtocolRedirects(true)
+        )
     }
 
     // Strictly 2 ExoPlayer instances
@@ -427,7 +454,7 @@ fun ShortsScreen(
                 .setBufferDurationsMs(1500, 15000, 500, 1000)
                 .build()
             ExoPlayer.Builder(context)
-                .setMediaSourceFactory(mediaSourceFactory)
+                .setMediaSourceFactory(defaultMediaSourceFactory)
                 .setLoadControl(loadControl)
                 .build()
                 .apply {
@@ -466,7 +493,10 @@ fun ShortsScreen(
                             // Only the Short actually on screen is treated as broken; failures in
                             // a preloaded player will surface again when it becomes active.
                             if (slotIndex != pagerState.currentPage % 2) return
-                            preparedVideoIds[slotIndex]?.let { failShort(it, "player-error") }
+                            val videoId = preparedVideoIds[slotIndex] ?: return
+                            val handler = errorHandlerRef.value
+                            if (handler != null) handler(slotIndex, videoId, error)
+                            else failShort(videoId, "player-error")
                         }
                     })
                 }
@@ -746,6 +776,7 @@ fun ShortsScreen(
         autoPlay: Boolean
     ) {
         val player = playerPool[playerIndex]
+        val sourceFactory = mediaSourceFactoryFor(resolved)
         val subtitles = resolved.captions.map { caption ->
             MediaItem.SubtitleConfiguration.Builder(Uri.parse(caption.url))
                 .setMimeType(MimeTypes.TEXT_VTT)
@@ -754,20 +785,22 @@ fun ShortsScreen(
                 .build()
         }
         when (val stream = resolved.stream) {
-            is ResolvedStream.Single -> player.setMediaItem(
-                MediaItem.Builder()
-                    .setUri(stream.url)
-                    .setSubtitleConfigurations(subtitles)
-                    .build()
+            is ResolvedStream.Single -> player.setMediaSource(
+                sourceFactory.createMediaSource(
+                    MediaItem.Builder()
+                        .setUri(stream.url)
+                        .setSubtitleConfigurations(subtitles)
+                        .build()
+                )
             )
             is ResolvedStream.Adaptive -> {
-                val video = mediaSourceFactory.createMediaSource(
+                val video = sourceFactory.createMediaSource(
                     MediaItem.Builder()
                         .setUri(stream.videoUrl)
                         .setSubtitleConfigurations(subtitles)
                         .build()
                 )
-                val audio = mediaSourceFactory.createMediaSource(MediaItem.fromUri(stream.audioUrl))
+                val audio = sourceFactory.createMediaSource(MediaItem.fromUri(stream.audioUrl))
                 // true, true aligns mismatched start timestamps and clips trailing silence
                 player.setMediaSource(MergingMediaSource(true, true, video, audio))
             }
@@ -783,6 +816,50 @@ fun ShortsScreen(
         slotReady[playerIndex] = false
         player.playWhenReady = autoPlay
         player.prepare()
+    }
+
+    // A throttled direct stream can fail even after a successful resolve. Retry once through the
+    // Invidious proxy before treating the Short as broken and moving to the next one.
+    errorHandlerRef.value = recover@{ slot, videoId, error ->
+        if (slot != pagerState.currentPage % 2 || !pageActiveForPlayer) {
+            failShort(videoId, "player-error-background")
+            return@recover
+        }
+        val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+        if (httpCode != 403 && httpCode != 429) {
+            failShort(videoId, "player-error")
+            return@recover
+        }
+        if (!recoveredShortIds.add(videoId)) {
+            failShort(videoId, "player-error-$httpCode")
+            return@recover
+        }
+        streamCache.remove(videoId)
+        prefetchScope.launch {
+            val fresh = runCatching {
+                resolveShortStreamForPlayback(
+                    app,
+                    videoId,
+                    app.cachedVisitorData,
+                    maxStreamHeight,
+                    preferredAudioLanguage,
+                    streamTargetFps,
+                    forceInvidious = true
+                ).getOrNull()
+            }.getOrNull()
+            withContext(Dispatchers.Main) {
+                if (fresh != null && preparedVideoIds[slot] == videoId) {
+                    prepareStreamOnPlayer(
+                        slot,
+                        videoId,
+                        fresh,
+                        autoPlay = slot == pagerState.currentPage % 2 && pageActiveForPlayer
+                    )
+                } else {
+                    failShort(videoId, "player-error-$httpCode")
+                }
+            }
+        }
     }
 
     var lastActiveIndex by remember { mutableStateOf(-1) }
@@ -901,7 +978,7 @@ fun ShortsScreen(
         // Wait until the playback effect has handed this Short to its player slot.
         var waited = 0L
         while (preparedVideoIds[slot] != short.id) {
-            if (player.playerError != null) {
+            if (player.playerError != null && short.id !in recoveredShortIds) {
                 failShort(short.id, "prep-player-error")
                 return@LaunchedEffect
             }
@@ -922,7 +999,7 @@ fun ShortsScreen(
         // never paints is exactly the blank-black-screen case.
         waited = 0L
         while (!renderedFirstFrame[slot]) {
-            if (player.playerError != null) {
+            if (player.playerError != null && short.id !in recoveredShortIds) {
                 failShort(short.id, "render-player-error")
                 return@LaunchedEffect
             }
