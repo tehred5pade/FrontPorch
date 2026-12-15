@@ -731,7 +731,8 @@ class VideoDownloadManager(
     private suspend fun resolveViaResilientStreamResolver(
         videoId: String,
         quality: DownloadQuality,
-        cancellation: DownloadCancellation
+        cancellation: DownloadCancellation,
+        preferredAudioLanguage: String = "en"
     ): ResolvedQualityStreams? = withContext(Dispatchers.IO) {
         cancellation.ensureActive()
         val resolver = io.tehred5pade.frontporch.extractor.ResilientStreamResolver(okHttpClient, context)
@@ -739,7 +740,8 @@ class VideoDownloadManager(
             videoId = videoId,
             audioOnly = quality.audioOnly,
             maxHeight = quality.maxHeight,
-            targetFps = quality.targetFps
+            targetFps = quality.targetFps,
+            preferredAudioLanguage = preferredAudioLanguage
         ) ?: return@withContext null
         cancellation.ensureActive()
         ResolvedQualityStreams(
@@ -1008,7 +1010,7 @@ class VideoDownloadManager(
         )
 
         // 1. Primary: 5-Tier Resilient Stream Resolver (ANDROID_VR, IOS, TV_EMBED, ANDROID, NewPipe)
-        var resolved = resolveViaResilientStreamResolver(video.videoId, quality, cancellation)
+        var resolved = resolveViaResilientStreamResolver(video.videoId, quality, cancellation, preferredAudioLanguage)
         cancellation.ensureActive()
 
         if (resolved == null) {
@@ -1027,7 +1029,7 @@ class VideoDownloadManager(
 
             // 4. Last resort: extract ytInitialPlayerResponse + live PO token (pot) via mobile web session
             updateProgress(video, quality.label, startingProgress, "Authorizing stream...")
-            resolved = resolveViaWebSession(video.videoId, quality, cancellation)
+            resolved = resolveViaWebSession(video.videoId, quality, cancellation, preferredAudioLanguage)
             cancellation.ensureActive()
         }
 
@@ -1285,7 +1287,8 @@ class VideoDownloadManager(
     private suspend fun resolveViaWebSession(
         videoId: String,
         quality: DownloadQuality,
-        cancellation: DownloadCancellation
+        cancellation: DownloadCancellation,
+        preferredAudioLanguage: String = "en"
     ): ResolvedQualityStreams? = withTimeoutOrNull(25_000L) {
         cancellation.ensureActive()
         withContext(Dispatchers.Main) {
@@ -1385,14 +1388,34 @@ class VideoDownloadManager(
                                     capturedVideoUrl = bestVid.url
                                 }
                                 if (capturedAudioUrl == null) {
+                                    var bestScore = -1
+                                    var bestBitrate = -1
+                                    var bestUrl: String? = null
                                     for (i in 0 until adaptive.length()) {
                                         val item = adaptive.optJSONObject(i) ?: continue
                                         val mime = item.optString("mimeType")
                                         val aUrl = item.optString("url")
                                         if (mime.startsWith("audio/") && aUrl.isNotBlank()) {
-                                            capturedAudioUrl = aUrl
-                                            if (mime.startsWith("audio/mp4")) break
+                                            val audioTrack = item.optJSONObject("audioTrack")
+                                            val isDefault = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false)
+                                            val score = AudioLanguageMatcher.score(
+                                                preferred = preferredAudioLanguage,
+                                                trackId = audioTrack?.optString("id"),
+                                                trackName = audioTrack?.optString("displayName"),
+                                                locale = null,
+                                                isOriginalType = isDefault,
+                                                isDefault = isDefault
+                                            )
+                                            val bitrate = item.optInt("bitrate", 0)
+                                            if (score > bestScore || (score == bestScore && bitrate > bestBitrate)) {
+                                                bestScore = score
+                                                bestBitrate = bitrate
+                                                bestUrl = aUrl
+                                            }
                                         }
+                                    }
+                                    if (bestUrl != null) {
+                                        capturedAudioUrl = bestUrl
                                     }
                                 }
                             }

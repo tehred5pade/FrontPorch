@@ -1,13 +1,14 @@
 package io.tehred5pade.frontporch.ui.player
 
 import android.net.Uri
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
@@ -94,16 +95,17 @@ val sharedMusicHttpClient = OkHttpClient.Builder()
     })
     .build()
 
-@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-val musicLoadControl = DefaultLoadControl.Builder()
-    .setBufferDurationsMs(
-        /* minBufferMs = */ 10_000,
-        /* maxBufferMs = */ 30_000,
-        /* bufferForPlaybackMs = */ 500,               // Start playback after 0.5s buffer (faster start)
-        /* bufferForPlaybackAfterRebufferMs = */ 1_000
-    )
-    .setPrioritizeTimeOverSizeThresholds(true)
-    .build()
+@get:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+val musicLoadControl: DefaultLoadControl
+    get() = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            /* minBufferMs = */ 10_000,
+            /* maxBufferMs = */ 30_000,
+            /* bufferForPlaybackMs = */ 500,               // Start playback after 0.5s buffer (faster start)
+            /* bufferForPlaybackAfterRebufferMs = */ 1_000
+        )
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
 
 data class YtmAudioResult(
     val url: String,
@@ -397,6 +399,7 @@ private fun fetchLyrics(title: String, artist: String, client: OkHttpClient): St
     null
 }.getOrNull()
 
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
 fun PodcastPlayerOverlay(
     videoId: String,
@@ -426,6 +429,7 @@ fun PodcastPlayerOverlay(
     isDisliked: Boolean = false,
     onLikeChanged: (Boolean) -> Unit = {},
     onDislikeChanged: (Boolean) -> Unit = {},
+    onDownloadTrack: (() -> Unit)? = null,
     onPreviousTrack: () -> Unit = {},
     onNextTrack: () -> Unit = {},
     hasPreviousTrack: Boolean = false,
@@ -478,7 +482,23 @@ fun PodcastPlayerOverlay(
     }
 
     LaunchedEffect(showLyrics, videoId, title, channelName) {
-        if (!showLyrics || lyrics != null || isFetchingLyrics) return@LaunchedEffect
+        if (!showLyrics) return@LaunchedEffect
+        val offlineNotice = "This is downloaded audio. Connect to the internet to view lyrics."
+        if (lyrics == offlineNotice) {
+            lyrics = null
+        }
+        if (lyrics != null || isFetchingLyrics) return@LaunchedEffect
+
+        val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
+        val net = cm?.activeNetwork
+        val caps = cm?.getNetworkCapabilities(net)
+        val hasNetwork = caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+
+        if (!hasNetwork) {
+            lyrics = offlineNotice
+            return@LaunchedEffect
+        }
+
         isFetchingLyrics = true
         lyrics = withContext(Dispatchers.IO) {
             fetchLyrics(title, channelName, lyricsClient)
@@ -599,12 +619,35 @@ fun PodcastPlayerOverlay(
             }
         }
 
-        // Priority 2: mediaUrl podcast URL path (or fallback URL encoded in videoId)
-        val effectiveMediaUrl = when {
+        // Priority 2: mediaUrl podcast URL path (or fallback URL encoded in videoId or PodcastDao)
+        var effectiveMediaUrl = when {
             !mediaUrl.isNullOrBlank() -> io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository.cleanMediaUrl(mediaUrl)
             videoId.contains("::http") -> io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository.cleanMediaUrl(videoId.substringAfter("::"))
             videoId.startsWith("http://", ignoreCase = true) || videoId.startsWith("https://", ignoreCase = true) -> io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository.cleanMediaUrl(videoId)
             else -> null
+        }
+
+        if (effectiveMediaUrl.isNullOrBlank() && !isMusicTrack && videoId.isNotBlank()) {
+            val dbEpisode = withContext(Dispatchers.IO) {
+                runCatching {
+                    io.tehred5pade.frontporch.data.local.FrontPorchDatabase.getDatabase(context)
+                        .podcastDao()
+                        .getEpisodeById(videoId)
+                }.getOrNull()
+            }
+            if (dbEpisode != null) {
+                if (!dbEpisode.localVideoPath.isNullOrBlank() && isDownloadedMediaAvailable(dbEpisode.localVideoPath)) {
+                    val uri = resolveDownloadedMediaUri(dbEpisode.localVideoPath)
+                    if (uri != Uri.EMPTY) {
+                        exoPlayer.setMediaItem(
+                            MediaItem.Builder().setMediaId(videoId).setUri(uri).setMediaMetadata(mediaMetadata).build()
+                        )
+                        mediaItemSet = true
+                    }
+                } else if (dbEpisode.mediaUrl.isNotBlank()) {
+                    effectiveMediaUrl = io.tehred5pade.frontporch.data.podcast.ApplePodcastRepository.cleanMediaUrl(dbEpisode.mediaUrl)
+                }
+            }
         }
 
         // Skip the cached URL when re-resolving after a player error.
@@ -613,6 +656,26 @@ fun PodcastPlayerOverlay(
                 MediaItem.Builder().setMediaId(videoId).setUri(effectiveMediaUrl).setMediaMetadata(mediaMetadata).build()
             )
             mediaItemSet = true
+        }
+
+        // Seamless local playback: check if this song/video exists in downloads table
+        if (!mediaItemSet && videoId.isNotBlank()) {
+            val downloaded = withContext(Dispatchers.IO) {
+                runCatching {
+                    io.tehred5pade.frontporch.data.local.FrontPorchDatabase.getDatabase(context)
+                        .downloadedVideoDao()
+                        .getDownloadedVideo(videoId)
+                }.getOrNull()
+            }
+            if (downloaded != null && isDownloadedMediaAvailable(downloaded.localVideoPath)) {
+                val uri = resolveDownloadedMediaUri(downloaded.localVideoPath)
+                if (uri != Uri.EMPTY) {
+                    exoPlayer.setMediaItem(
+                        MediaItem.Builder().setMediaId(videoId).setUri(uri).setMediaMetadata(mediaMetadata).build()
+                    )
+                    mediaItemSet = true
+                }
+            }
         }
 
         // Priority 3: YouTube fallbacks (no local file/mediaUrl, or a forced fresh resolution)
@@ -683,12 +746,13 @@ fun PodcastPlayerOverlay(
         }
 
         forceFreshResolution = false
-        val itemToPlay = exoPlayer.currentMediaItem ?: MediaItem.Builder().setMediaId(videoId).setMediaMetadata(mediaMetadata).build()
-        PlaybackSessionHolder.playViaMediaController(context, itemToPlay, resumeMs)
         if (resumeMs > 0L) {
+            exoPlayer.seekTo(resumeMs)
             positionMs = resumeMs
             snapshot.posMs = resumeMs
         }
+        exoPlayer.prepare()
+        exoPlayer.play()
         PlaybackSessionHolder.attachOfflinePlayer(
             context = context,
             exoPlayer = exoPlayer,
@@ -871,6 +935,7 @@ fun PodcastPlayerOverlay(
                     onToggleLyrics = { showLyrics = !showLyrics },
                     onLikeChanged = onLikeChanged,
                     onDislikeChanged = onDislikeChanged,
+                    onDownloadTrack = onDownloadTrack,
                     onPreviousTrack = onPreviousTrack,
                     onNextTrack = onNextTrack,
                     onStartRadio = onStartRadio,
@@ -973,6 +1038,7 @@ fun PodcastPlayerOverlay(
                             onToggleLyrics = { showLyrics = !showLyrics },
                             onLikeChanged = onLikeChanged,
                             onDislikeChanged = onDislikeChanged,
+                            onDownloadTrack = onDownloadTrack,
                             onPreviousTrack = onPreviousTrack,
                             onNextTrack = onNextTrack,
                             onStartRadio = onStartRadio,
@@ -1057,6 +1123,7 @@ fun ExpandedPodcastContent(
     onToggleLyrics: () -> Unit,
     onLikeChanged: (Boolean) -> Unit,
     onDislikeChanged: (Boolean) -> Unit,
+    onDownloadTrack: (() -> Unit)? = null,
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
     onStartRadio: (String) -> Unit,
@@ -1168,6 +1235,17 @@ fun ExpandedPodcastContent(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.Center
             ) {
+                if (isMusicTrack && onDownloadTrack != null) {
+                    IconButton(onClick = onDownloadTrack, modifier = Modifier.size(28.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Download song",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(4.dp))
+                }
                 Text(
                     text = channelName,
                     style = MaterialTheme.typography.bodyMedium,

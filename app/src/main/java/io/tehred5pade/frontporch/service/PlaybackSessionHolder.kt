@@ -115,6 +115,7 @@ object PlaybackSessionHolder {
             channelName = channelName,
             isPlaying = true
         )
+        FrontPorchMediaService.instance?.attachPlayer(exoPlayer, title, channelName)
         startForegroundService(context)
     }
 

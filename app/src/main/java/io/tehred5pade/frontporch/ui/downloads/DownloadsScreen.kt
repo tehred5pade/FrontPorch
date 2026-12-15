@@ -74,6 +74,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -86,6 +87,7 @@ import android.app.Activity
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -253,8 +255,23 @@ fun DownloadsScreen(
             Toast.LENGTH_LONG
         ).show()
     }
-    val playableDownloads = remember(sortedDownloads, availableById) {
-        sortedDownloads.filter { availableById[it.videoId] != false }
+    var selectedCategory by rememberSaveable { mutableStateOf("VIDEOS") }
+    val isAudioItem: (DownloadedVideoEntity) -> Boolean = { item ->
+        item.localVideoPath.endsWith(".m4a", ignoreCase = true) ||
+            item.localVideoPath.contains("m4a", ignoreCase = true) ||
+            item.localVideoPath.endsWith(".mp3", ignoreCase = true) ||
+            item.localVideoPath.endsWith(".aac", ignoreCase = true)
+    }
+
+    val filteredDownloads = remember(sortedDownloads, selectedCategory) {
+        if (selectedCategory == "MUSIC") {
+            sortedDownloads.filter { isAudioItem(it) }
+        } else {
+            sortedDownloads.filter { !isAudioItem(it) }
+        }
+    }
+    val playableDownloads = remember(filteredDownloads, availableById) {
+        filteredDownloads.filter { availableById[it.videoId] != false }
     }
 
     // Multi-select & long-press menu state
@@ -365,16 +382,16 @@ fun DownloadsScreen(
                     )
                     TextButton(
                         onClick = {
-                            if (selectedVideoIds.size == sortedDownloads.size) {
+                            if (selectedVideoIds.size == filteredDownloads.size) {
                                 selectedVideoIds.clear()
                             } else {
                                 selectedVideoIds.clear()
-                                selectedVideoIds.addAll(sortedDownloads.map { it.videoId })
+                                selectedVideoIds.addAll(filteredDownloads.map { it.videoId })
                             }
                         }
                     ) {
                         Text(
-                            text = if (selectedVideoIds.size == sortedDownloads.size) {
+                            text = if (selectedVideoIds.size == filteredDownloads.size) {
                                 "Deselect All"
                             } else {
                                 "Select All"
@@ -394,7 +411,7 @@ fun DownloadsScreen(
                     .padding(top = 48.dp)
             ) {
                 Text(
-                    text = "No downloaded videos yet.",
+                    text = if (selectedCategory == "MUSIC") "No downloaded music songs yet." else "No downloaded videos yet.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant
                 )
@@ -491,7 +508,7 @@ fun DownloadsScreen(
                     headerContent()
                 }
 
-                if (sortedDownloads.isEmpty() && activeProgress.isEmpty()) {
+                if (filteredDownloads.isEmpty() && activeProgress.isEmpty()) {
                     item(span = { GridItemSpan(3) }, key = "empty_downloads") {
                         emptyContent()
                     }
@@ -501,7 +518,7 @@ fun DownloadsScreen(
                     }
 
                     gridItemsIndexed(
-                        items = sortedDownloads,
+                        items = filteredDownloads,
                         key = { _, item -> item.videoId }
                     ) { index, item ->
                         DownloadedVideoRow(
@@ -579,7 +596,7 @@ fun DownloadsScreen(
                     headerContent()
                 }
 
-                if (sortedDownloads.isEmpty() && activeProgress.isEmpty()) {
+                if (filteredDownloads.isEmpty() && activeProgress.isEmpty()) {
                     item(key = "empty_downloads") {
                         emptyContent()
                     }
@@ -589,7 +606,7 @@ fun DownloadsScreen(
                     }
 
                     itemsIndexed(
-                        items = sortedDownloads,
+                        items = filteredDownloads,
                         key = { _, item -> item.videoId }
                     ) { index, item ->
                         DownloadedVideoRow(
@@ -708,6 +725,56 @@ fun DownloadsScreen(
                 }
             }
         } else if (sortedDownloads.isNotEmpty() || playlistStore != null) {
+            // Category pills (Videos vs Music) pinned top-left
+            Row(
+                modifier = Modifier
+                    .align(Alignment.TopStart)
+                    .padding(
+                        start = 16.dp + startContentPadding,
+                        top = topContentPadding
+                    )
+                    .frostedGlass(
+                        hazeState = hazeState,
+                        glassStyle = glassStyle,
+                        shape = RoundedCornerShape(50),
+                        elevation = 6.dp
+                    )
+                    .padding(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Surface(
+                    onClick = { selectedCategory = "VIDEOS" },
+                    shape = RoundedCornerShape(50),
+                    color = if (selectedCategory == "VIDEOS") scheme.primaryContainer else Color.Transparent,
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
+                        Text(
+                            text = "Videos",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selectedCategory == "VIDEOS") scheme.onPrimaryContainer else scheme.onSurface
+                        )
+                    }
+                }
+                Spacer(modifier = Modifier.width(4.dp))
+                Surface(
+                    onClick = { selectedCategory = "MUSIC" },
+                    shape = RoundedCornerShape(50),
+                    color = if (selectedCategory == "MUSIC") scheme.primaryContainer else Color.Transparent,
+                    modifier = Modifier.height(34.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
+                        Text(
+                            text = "Music",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (selectedCategory == "MUSIC") scheme.onPrimaryContainer else scheme.onSurface
+                        )
+                    }
+                }
+            }
+
             // Sort + playlist pill pinned top-right, using the exact same frosted
             // glass recipe as the tab bar. The playlists action must stay available
             // even with no downloads so playlists can always be browsed/managed.
@@ -1050,9 +1117,23 @@ fun OfflineVideoPlayer(
         onClose()
     }
 
-    DisposableEffect(Unit) {
+    DisposableEffect(currentIndex, playlist) {
         onPlayingStateChanged(true)
-        onDispose { onPlayingStateChanged(false) }
+        PlaybackSessionHolder.onSkipNext = {
+            if (currentIndex < playlist.lastIndex) {
+                currentIndex++
+            }
+        }
+        PlaybackSessionHolder.onSkipPrevious = {
+            if (currentIndex > 0) {
+                currentIndex--
+            }
+        }
+        onDispose {
+            onPlayingStateChanged(false)
+            PlaybackSessionHolder.onSkipNext = null
+            PlaybackSessionHolder.onSkipPrevious = null
+        }
     }
 
     val loadControl = remember {
@@ -1158,7 +1239,11 @@ fun OfflineVideoPlayer(
                         positionMs = 0L,
                         isPlaybackEnding = true
                     )
-                    onClose()
+                    if (currentIndex < playlist.lastIndex) {
+                        currentIndex++
+                    } else {
+                        onClose()
+                    }
                 }
             }
         }

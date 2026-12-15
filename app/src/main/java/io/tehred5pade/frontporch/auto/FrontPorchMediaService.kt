@@ -277,6 +277,15 @@ class FrontPorchMediaService : MediaLibraryService() {
     }
 
     private suspend fun resolveVideoAudio(videoId: String): Uri? {
+        val downloaded = runCatching {
+            FrontPorchDatabase.getDatabase(applicationContext)
+                .downloadedVideoDao()
+                .getDownloadedVideo(videoId)
+        }.getOrNull()
+        if (downloaded != null && isDownloadedMediaAvailable(downloaded.localVideoPath)) {
+            return resolveDownloadedMediaUri(downloaded.localVideoPath)
+        }
+
         // Mirror the phone player: the fast YouTube-Music endpoint starts playback quickly and
         // NewPipe fills in anything it misses. StreamAutoResolver is the final safety net.
         val musicQuality = currentSettings?.let { applicationContext.currentMusicQuality(it) }
@@ -319,16 +328,24 @@ class FrontPorchMediaService : MediaLibraryService() {
      */
     private fun routeVideoToCar(item: MediaItem): Boolean {
         val kind = item.mediaId.substringBefore(':', "")
-        if (kind != "sub" && kind != KIND_SUBSCRIPTION) return false
-        val videoId = item.mediaId.substringAfter(':', "")
-            .takeIf { it.matches(VIDEO_ID_REGEX) } ?: return false
+        if (kind == KIND_PODCAST) return false
+        val rawValue = item.mediaId.substringAfter(':', item.mediaId)
+        val videoId = rawValue.takeIf { it.matches(VIDEO_ID_REGEX) } ?: return false
+        val extras = item.mediaMetadata.extras
+        val localPath = extras?.getString(EXTRA_LOCAL_PATH)
+        val mediaUrl = extras?.getString(EXTRA_MEDIA_URL)
+        val description = item.mediaMetadata.description?.toString()
         FrontPorchCarAppService.requestVideoPlayback(
             applicationContext,
             CarVideoInfo(
                 videoId = videoId,
                 title = item.mediaMetadata.title?.toString().orEmpty().ifBlank { videoId },
                 channelName = item.mediaMetadata.artist?.toString().orEmpty(),
-                startAtMs = 0L
+                startAtMs = 0L,
+                isPodcast = false,
+                localVideoPath = localPath,
+                mediaUrl = mediaUrl,
+                description = description
             )
         )
         player?.stop()
@@ -505,10 +522,10 @@ class FrontPorchMediaService : MediaLibraryService() {
         ): ListenableFuture<MediaItemsWithStartPosition> {
             val future = SettableFuture.create<MediaItemsWithStartPosition>()
             serviceScope.launch {
-                // Android Auto's media UI can only render audio. When a subscription *video*
-                // is tapped, hand it to the head-unit video surface and play nothing here.
+                // When a YouTube video is tapped on Android Auto, hand it to the head-unit
+                // video surface and play nothing in the media player.
                 val target = mediaItems.getOrNull(startIndex) ?: mediaItems.firstOrNull()
-                if (target != null && FrontPorchCarAppService.hasActiveSession() && routeVideoToCar(target)) {
+                if (target != null && routeVideoToCar(target)) {
                     prefs.edit().remove(KEY_LAST_MEDIA_ID).apply()
                     future.set(MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET))
                     return@launch

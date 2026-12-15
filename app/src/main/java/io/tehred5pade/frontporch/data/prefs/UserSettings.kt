@@ -282,7 +282,7 @@ class UserSettingsRepository(private val context: Context) {
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
             speedOverlayEnabled = prefs[PreferencesKeys.SPEED_OVERLAY_ENABLED] ?: false,
-            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS) + setOf("MUSIC", "PODCASTS", "DOWNLOADS", "SETTINGS"),
+            enabledTabs = prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS,
             geminiApiKey = prefs[PreferencesKeys.GEMINI_API_KEY],
             geminiApiUsageCount = prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] ?: 0,
             geminiApiUsageDate = prefs[PreferencesKeys.GEMINI_API_USAGE_DATE] ?: "",

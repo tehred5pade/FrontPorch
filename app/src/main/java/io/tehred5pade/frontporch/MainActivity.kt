@@ -135,6 +135,7 @@ import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
 import io.tehred5pade.frontporch.data.importexport.ImportCounts
 import io.tehred5pade.frontporch.data.importexport.NewPipeSubscriptionImporter
+import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
 import io.tehred5pade.frontporch.data.innertube.InnerTubeShortsService
 import io.tehred5pade.frontporch.data.innertube.SubscriptionFeedService
 import io.tehred5pade.frontporch.data.local.FeedCacheStore
@@ -448,11 +449,7 @@ class MainActivity : ComponentActivity() {
                 mutableStateOf(downloadSettingsStore.getSortNewestFirst())
             }
 
-            // Existing installs saved their tab set before Podcasts and Music existed.
-            LaunchedEffect(Unit) {
-                settingsRepository.addPodcastTabIfMissing()
-                settingsRepository.addMusicTabIfMissing()
-            }
+
 
             // Auto-restore backup from Download/frontporch_full_backup.json if database is currently empty
             LaunchedEffect(subscriptions.size) {
@@ -1921,7 +1918,26 @@ class MainActivity : ComponentActivity() {
                                                     openMusicSong(videoId, title, artist, thumbnailUrl)
                                                 },
                                                 onPlayQueue = { tracks -> playMusicRadioQueue(tracks) },
-                                                onPlayNormalQueue = { tracks, startIndex -> playNormalMusicQueue(tracks, startIndex) }
+                                                onPlayNormalQueue = { tracks, startIndex -> playNormalMusicQueue(tracks, startIndex) },
+                                                onDownloadSong = { track ->
+                                                    val resolvedId = track.resolvedVideoId.ifBlank { track.videoId.orEmpty() }
+                                                    val videoItem = FeedVideoItem(
+                                                        videoId = resolvedId,
+                                                        title = track.title,
+                                                        channelId = "",
+                                                        channelName = track.artist,
+                                                        publishedIso = "",
+                                                        publishedEpochMs = 0L,
+                                                        thumbnailUrl = track.thumbnailUrl.orEmpty()
+                                                    )
+                                                    downloadManager.enqueueVideos(
+                                                        videos = listOf(videoItem),
+                                                        quality = DownloadQuality.AUDIO_ONLY,
+                                                        preferredAudioLanguage = userSettings.preferredAudioLanguage
+                                                    )
+                                                    Toast.makeText(context, "Downloading \"${track.title}\"...", Toast.LENGTH_SHORT).show()
+                                                },
+                                                onOpenDownloads = { selectTabByAppTab(AppTab.DOWNLOADS) }
                                             )
 
                                             AppTab.PODCASTS -> {
@@ -2863,6 +2879,23 @@ class MainActivity : ComponentActivity() {
                                             )
                                         }
                                     },
+                                    onDownloadTrack = {
+                                        val videoItem = FeedVideoItem(
+                                            videoId = video.videoId,
+                                            title = video.title,
+                                            channelId = "",
+                                            channelName = video.channelName,
+                                            publishedIso = "",
+                                            publishedEpochMs = 0L,
+                                            thumbnailUrl = video.artworkUrl.orEmpty()
+                                        )
+                                        downloadManager.enqueueVideos(
+                                            videos = listOf(videoItem),
+                                            quality = DownloadQuality.AUDIO_ONLY,
+                                            preferredAudioLanguage = userSettings.preferredAudioLanguage
+                                        )
+                                        Toast.makeText(context, "Downloading \"${video.title}\"...", Toast.LENGTH_SHORT).show()
+                                    },
                                     onPreviousTrack = { skipMusicTrack(-1) },
                                     onNextTrack = { skipMusicTrack(1) },
                                     hasPreviousTrack = musicQueueState.queue.any { it.videoId == video.videoId } &&
@@ -3009,22 +3042,9 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                // Speed / speed-limit readout over any playing surface (video, music,
-                // podcast, floating window, Shorts). Non-interactive so it never steals
-                // touches from the player controls underneath.
-                val showSpeedOverlay = userSettings.speedOverlayEnabled &&
-                    (hasVisiblePlayer || hasOfflineFullscreenPlayer || isShortsSection)
-                if (showSpeedOverlay) {
-                    SpeedLimitOverlay(
-                        visible = true,
-                        okHttpClient = app.okHttpClient,
-                        modifier = Modifier
-                            .align(Alignment.TopEnd)
-                            .statusBarsPadding()
-                            .padding(top = 8.dp, end = 12.dp)
-                            .zIndex(12f)
-                    )
-                }
+                // Speed / speed-limit overlay is restricted to the Android Auto car display
+                // (FrontPorchCarAppService) and disabled on the phone UI.
+                val showSpeedOverlay = false
                 }
 
                 // Only a newer release is surfaced at launch.

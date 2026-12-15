@@ -51,17 +51,18 @@ class ResilientStreamResolver(
         videoId: String,
         audioOnly: Boolean = false,
         maxHeight: Int = 2160,
-        targetFps: Int = 0
+        targetFps: Int = 0,
+        preferredAudioLanguage: String = "en"
     ): ResolvedMediaStreams? = withContext(Dispatchers.IO) {
         // Attempt 1: Use currently active client versions
-        resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps)?.let { return@withContext it }
+        resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps, preferredAudioLanguage)?.let { return@withContext it }
 
         // Attempt 2: All tiers failed -> scrape fresh versions from yt-dlp/YouTube and retry once
         if (context != null) {
             runCatching {
                 AutoVersionScraper(context, httpClient, this@ResilientStreamResolver).autoUpdateVersions(force = true)
             }
-            resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps)?.let { return@withContext it }
+            resolvePlayableStreams(videoId, audioOnly, maxHeight, targetFps, preferredAudioLanguage)?.let { return@withContext it }
         }
 
         null
@@ -71,17 +72,18 @@ class ResilientStreamResolver(
         videoId: String,
         audioOnly: Boolean = false,
         maxHeight: Int = 2160,
-        targetFps: Int = 0
+        targetFps: Int = 0,
+        preferredAudioLanguage: String = "en"
     ): ResolvedMediaStreams? = withContext(Dispatchers.IO) {
         val tiers: List<Pair<String, suspend () -> ResolvedMediaStreams?>> = listOf(
-            "Tier1_ANDROID_VR" to { queryInnerTubeClient(videoId, ClientProfile.ANDROID_VR, audioOnly, maxHeight, targetFps) },
-            "Tier2_IOS" to { queryInnerTubeClient(videoId, ClientProfile.IOS, audioOnly, maxHeight, targetFps) },
-            "Tier3_TV_EMBED" to { queryInnerTubeClient(videoId, ClientProfile.TV_EMBED, audioOnly, maxHeight, targetFps) },
+            "Tier1_ANDROID_VR" to { queryInnerTubeClient(videoId, ClientProfile.ANDROID_VR, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
+            "Tier2_IOS" to { queryInnerTubeClient(videoId, ClientProfile.IOS, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
+            "Tier3_TV_EMBED" to { queryInnerTubeClient(videoId, ClientProfile.TV_EMBED, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
             "Tier4_ANDROID_FRESH_VISITOR" to {
                 cachedVisitorData = fetchFreshVisitorData()
-                queryInnerTubeClient(videoId, ClientProfile.ANDROID, audioOnly, maxHeight, targetFps)
+                queryInnerTubeClient(videoId, ClientProfile.ANDROID, audioOnly, maxHeight, targetFps, preferredAudioLanguage)
             },
-            "Tier5_NEWPIPE_EXTRACTOR" to { queryNewPipeFallback(videoId, audioOnly, maxHeight, targetFps) }
+            "Tier5_NEWPIPE_EXTRACTOR" to { queryNewPipeFallback(videoId, audioOnly, maxHeight, targetFps, preferredAudioLanguage) }
         )
 
         for ((tierName, resolver) in tiers) {
@@ -104,7 +106,8 @@ class ResilientStreamResolver(
         val width: Int,
         val height: Int,
         val fps: Int,
-        val bitrate: Long
+        val bitrate: Long,
+        val audioTrack: JSONObject? = null
     ) {
         val isVideo: Boolean get() = mime.startsWith("video/")
         val isAudio: Boolean get() = mime.startsWith("audio/")
@@ -123,7 +126,8 @@ class ResilientStreamResolver(
             width = fmt.optInt("width", 0),
             height = fmt.optInt("height", 0),
             fps = fmt.optInt("fps", 30),
-            bitrate = fmt.optLong("bitrate", 0L)
+            bitrate = fmt.optLong("bitrate", 0L),
+            audioTrack = fmt.optJSONObject("audioTrack")
         )
     }
 
@@ -133,8 +137,22 @@ class ResilientStreamResolver(
             .thenBy { it.fps }
             .thenBy { it.bitrate }
 
-    private fun audioComparator() =
-        compareBy<FormatCandidate> { it.bitrate }
+    private fun audioScore(candidate: FormatCandidate, preferredAudioLanguage: String): Int {
+        val track = candidate.audioTrack
+        val isDefault = track == null || track.optBoolean("audioIsDefault", false)
+        return io.tehred5pade.frontporch.player.AudioLanguageMatcher.score(
+            preferred = preferredAudioLanguage,
+            trackId = track?.optString("id"),
+            trackName = track?.optString("displayName"),
+            locale = null,
+            isOriginalType = isDefault,
+            isDefault = isDefault
+        )
+    }
+
+    private fun audioComparator(preferredAudioLanguage: String) =
+        compareBy<FormatCandidate> { audioScore(it, preferredAudioLanguage) }
+            .thenBy { it.bitrate }
 
     /**
      * Picks a muxable pair. MP4 muxing requires AVC video + AAC audio; WebM requires VP9/AV1
@@ -147,14 +165,18 @@ class ResilientStreamResolver(
         maxHeight: Int,
         targetFps: Int,
         hlsUrl: String?,
-        userAgent: String
+        userAgent: String,
+        preferredAudioLanguage: String
     ): ResolvedMediaStreams? {
         val usableHeight = if (maxHeight > 0) maxHeight else 2160
 
         if (audioOnly) {
             val audio = formats.filter { it.isAudio }
-                .maxWithOrNull(compareBy<FormatCandidate> { it.isMp4Audio }.thenBy { it.bitrate })
-                ?: return hlsOnly(hlsUrl, userAgent)
+                .maxWithOrNull(
+                    compareBy<FormatCandidate> { audioScore(it, preferredAudioLanguage) }
+                        .thenBy { it.isMp4Audio }
+                        .thenBy { it.bitrate }
+                ) ?: return hlsOnly(hlsUrl, userAgent)
             return ResolvedMediaStreams(
                 videoUrl = null,
                 audioUrl = audio.url,
@@ -178,9 +200,9 @@ class ResilientStreamResolver(
         // container accepts that mix. Fall through to another tier when no compatible pair exists.
         val pair: Pair<FormatCandidate, FormatCandidate>? = when {
             avcVideos.isNotEmpty() && mp4Audios.isNotEmpty() ->
-                avcVideos.maxWithOrNull(videoComparator(targetFps))!! to mp4Audios.maxWithOrNull(audioComparator())!!
+                avcVideos.maxWithOrNull(videoComparator(targetFps))!! to mp4Audios.maxWithOrNull(audioComparator(preferredAudioLanguage))!!
             webmVideos.isNotEmpty() && webmAudios.isNotEmpty() ->
-                webmVideos.maxWithOrNull(videoComparator(targetFps))!! to webmAudios.maxWithOrNull(audioComparator())!!
+                webmVideos.maxWithOrNull(videoComparator(targetFps))!! to webmAudios.maxWithOrNull(audioComparator(preferredAudioLanguage))!!
             else -> null
         }
         if (pair == null) return hlsOnly(hlsUrl, userAgent)
@@ -207,7 +229,8 @@ class ResilientStreamResolver(
         profile: ClientProfile,
         audioOnly: Boolean,
         maxHeight: Int,
-        targetFps: Int
+        targetFps: Int,
+        preferredAudioLanguage: String
     ): ResolvedMediaStreams? {
         val (clientName, clientVersion, userAgent, extraClientFields, thirdPartyBlock) = when (profile) {
             ClientProfile.ANDROID_VR -> ClientSpec(
@@ -240,6 +263,7 @@ class ResilientStreamResolver(
             )
         }
 
+        val hlLang = if (preferredAudioLanguage.isNotBlank() && !preferredAudioLanguage.equals("auto", ignoreCase = true)) preferredAudioLanguage.lowercase() else "en"
         val visitorField = cachedVisitorData?.let { ""","visitorData":"$it"""" }.orEmpty()
         val bodyJson = """
             {
@@ -247,7 +271,7 @@ class ResilientStreamResolver(
                 "client": {
                   "clientName": "$clientName",
                   "clientVersion": "$clientVersion",
-                  "hl": "en",
+                  "hl": "$hlLang",
                   "gl": "US",
                   $extraClientFields
                   $visitorField
@@ -298,7 +322,7 @@ class ResilientStreamResolver(
                 }
             }
 
-            return selectFromAdaptive(adaptive, audioOnly, maxHeight, targetFps, hlsUrl, userAgent)
+            return selectFromAdaptive(adaptive, audioOnly, maxHeight, targetFps, hlsUrl, userAgent, preferredAudioLanguage)
         }
     }
 
@@ -322,26 +346,39 @@ class ResilientStreamResolver(
         videoId: String,
         audioOnly: Boolean,
         maxHeight: Int,
-        targetFps: Int
+        targetFps: Int,
+        preferredAudioLanguage: String
     ): ResolvedMediaStreams? {
         val info = StreamInfo.getInfo(ServiceList.YouTube, "https://www.youtube.com/watch?v=$videoId")
         val usableHeight = if (maxHeight > 0) maxHeight else 2160
+
+        fun newPipeAudioScore(stream: org.schabi.newpipe.extractor.stream.AudioStream): Int =
+            io.tehred5pade.frontporch.player.AudioLanguageMatcher.score(
+                preferred = preferredAudioLanguage,
+                trackId = stream.audioTrackId,
+                trackName = stream.audioTrackName,
+                locale = stream.audioLocale,
+                isOriginalType = stream.audioTrackType == org.schabi.newpipe.extractor.stream.AudioTrackType.ORIGINAL
+            )
 
         fun audioMime(url: String?): String =
             if (url.orEmpty().contains("mime=audio%2Fwebm") || url.orEmpty().contains("mime=audio/webm")) "audio/webm" else "audio/mp4"
 
         val aacStreams = info.audioStreams.filter {
             it.format == NewPipeMediaFormat.M4A || it.codec.orEmpty().startsWith("mp4a", ignoreCase = true)
-        }
+        }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { newPipeAudioScore(it) }.thenByDescending { it.averageBitrate })
+
         val opusStreams = info.audioStreams.filter {
             it.format == NewPipeMediaFormat.WEBMA || it.codec.orEmpty().contains("opus", ignoreCase = true)
-        }
+        }.sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { newPipeAudioScore(it) }.thenByDescending { it.averageBitrate })
+
         val anyAudio = info.audioStreams.filter { !it.content.isNullOrBlank() }
+            .sortedWith(compareByDescending<org.schabi.newpipe.extractor.stream.AudioStream> { newPipeAudioScore(it) }.thenByDescending { it.averageBitrate })
 
         if (audioOnly) {
-            val audio = aacStreams.maxByOrNull { it.averageBitrate }
-                ?: anyAudio.maxByOrNull { it.averageBitrate }
-                ?: opusStreams.maxByOrNull { it.averageBitrate }
+            val audio = aacStreams.firstOrNull()
+                ?: anyAudio.firstOrNull()
+                ?: opusStreams.firstOrNull()
                 ?: return null
             return ResolvedMediaStreams(
                 null, audio.content, null, "Mozilla/5.0", "NewPipe",
@@ -379,9 +416,9 @@ class ResilientStreamResolver(
         // Keep codecs muxable: AVC must pair with AAC, VP9/AV1 with Opus/Vorbis.
         val pair = when {
             avcVideo != null && aacStreams.isNotEmpty() ->
-                avcVideo to aacStreams.maxByOrNull { it.averageBitrate }!!
+                avcVideo to aacStreams.first()
             webmVideo != null && opusStreams.isNotEmpty() ->
-                webmVideo to opusStreams.maxByOrNull { it.averageBitrate }!!
+                webmVideo to opusStreams.first()
             else -> null
         } ?: return null
         val (video, audio) = pair

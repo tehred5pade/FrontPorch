@@ -1312,7 +1312,9 @@ fun VideoPlayerScreen(
 
 
 
-            if (!showControls && durationSeconds > 0L && showExpandedControls && controlsVisible) {
+            val showSlimProgressBar = !showControls && durationSeconds > 0L && showExpandedControls && controlsVisible &&
+                (!isLandscape || isGestureScrubbing || isScrubbing)
+            if (showSlimProgressBar) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomCenter)

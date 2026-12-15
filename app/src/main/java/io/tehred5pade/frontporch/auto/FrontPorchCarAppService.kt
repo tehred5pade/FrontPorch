@@ -60,7 +60,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -261,6 +260,9 @@ class FrontPorchCarVideoScreen(
                 )
                 virtualDisplay = created
                 val carPresentation = CarVideoPresentation(carContext, created.display)
+                carPresentation.onCloseVideoClicked = {
+                    closeVideoAndGoToSubscriptions()
+                }
                 presentation = carPresentation
                 try {
                     carPresentation.show()
@@ -328,9 +330,12 @@ class FrontPorchCarVideoScreen(
     // ------------------------------------------------------------------------------------
 
     override fun onGetTemplate(): Template {
-        return NavigationTemplate.Builder()
-            .setActionStrip(buildActionStrip())
-            .build()
+        val isVideoPlaying = loadedVideo != null && !loadedVideo!!.isPodcast
+        val builder = NavigationTemplate.Builder()
+        if (!isVideoPlaying) {
+            builder.setActionStrip(buildActionStrip())
+        }
+        return builder.build()
     }
 
     private fun buildActionStrip(): ActionStrip {
@@ -404,7 +409,9 @@ class FrontPorchCarVideoScreen(
             return
         }
         resumeCandidate = info
-        play(info)
+        if (virtualDisplay != null && presentation != null) {
+            play(info)
+        }
     }
 
     private suspend fun play(info: CarVideoInfo) = playMutex.withLock {
@@ -412,6 +419,7 @@ class FrontPorchCarVideoScreen(
             return@withLock
         }
         if (info.videoId == loadedVideo?.videoId && player != null) return@withLock
+        if (virtualDisplay == null || presentation == null) return@withLock
 
         withTimeoutOrNull(3_000L) { settingsReady.await() }
         CarVideoBridge.onPausePhonePlayback?.invoke()
@@ -421,6 +429,7 @@ class FrontPorchCarVideoScreen(
         if (player != null) stopPlayback()
 
         loadedVideo = info
+        presentation?.setCloseButtonVisible(!info.isPodcast)
         val exo = ensurePlayer()
         val localPath = info.localVideoPath
         val mediaUrl = info.mediaUrl
@@ -511,6 +520,20 @@ class FrontPorchCarVideoScreen(
         player = null
         loadedVideo = null
         presentation?.attachPlayer(null)
+        presentation?.setCloseButtonVisible(false)
+    }
+
+    private fun closeVideoAndGoToSubscriptions() {
+        stopPlayback()
+        CarVideoBridge.clearLast(appContext)
+        loadedVideo = null
+        presentation?.setCloseButtonVisible(false)
+        requestInvalidate()
+        carContext.getCarService(ScreenManager::class.java).push(
+            FrontPorchCarSubscriptionsScreen(carContext) { info ->
+                scope.launch { play(info) }
+            }
+        )
     }
 
     private fun togglePlayPause() {
@@ -542,7 +565,7 @@ class FrontPorchCarVideoScreen(
             return
         }
 
-        val speed = if (speedTracker.hasSpeedReading) "${speedTracker.currentSpeedMph} mph" else "-- mph"
+        val speed = if (speedTracker.hasSpeedReading) "${speedTracker.currentSpeedMph} mph" else "0 mph"
         val limit = lastLimitMph?.let { "  •  Limit $it" }.orEmpty()
         presentation?.setSpeedOverlay(speed + limit)
     }
@@ -636,6 +659,9 @@ private class CarVideoPresentation(
     private val titleView = TextView(context)
     private val speedView = TextView(context)
     private val statusView = TextView(context)
+    private val closeButton = TextView(context)
+
+    var onCloseVideoClicked: (() -> Unit)? = null
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -658,6 +684,32 @@ private class CarVideoPresentation(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
             )
+        )
+
+        closeButton.apply {
+            text = "✕ Close"
+            setTextColor(Color.WHITE)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            typeface = Typeface.DEFAULT_BOLD
+            setPadding(dp(16f), dp(8f), dp(16f), dp(8f))
+            background = GradientDrawable().apply {
+                cornerRadius = dp(20f).toFloat()
+                setColor(0xCC000000.toInt())
+            }
+            visibility = View.GONE
+            setOnClickListener {
+                onCloseVideoClicked?.invoke()
+            }
+        }
+        root.addView(
+            closeButton,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = dp(12f)
+            }
         )
 
         titleView.apply {
@@ -723,6 +775,10 @@ private class CarVideoPresentation(
 
     fun attachPlayer(exoPlayer: ExoPlayer?) {
         playerView.player = exoPlayer
+    }
+
+    fun setCloseButtonVisible(visible: Boolean) {
+        closeButton.visibility = if (visible) View.VISIBLE else View.GONE
     }
 
     fun setTitle(title: String?) {
