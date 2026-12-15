@@ -462,7 +462,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     SettingsText(
-                        text = "Show your current speed and the road's speed limit on top of video, music, and podcast playback. Uses GPS/vehicle speed and requires location permission; speed limits come from OpenStreetMap.",
+                        text = "Show your current speed and the road's speed limit on the Android Auto car display. Uses GPS/vehicle speed and requires location permission; speed limits come from OpenStreetMap.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
