@@ -61,7 +61,10 @@ fun SearchScreen(
     ) {
         FrostedTopSearchBar(
             query = query,
-            isSearchActive = isPageActive,
+            // This tab owns the search field, but opening the tab must not pop
+            // the keyboard: only user taps focus the field (like the other tabs'
+            // pinned search fields).
+            isSearchActive = false,
             showBackButton = false,
             hazeState = hazeState,
             glassStyle = glassStyle,
