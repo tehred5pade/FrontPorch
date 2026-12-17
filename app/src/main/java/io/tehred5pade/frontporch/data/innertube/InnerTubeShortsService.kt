@@ -56,9 +56,6 @@ class InnerTubeShortsService(
         const val SHORTS_SEARCH_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
     }
 
-    private val androidUserAgent =
-        "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip"
-
     private val searchRepository by lazy { YouTubeSearchRepository(okHttpClient) }
 
     override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> =
@@ -99,26 +96,27 @@ class InnerTubeShortsService(
                 "en"
             }
 
+            // WEB client + the Shorts search params are what actually return
+            // reel lockups/endpoints; the ANDROID client ignored the params and
+            // returned plain long-form results, leaving only the Invidious
+            // fallback to supply anchors. No paramsOverride means "Shorts only".
             val clientObj = JSONObject().apply {
                 if (visitorData != null) put("visitorData", visitorData)
-                put("clientName", "ANDROID")
-                put("clientVersion", "20.10.38")
-                put("androidSdkVersion", 35)
+                put("clientName", "WEB")
+                put("clientVersion", WEB_CLIENT_VERSION)
                 put("hl", hlCode)
                 put("gl", "US")
             }
 
             val payloadObj = JSONObject().apply {
                 put("query", cleanQuery)
-                if (paramsOverride != null) put("params", paramsOverride)
+                put("params", paramsOverride ?: SHORTS_SEARCH_PARAMS)
                 put("context", JSONObject().put("client", clientObj))
             }
 
             val request = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
-                .header("User-Agent", androidUserAgent)
-                .header("X-YouTube-Client-Name", "3")
-                .header("X-YouTube-Client-Version", "20.10.38")
+                .header("User-Agent", WEB_USER_AGENT)
                 .apply { if (visitorData != null) header("X-Goog-Visitor-Id", visitorData) }
                 .post(payloadObj.toString().toRequestBody("application/json".toMediaType()))
                 .build()
@@ -178,7 +176,8 @@ class InnerTubeShortsService(
         seedVideoId: String?,
         continuation: String?,
         visitorData: String?,
-        preferredAudioLanguage: String
+        preferredAudioLanguage: String,
+        sequenceParams: String?
     ): Pair<List<ShortItem>, String?> = withContext(Dispatchers.IO) {
         runCatching {
             val hlCode = if (preferredAudioLanguage.isNotBlank() && !preferredAudioLanguage.equals("auto", ignoreCase = true)) {
@@ -189,24 +188,34 @@ class InnerTubeShortsService(
 
             val clientObj = JSONObject().apply {
                 if (visitorData != null) put("visitorData", visitorData)
-                put("clientName", "ANDROID")
-                put("clientVersion", "20.10.38")
-                put("androidSdkVersion", 35)
+                put("clientName", "WEB")
+                put("clientVersion", WEB_CLIENT_VERSION)
                 put("hl", hlCode)
                 put("gl", "US")
             }
 
             val payloadObj = JSONObject().apply {
-                if (continuation != null) put("continuation", continuation)
-                else if (seedVideoId != null) put("seedVideoId", seedVideoId)
                 put("context", JSONObject().put("client", clientObj))
+                if (continuation != null) {
+                    put("continuation", continuation)
+                } else {
+                    // The endpoint wants sequenceParams as a scalar base64 blob
+                    // (an object shape 400s). Prefer the blob captured from the
+                    // seed's reelWatchEndpoint (it carries the full queue
+                    // context); fall back to a minimal blob encoding just the
+                    // seed videoId (protobuf field 1), which the endpoint also
+                    // accepts. The previous top-level "seedVideoId" field was
+                    // silently ignored, returning one unrelated trending item.
+                    val sequence = sequenceParams?.takeIf { it.isNotBlank() }
+                        ?: seedVideoId?.takeIf { it.isNotBlank() }?.let { minimalSequenceParams(it) }
+                        ?: return@runCatching (emptyList<ShortItem>() to null)
+                    put("sequenceParams", sequence)
+                }
             }
 
             val request = Request.Builder()
                 .url("https://www.youtube.com/youtubei/v1/reel/reel_watch_sequence?prettyPrint=false")
-                .header("User-Agent", androidUserAgent)
-                .header("X-YouTube-Client-Name", "3")
-                .header("X-YouTube-Client-Version", "20.10.38")
+                .header("User-Agent", WEB_USER_AGENT)
                 .apply { if (visitorData != null) header("X-Goog-Visitor-Id", visitorData) }
                 .post(payloadObj.toString().toRequestBody("application/json".toMediaType()))
                 .build()
@@ -215,16 +224,51 @@ class InnerTubeShortsService(
                 ?: return@runCatching (emptyList<ShortItem>() to null)
 
             val root = JSONObject(rawJson)
-            val items = mutableListOf<ShortItem>()
+            val extracted = mutableListOf<ShortItem>()
             val seenIds = mutableSetOf<String>()
-            extractShortsFromJson(root, items, seenIds)
+            extractShortsFromJson(root, extracted, seenIds)
+            // Reel sequence entries carry no channel identity; mark them so feed
+            // gates can exempt the placeholder-creator rejection for these
+            // algorithmically-vetted items (identity enriches on play).
+            val items = extracted.map { it.copy(fromReelSequence = true) }
 
-            val tokenRegex = Regex(""""(?:continuation|token)"\s*:\s*"([a-zA-Z0-9_%=-]{20,})"""")
-            val nextContinuation = tokenRegex.find(rawJson)?.groupValues?.getOrNull(1)
+            val nextContinuation = findReelContinuation(root)
+                ?: Regex(""""(?:continuation|token)"\s*:\s*"([a-zA-Z0-9_%=-]{20,})"""")
+                    .find(rawJson)?.groupValues?.getOrNull(1)
                 ?: root.optString("continuation").ifEmpty { null }
 
             items to nextContinuation
         }.getOrDefault(emptyList<ShortItem>() to null)
+    }
+
+    /** Minimal reel sequenceParams blob encoding a single seed videoId (protobuf field 1). */
+    private fun minimalSequenceParams(videoId: String): String {
+        val idBytes = videoId.toByteArray(Charsets.UTF_8)
+        val raw = byteArrayOf(0x0A, idBytes.size.toByte()) + idBytes
+        return android.util.Base64.encodeToString(raw, android.util.Base64.NO_WRAP)
+    }
+
+    /** Reads continuationEndpoint.continuationCommand.token anywhere in the response. */
+    private fun findReelContinuation(node: Any?): String? {
+        when (node) {
+            is JSONObject -> {
+                node.optJSONObject("continuationEndpoint")
+                    ?.optJSONObject("continuationCommand")
+                    ?.optString("token")
+                    ?.takeIf { it.isNotBlank() }
+                    ?.let { return it }
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    findReelContinuation(node.get(keys.next()))?.let { return it }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    findReelContinuation(node.get(i))?.let { return it }
+                }
+            }
+        }
+        return null
     }
 
     /**
@@ -606,6 +650,10 @@ class InnerTubeShortsService(
                                 ?.optString("browseId").orEmpty()
 
                         val audioTitle = firstAudioTitle(node)
+                        val sequenceParams = endpoint.optString("sequenceParams")
+                            .takeIf { it.isNotBlank() }
+                        val overlayViews = node.optJSONObject("viewCountText")
+                            ?.optString("simpleText")?.takeIf { it.isNotBlank() }
 
                         if (!SlopAndClickbaitFilter.isSlopOrClickbait(title, channelName)) {
                             out.add(
@@ -616,7 +664,9 @@ class InnerTubeShortsService(
                                     channelId = channelId,
                                     durationSeconds = parseDurationSeconds(node),
                                     isShortForm = true,
-                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() }
+                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() },
+                                    overlayViews = overlayViews,
+                                    reelSequenceParams = sequenceParams
                                 )
                             )
                         }
@@ -625,29 +675,44 @@ class InnerTubeShortsService(
 
                 val shortsLockup = node.optJSONObject("shortsLockupViewModel")
                 if (shortsLockup != null) {
-                    val videoId = shortsLockup.optJSONObject("onTap")
+                    val lockupEndpoint = shortsLockup.optJSONObject("onTap")
                         ?.optJSONObject("innertubeCommand")
                         ?.optJSONObject("reelWatchEndpoint")
-                        ?.optString("videoId")
-                        ?.takeIf { it.length == 11 }
+                    val videoId = lockupEndpoint?.optString("videoId")?.takeIf { it.length == 11 }
                         ?: shortsLockup.optString("entityId").removePrefix("shorts-lockup-").takeIf { it.length == 11 }
                     if (!videoId.isNullOrBlank() && seenIds.add(videoId)) {
-                        val title = shortsLockup.optJSONObject("overlayMetadata")
-                            ?.optJSONObject("title")
-                            ?.optString("content")
-                            .orEmpty()
-                            .ifBlank { "YouTube Short" }
+                        val overlayMetadata = shortsLockup.optJSONObject("overlayMetadata")
+                        val title = overlayMetadata?.optJSONObject("primaryText")?.optString("content")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: overlayMetadata?.optJSONObject("title")?.optString("content")
+                            ?.takeIf { it.isNotBlank() }
+                            ?: shortsLockup.optString("accessibilityText").substringBefore(",")
+                                .takeIf { it.isNotBlank() }
+                            ?: "YouTube Short"
                         val audioTitle = firstAudioTitle(shortsLockup)
+                        // "80K views · 23h ago" second row: keep the views part for
+                        // engagement ranking / the spam view gate.
+                        val overlayViews = overlayMetadata?.optJSONObject("secondRow")
+                            ?.optJSONArray("metadataParts")?.optJSONObject(0)
+                            ?.optJSONObject("text")?.optString("content")
+                            ?.substringBefore("·")?.trim()?.takeIf { it.isNotBlank() }
+                        val lockupChannelId = shortsLockup.optJSONObject("menuOnTap")
+                            ?.optJSONObject("innertubeCommand")
+                            ?.optJSONObject("browseEndpoint")
+                            ?.optString("browseId").orEmpty()
                         if (!SlopAndClickbaitFilter.isSlopOrClickbait(title)) {
                             out.add(
                                 ShortItem(
                                     id = videoId,
                                     title = title,
                                     channelTitle = "YouTube Creator",
-                                    channelId = "",
+                                    channelId = lockupChannelId,
                                     durationSeconds = 0,
                                     isShortForm = true,
-                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() }
+                                    audioTrackTitle = audioTitle?.takeIf { it.isNotBlank() },
+                                    overlayViews = overlayViews,
+                                    reelSequenceParams = lockupEndpoint
+                                        ?.optString("sequenceParams")?.takeIf { it.isNotBlank() }
                                 )
                             )
                         }

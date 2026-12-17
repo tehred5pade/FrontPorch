@@ -174,12 +174,20 @@ class ShortsFeedEngineTest {
             return ShortsChannelPage(items, next)
         }
 
+        var searchResults: List<ShortItem> = emptyList()
+        var reelSequenceResult: Pair<List<ShortItem>, String?> = emptyList<ShortItem>() to null
+        val reelSequenceRequests = mutableListOf<Triple<String?, String?, String?>>()
+
         override suspend fun fetchReelSequence(
             seedVideoId: String?,
             continuation: String?,
             visitorData: String?,
-            preferredAudioLanguage: String
-        ): Pair<List<ShortItem>, String?> = emptyList<ShortItem>() to null
+            preferredAudioLanguage: String,
+            sequenceParams: String?
+        ): Pair<List<ShortItem>, String?> {
+            reelSequenceRequests.add(Triple(seedVideoId, continuation, sequenceParams))
+            return reelSequenceResult
+        }
 
         override suspend fun searchShortsByQuery(
             query: String,
@@ -188,7 +196,7 @@ class ShortsFeedEngineTest {
             preferredAudioLanguage: String
         ): Result<List<ShortItem>> {
             searchedQueries.add(query)
-            return Result.success(emptyList())
+            return Result.success(searchResults)
         }
 
         override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> {
@@ -259,8 +267,45 @@ class ShortsFeedEngineTest {
         assertTrue(source.fetchedChannels.containsAll(listOf("UC1", "UC2", "UC3")))
         assertFalse(source.fetchedChannels.contains("UC9"))
         assertEquals(listOf("UC2"), source.followedChannelCalls)
-        // No topic searches, related reels, random channels or Invidious discovery.
-        assertTrue(source.searchedQueries.isEmpty())
+        // Anchor discovery may run one trending-fallback seed search (the fake
+        // returns nothing for it), but it must not change the channel-based feed.
+        assertTrue(source.searchedQueries.size <= 1)
+    }
+
+    @Test
+    fun seedWordAnchorsChainIntoReelSequence() = runBlocking {
+        // Search hits: one strong anchor, one hashtag-stuffed spam clip, and one
+        // low-view clip. Only the anchor may seed the reel sequence.
+        val anchor = clip("anchor1", "UCANCHOR", "Fishing gone wild today")
+            .copy(overlayViews = "500K views", reelSequenceParams = "SEQP")
+        val spammy = clip("spammy1", "UCSPAM", "check this #shorts #viral #fyp #trending")
+        val lowViews = clip("low1", "UCLOW", "tiny fishing clip")
+            .copy(overlayViews = "100 views")
+        source.searchResults = listOf(anchor, spammy, lowViews)
+        val seq1 = clip("seq1", "UCSEQ1", "Related fishing clip one").copy(fromReelSequence = true)
+        val seq2 = clip("seq2", "UCSEQ2", "Related fishing clip two").copy(fromReelSequence = true)
+        // Real reel entries arrive with a placeholder channel and no channel id;
+        // the sequence exemption must let them through the gates anyway.
+        val seq3 = clip("seq3", "", "More from the anchor creator")
+            .copy(channelTitle = "YouTube Creator", fromReelSequence = true)
+        source.reelSequenceResult = listOf(seq1, seq2, seq3) to "cont-token-1"
+        source.channelShorts["UCANCHOR"] = listOf(clip("chan1", "UCANCHOR", "Anchor channel short"))
+
+        val settings = UserSettings(selectedCategoryIds = setOf("fishing"))
+        val feed = fetch(settings = settings)
+
+        // The seed word was searched once, and only the surviving anchor chained.
+        assertEquals(listOf("fishing #shorts"), source.searchedQueries)
+        assertEquals(listOf(Triple("anchor1", null, "SEQP")), source.reelSequenceRequests)
+        // The sequence (plus the interleaved channel-tab item) feeds the pager;
+        // raw search hits themselves are not fed directly.
+        assertEquals(setOf("seq1", "seq2", "seq3", "chan1"), feed.map { it.id }.toSet())
+
+        // A second gather pages the same anchor via its stored continuation
+        // instead of re-chaining from scratch.
+        fetch(settings = settings)
+        assertEquals("cont-token-1", source.reelSequenceRequests[1].second)
+        assertEquals(null, source.reelSequenceRequests[1].third)
     }
 
     @Test

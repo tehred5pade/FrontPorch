@@ -1,6 +1,7 @@
 package io.tehred5pade.frontporch.data.recommendation
 
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
+import io.tehred5pade.frontporch.data.innertube.InnerTubeShortsService
 import io.tehred5pade.frontporch.data.innertube.ShortsFeedSource
 import io.tehred5pade.frontporch.data.local.RecommendationDao
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
@@ -8,8 +9,13 @@ import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.prefs.ShortRepeatCooldown
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
+import io.tehred5pade.frontporch.data.model.ShortsCategory
+import io.tehred5pade.frontporch.discover.DiscoverCategory
+import io.tehred5pade.frontporch.data.util.ShortCandidate
 import io.tehred5pade.frontporch.data.util.ShortsLanguageFilter
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
+import io.tehred5pade.frontporch.data.util.isLikelySpam
+import io.tehred5pade.frontporch.data.util.parseShortViewCount
 import io.tehred5pade.frontporch.shorts.PoolChannelEntity
 import io.tehred5pade.frontporch.shorts.TwoHopShortsDao
 import io.tehred5pade.frontporch.ui.models.ShortItem
@@ -95,6 +101,18 @@ class ShortsRecommendationEngine(
     /** Channels whose Shorts tab returned its final page this session. */
     private val exhaustedChannels = ConcurrentHashMap.newKeySet<String>()
 
+    /**
+     * Anchor discovery state: seed queries (selected categories + custom seeds)
+     * are consumed round-robin, one per gather, instead of feeding raw search
+     * results into the pager. Anchors already chained into a reel sequence this
+     * session are skipped in favor of fresh ones, and each anchor's reel
+     * continuation is kept so later gathers page deeper into the same sequence.
+     */
+    private val seedQueryQueue = ArrayDeque<String>()
+    private var seedQuerySignature: String? = null
+    private val chainedAnchorIds = ConcurrentHashMap.newKeySet<String>()
+    private val reelContinuations = ConcurrentHashMap<String, String>()
+
     suspend fun fetchNextShorts(
         existingIds: Set<String>,
         lastChannelId: String?,
@@ -114,14 +132,17 @@ class ShortsRecommendationEngine(
             // backlog runs dry.
             val keep = candidatePool.filter { item ->
                 item.id !in existingIds &&
-                    isAllowed(item, settings, feedback.blockedChannelIds)
+                    isAllowed(
+                        item, settings, feedback.blockedChannelIds,
+                        allowPlaceholderCreator = item.fromReelSequence
+                    )
             }
             candidatePool.clear()
             candidatePool.addAll(keep)
 
             if (candidatePool.size < count) {
                 val known = candidatePool.mapTo(HashSet()) { it.id }
-                val gathered = gatherCandidates(settings, feedback, seenIds)
+                val gathered = gatherCandidates(settings, feedback, seenIds, visitorData)
                     .filterNot { it.id in existingIds || it.id in known }
                 candidatePool.addAll(gathered)
                 logFeed("shorts sources subscribed+liked+likedOneHop fetched=${gathered.size}")
@@ -129,7 +150,10 @@ class ShortsRecommendationEngine(
 
             val available = candidatePool.filter { item ->
                 item.id !in existingIds &&
-                    isAllowed(item, settings, feedback.blockedChannelIds)
+                    isAllowed(
+                        item, settings, feedback.blockedChannelIds,
+                        allowPlaceholderCreator = item.fromReelSequence
+                    )
             }
             val likedIds = feedback.likedChannelIds
             val (recentlySeen, unseen) = available.partition { item ->
@@ -273,7 +297,8 @@ class ShortsRecommendationEngine(
     private suspend fun gatherCandidates(
         settings: UserSettings,
         feedback: ChannelFeedback,
-        seenIds: Set<String>
+        seenIds: Set<String>,
+        visitorData: String?
     ): List<ShortItem> {
         val subscriptions = runCatching { subscriptionDao.getAllOnce() }
 
@@ -291,9 +316,8 @@ class ShortsRecommendationEngine(
 
         val poolChannels = runCatching { twoHopDao?.getActivePoolChannels() }.getOrNull().orEmpty()
 
-        if (subscriptions.isEmpty() && feedback.likedChannelIds.isEmpty() && manualSeeds.isEmpty() && poolChannels.isEmpty()) {
-            return emptyList()
-        }
+        // No early return when there are no channels: anchor discovery below
+        // (seed-word search -> reel sequence) still runs for seed-only users.
 
         val blocked = feedback.blockedChannelIds
         val subscribedChannels = subscriptions
@@ -357,7 +381,6 @@ class ShortsRecommendationEngine(
         channels.addAll(subscribedChannels.filterNot { it.liked })
         channels.addAll(likedChannels.filterNot { it in likedSeeds })
         channels.addAll(oneHopChannelList)
-        if (channels.isEmpty()) return emptyList()
 
         val fetched = coroutineScope {
             channels.map { channel ->
@@ -377,12 +400,220 @@ class ShortsRecommendationEngine(
                 "oneHopFetched=${oneHopItems.size} allFetched=${fetched.sumOf { it.items.size }}"
         )
 
+        val anchorItems = discoverAnchorSequenceItems(
+            settings = settings,
+            feedback = feedback,
+            visitorData = visitorData,
+            subscribedIds = subscriptions.mapTo(HashSet()) { it.channelId }
+        )
+
         val known = HashSet<String>()
-        return fetched.asSequence()
-            .flatMap { result -> result.items }
+        return (fetched.asSequence().flatMap { result -> result.items } + anchorItems.asSequence())
             .filter { known.add(it.id) }
-            .filter { isAllowed(it, settings, blocked) }
+            .filter {
+                isAllowed(
+                    it, settings, blocked,
+                    allowPlaceholderCreator = it.fromReelSequence
+                )
+            }
             .toList()
+    }
+
+    /**
+     * Seed-word anchor discovery, replacing "feed raw search results" with
+     * YouTube's own recommendation graph:
+     *  1. Search with ONE seed query (Shorts filter, relevance order — never
+     *     upload-date, which is where the bot spam lives).
+     *  2. Spam-filter the hits and keep the top 3–5 by engagement as anchors.
+     *  3. Chain one not-yet-chained anchor through reel_watch_sequence; its
+     *     continuation is stored so a later gather pages deeper instead of
+     *     re-chaining the same anchor.
+     *  4. Interleave 2–3 items from the anchor/sequence creators' own /shorts
+     *     tabs (legit creators only: real UC ids, not blocked/placeholder).
+     * Falls back to the surviving anchors themselves when no sequence can be
+     * chained (e.g. Invidious-sourced results carry no sequenceParams), rather
+     * than starving discovery entirely.
+     */
+    private suspend fun discoverAnchorSequenceItems(
+        settings: UserSettings,
+        feedback: ChannelFeedback,
+        visitorData: String?,
+        subscribedIds: Set<String>
+    ): List<ShortItem> {
+        val query = nextSeedQuery(settings) ?: return emptyList()
+        val searchResults = runCatching {
+            shortsService.searchShortsByQuery(
+                query = query,
+                visitorData = visitorData,
+                paramsOverride = InnerTubeShortsService.SHORTS_SEARCH_PARAMS,
+                preferredAudioLanguage = settings.preferredAudioLanguage
+            )
+        }.getOrNull()?.getOrNull().orEmpty()
+        if (searchResults.isEmpty()) {
+            logFeed("shorts anchors query='$query' no results")
+            return emptyList()
+        }
+
+        val recentCounts = candidatePool
+            .filter { it.channelId.isNotBlank() }
+            .groupingBy { it.channelId }
+            .eachCount()
+
+        fun spam(item: ShortItem): Boolean = isLikelySpam(
+            ShortCandidate(
+                videoId = item.id,
+                title = item.title,
+                channelId = item.channelId,
+                viewCount = parseShortViewCount(item.overlayViews),
+                durationSeconds = item.durationSeconds.takeIf { it > 0 }
+            ),
+            settings.blockedShortChannelIds,
+            recentCounts,
+            item.channelId.isNotBlank() && item.channelId in subscribedIds
+        )
+
+        // Anchor-specific gate: same rules as isAllowed except the placeholder-
+        // creator rejection. WEB search lockups carry no channel identity at
+        // all, so every hit arrives as "YouTube Creator" — but anchors are only
+        // chain seeds; real identities come from the sequence/channel items,
+        // which still go through the full isAllowed gate below.
+        fun anchorAllowed(item: ShortItem): Boolean {
+            if (item.id.isBlank()) return false
+            if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return false
+            if (item.channelId.isNotBlank() && item.channelId in feedback.blockedChannelIds) return false
+            if (!isValidShort(item)) return false
+            if (SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)) return false
+            if (!ShortsLanguageFilter.isLikelyEnglish(
+                    item.title,
+                    item.channelTitle,
+                    settings.preferredAudioLanguage
+                )
+            ) {
+                return false
+            }
+            return true
+        }
+
+        val anchors = searchResults
+            .filter { anchorAllowed(it) && !spam(it) }
+            .distinctBy { it.id }
+            .sortedByDescending { parseShortViewCount(it.overlayViews) ?: 0L }
+            .take(5)
+        if (anchors.isEmpty()) {
+            logFeed("shorts anchors query='$query' no survivors")
+            return emptyList()
+        }
+
+        fun chainable(item: ShortItem): Boolean =
+            item.reelSequenceParams != null || reelContinuations.containsKey(item.id)
+
+        val anchor = anchors.firstOrNull { it.id !in chainedAnchorIds && chainable(it) }
+            ?: anchors.firstOrNull { chainable(it) }
+        if (anchor == null) {
+            logFeed("shorts anchors query='$query' unchainable, using survivors=${anchors.size}")
+            return anchors
+        }
+        chainedAnchorIds.add(anchor.id)
+
+        val storedContinuation = reelContinuations.remove(anchor.id)
+        val (sequence, nextContinuation) = runCatching {
+            shortsService.fetchReelSequence(
+                seedVideoId = anchor.id,
+                continuation = storedContinuation,
+                visitorData = visitorData,
+                preferredAudioLanguage = settings.preferredAudioLanguage,
+                sequenceParams = if (storedContinuation == null) anchor.reelSequenceParams else null
+            )
+        }.getOrDefault(emptyList<ShortItem>() to null)
+        if (nextContinuation != null) {
+            reelContinuations[anchor.id] = nextContinuation
+        }
+
+        val sequenceItems = sequence.filter {
+            isAllowed(
+                it, settings, feedback.blockedChannelIds,
+                allowPlaceholderCreator = it.fromReelSequence
+            ) && !spam(it)
+        }
+        if (sequenceItems.isEmpty()) {
+            logFeed("shorts anchors query='$query' anchor=${anchor.id} empty sequence, using survivors")
+            return anchors
+        }
+
+        // Interleave a few items from the anchor/sequence creators' /shorts tabs.
+        val woven = mutableListOf<ShortItem>()
+        val channelQueue = ArrayDeque<ShortItem>()
+        val creatorIds = LinkedHashSet<String>()
+        if (anchor.channelId.startsWith("UC")) creatorIds.add(anchor.channelId)
+        sequenceItems.forEach { item ->
+            if (item.channelId.startsWith("UC")) creatorIds.add(item.channelId)
+        }
+        for (creatorId in creatorIds.take(2)) {
+            val creatorName = sequenceItems.firstOrNull { it.channelId == creatorId }?.channelTitle
+                ?: anchor.channelTitle.takeIf { anchor.channelId == creatorId }
+                ?: creatorId
+            val page = runCatching {
+                shortsService.fetchChannelShortsPage(creatorId, creatorName, null)
+            }.getOrNull()
+            page?.items
+                ?.filter { isAllowed(it, settings, feedback.blockedChannelIds) && !spam(it) }
+                ?.take(3)
+                ?.let { channelQueue.addAll(it) }
+        }
+        sequenceItems.forEachIndexed { index, item ->
+            woven += item
+            if ((index + 1) % 4 == 0 && channelQueue.isNotEmpty()) {
+                woven += channelQueue.removeFirst()
+            }
+        }
+        woven.addAll(channelQueue)
+
+        logFeed(
+            "shorts anchors query='$query' anchor=${anchor.id} sequence=${sequenceItems.size} " +
+                "channelTied=${woven.size - sequenceItems.size}"
+        )
+        return woven
+    }
+
+    /**
+     * Next seed query (selected categories' seedQuery + custom category seeds),
+     * consumed round-robin across gathers so each gather chains a different
+     * seed word instead of re-searching the same one. The queue rebuilds when
+     * the selected categories/custom seeds change.
+     */
+    private fun nextSeedQuery(settings: UserSettings): String? {
+        val queries = ArrayList<String>()
+        for (id in settings.selectedCategoryIds) {
+            ShortsCategory.fromId(id)?.seedQuery?.takeIf { it.isNotBlank() }?.let { queries += it }
+        }
+        for (entry in settings.customCategories) {
+            // Stored as "id::label::seedQuery"; fall back to label, then raw text.
+            val parts = entry.split("::")
+            val seed = parts.getOrNull(2)?.trim().orEmpty()
+                .ifBlank { parts.getOrNull(1)?.trim().orEmpty() }
+                .ifBlank { entry.trim() }
+            if (seed.isNotBlank()) queries += seed
+        }
+        if (queries.isEmpty()) {
+            // No Shorts categories selected: fall back to the Trending tab's
+            // enabled categories, whose fallback queries are the same kind of
+            // seed words, so anchor discovery still runs out of the box.
+            for (id in settings.enabledTrendingCategories) {
+                DiscoverCategory.entries.firstOrNull { it.id == id }
+                    ?.fallbackQuery?.takeIf { it.isNotBlank() }
+                    ?.let { queries += it }
+            }
+        }
+        if (queries.isEmpty()) return null
+        val signature = queries.joinToString("|")
+        if (signature != seedQuerySignature) {
+            seedQueryQueue.clear()
+            seedQueryQueue.addAll(queries)
+            seedQuerySignature = signature
+        }
+        val query = seedQueryQueue.removeFirstOrNull() ?: return null
+        seedQueryQueue.addLast(query)
+        return query
     }
 
     private suspend fun fetchChannelItemsUntilUnseen(
@@ -625,12 +856,16 @@ class ShortsRecommendationEngine(
     private fun isAllowed(
         item: ShortItem,
         settings: UserSettings,
-        blockedChannelIds: Set<String> = settings.blockedShortChannelIds
+        blockedChannelIds: Set<String> = settings.blockedShortChannelIds,
+        // Reel-sequence entries carry no channel identity; exempt only the
+        // placeholder check for them (identity enriches on play), never the
+        // liked/disliked/blocked checks above.
+        allowPlaceholderCreator: Boolean = false
     ): Boolean {
         if (item.id.isBlank()) return false
         if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return false
         if (item.channelId.isNotBlank() && item.channelId in blockedChannelIds) return false
-        if (isPlaceholderCreator(item.channelTitle)) return false
+        if (!allowPlaceholderCreator && isPlaceholderCreator(item.channelTitle)) return false
         if (!isValidShort(item)) return false
         if (SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)) return false
         if (!ShortsLanguageFilter.isLikelyEnglish(

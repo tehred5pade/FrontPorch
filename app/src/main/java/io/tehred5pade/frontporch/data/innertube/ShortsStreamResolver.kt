@@ -93,20 +93,36 @@ private fun directStreamIsPlayable(
     val probeClient = httpClient.newBuilder()
         .callTimeout(2, TimeUnit.SECONDS)
         .build()
-    return urls.all { url ->
-        runCatching {
-            val request = Request.Builder()
-                .url(url)
-                .header("User-Agent", stream.userAgent.ifBlank { INVIDIOUS_UA })
-                .apply {
-                    stream.cookieHeader?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
-                    header("Range", "bytes=0-0")
-                }
-                .build()
-            probeClient.newCall(request).execute().use { response ->
-                response.code in 200..299
+    fun probe(url: String): Boolean = runCatching {
+        val request = Request.Builder()
+            .url(url)
+            .header("User-Agent", stream.userAgent.ifBlank { INVIDIOUS_UA })
+            .apply {
+                stream.cookieHeader?.takeIf { it.isNotBlank() }?.let { header("Cookie", it) }
+                header("Range", "bytes=0-0")
             }
-        }.getOrDefault(false)
+            .build()
+        probeClient.newCall(request).execute().use { response ->
+            response.code in 200..299
+        }
+    }.getOrDefault(false)
+
+    // Video and audio probes are independent round trips to (usually) different
+    // googlevideo hosts; running them sequentially added up to ~2s to EVERY
+    // successful resolve for no benefit. Probe them concurrently instead.
+    if (urls.size == 1) return probe(urls[0])
+    val executor = java.util.concurrent.Executors.newFixedThreadPool(urls.size)
+    return try {
+        val futures = urls.map { url ->
+            executor.submit(java.util.concurrent.Callable { probe(url) })
+        }
+        futures.all { future ->
+            runCatching { future.get(3, TimeUnit.SECONDS) }.getOrDefault(false)
+        }
+    } catch (e: Exception) {
+        false
+    } finally {
+        executor.shutdownNow()
     }
 }
 
@@ -303,6 +319,7 @@ private fun streamFromInvidiousResponse(
     var bestAudioUrl: String? = null
     var bestAudioScore = -1
     var bestAudioLanguageScore = -1
+    var bestAudioUnlabeled = false
 
     for (i in 0 until adaptive.length()) {
         val format = adaptive.optJSONObject(i) ?: continue
@@ -344,6 +361,10 @@ private fun streamFromInvidiousResponse(
                 bestAudioScore = audioScore
                 bestAudioLanguageScore = languageScore
                 bestAudioUrl = url
+                // Same unlabeled-original rule as the direct resolver: no
+                // audioTrack metadata means unknown language, not a mismatch.
+                bestAudioUnlabeled = audioTrack?.optString("id").isNullOrBlank() &&
+                    audioTrack?.optString("displayName").isNullOrBlank()
             }
         }
     }
@@ -362,7 +383,7 @@ private fun streamFromInvidiousResponse(
         channelId,
         channelTitle,
         INVIDIOUS_UA,
-        hasPreferredAudio = bestAudioLanguageScore >= 3
+        hasPreferredAudio = bestAudioLanguageScore >= 3 || bestAudioUnlabeled
     )
 }
 

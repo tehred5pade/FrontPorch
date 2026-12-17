@@ -16,10 +16,13 @@ import android.util.Log
 import android.util.TypedValue
 import android.view.Display
 import android.view.Gravity
+import android.view.LayoutInflater
 import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.TextView
+import io.tehred5pade.frontporch.R
 import androidx.car.app.AppManager
 import androidx.car.app.CarAppService
 import androidx.car.app.CarContext
@@ -200,6 +203,7 @@ class FrontPorchCarVideoScreen(
     private var lastLimitMph: Int? = null
     private var lastFetchedLat = 0.0
     private var lastFetchedLon = 0.0
+    private var lastSpeedLogText: String? = null
     private var destroyed = false
 
     init {
@@ -565,13 +569,21 @@ class FrontPorchCarVideoScreen(
 
     private fun updateSpeedOverlay() {
         if (destroyed) {
-            presentation?.setSpeedOverlay(null)
+            presentation?.setSpeed(0, null)
             return
         }
 
-        val speed = if (speedTracker.hasSpeedReading) "${speedTracker.currentSpeedMph} mph" else "0 mph"
-        val limit = lastLimitMph?.let { "  •  Limit $it" }.orEmpty()
-        presentation?.setSpeedOverlay(speed + limit)
+        val speed = speedTracker.currentSpeedMph
+        presentation?.setSpeed(speed, lastLimitMph)
+        // Log only on change: this runs at 1Hz from the poll loop, and the log is
+        // the only way to diagnose "no speed on the head unit" reports (no
+        // reading vs no permission vs limit lookup failing) after the fact.
+        val logText = "speed=$speed hasReading=${speedTracker.hasSpeedReading} " +
+            "hasLocation=${speedTracker.hasLocationPermission} limit=$lastLimitMph"
+        if (logText != lastSpeedLogText) {
+            lastSpeedLogText = logText
+            Log.d(TAG, "speed overlay: $logText")
+        }
     }
 
     private fun maybeFetchSpeedLimit() {
@@ -658,10 +670,19 @@ private class CarVideoPresentation(
 ) : Presentation(context, display) {
 
     private val density = context.resources.displayMetrics.density
-    private val root = FrameLayout(context)
-    private val playerView = PlayerView(context)
+
+    // Inflated (not constructed) so the PlayerView gets a TextureView surface
+    // from XML; see car_video_presentation.xml. A programmatic PlayerView
+    // defaults to SurfaceView, whose separate surface can cover sibling
+    // overlay views (title/status/speed) depending on host compositing.
+    private val root: FrameLayout =
+        LayoutInflater.from(context).inflate(R.layout.car_video_presentation, null) as FrameLayout
+    private val playerView: PlayerView = root.findViewById(R.id.car_player_view)
     private val titleView = TextView(context)
-    private val speedView = TextView(context)
+    private val limitView = TextView(context)
+    private val speedValueView = TextView(context)
+    private val speedLabelView = TextView(context)
+    private val speedContainer = LinearLayout(context)
     private val statusView = TextView(context)
     private val closeButton = TextView(context)
 
@@ -677,18 +698,10 @@ private class CarVideoPresentation(
             WindowManager.LayoutParams.MATCH_PARENT
         )
 
-        root.setBackgroundColor(Color.BLACK)
         playerView.useController = false
         playerView.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
         playerView.setShowBuffering(PlayerView.SHOW_BUFFERING_ALWAYS)
         playerView.setShutterBackgroundColor(Color.BLACK)
-        root.addView(
-            playerView,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        )
 
         closeButton.apply {
             text = "✕ Close"
@@ -736,26 +749,64 @@ private class CarVideoPresentation(
             }
         )
 
-        speedView.apply {
+        // Speed pill mirroring the phone overlay: white limit disc with a red
+        // ring beside the big MPH readout. Anchored top-end: the bottom of the
+        // surface sits under the host's action strip on many head units, which
+        // occluded the old bottom-end pill entirely.
+        limitView.apply {
+            gravity = Gravity.CENTER
+            setTextColor(Color.BLACK)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            typeface = Typeface.DEFAULT_BOLD
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+                setStroke(dp(3f), 0xFFD32F2F.toInt())
+            }
+            text = "--"
+        }
+        speedValueView.apply {
+            gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 22f)
             typeface = Typeface.DEFAULT_BOLD
-            setPadding(dp(12f), dp(6f), dp(12f), dp(6f))
+            text = "0"
+        }
+        speedLabelView.apply {
+            gravity = Gravity.CENTER
+            setTextColor(0xCCFFFFFF.toInt())
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 9f)
+            text = "MPH"
+        }
+        val speedColumn = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            addView(speedValueView)
+            addView(speedLabelView)
+        }
+        speedContainer.apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
             background = GradientDrawable().apply {
-                cornerRadius = dp(10f).toFloat()
+                cornerRadius = dp(16f).toFloat()
                 setColor(0xCC000000.toInt())
             }
-            text = "0 mph"
+            setPadding(dp(10f), dp(6f), dp(12f), dp(6f))
+            addView(
+                limitView,
+                LinearLayout.LayoutParams(dp(40f), dp(40f)).apply { rightMargin = dp(8f) }
+            )
+            addView(speedColumn)
             visibility = View.VISIBLE
         }
         root.addView(
-            speedView,
+            speedContainer,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
+                Gravity.TOP or Gravity.END
             ).apply {
-                bottomMargin = dp(16f)
+                topMargin = dp(16f)
                 rightMargin = dp(16f)
             }
         )
@@ -775,6 +826,10 @@ private class CarVideoPresentation(
             )
         )
 
+        // Belt and braces on z-order: the speed pill must be the topmost layer
+        // over the video surface on every host.
+        speedContainer.bringToFront()
+
         setContentView(root)
     }
 
@@ -791,10 +846,17 @@ private class CarVideoPresentation(
         titleView.visibility = if (title.isNullOrBlank()) View.GONE else View.VISIBLE
     }
 
-    fun setSpeedOverlay(text: String?) {
-        val displayText = if (text.isNullOrBlank()) "0 mph" else text
-        speedView.text = displayText
-        speedView.visibility = View.VISIBLE
+    fun setSpeed(speedMph: Int, limitMph: Int?) {
+        limitView.text = limitMph?.toString() ?: "--"
+        speedValueView.text = speedMph.toString()
+        // Same speeding cue as the phone overlay: red readout 5+ over the limit.
+        val speeding = limitMph != null && speedMph > limitMph + 5
+        speedValueView.setTextColor(if (speeding) 0xFFFF5252.toInt() else Color.WHITE)
+        speedLabelView.setTextColor(
+            if (speeding) 0xCCFF5252.toInt() else 0xCCFFFFFF.toInt()
+        )
+        speedContainer.visibility = View.VISIBLE
+        speedContainer.bringToFront()
     }
 
     fun setStatus(text: String?) {
@@ -814,6 +876,21 @@ class FrontPorchCarSubscriptionsScreen(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private var videos = emptyList<CachedFeedVideoEntity>()
 
+    // List templates are host-rendered, so there is no custom overlay surface
+    // here: the live speed readout rides in the template's action strip (the
+    // pinned bottom row) and is refreshed only when the text actually changes.
+    private val speedTracker = CarSpeedTracker(carContext)
+    private val speedLimitRepository = OsmSpeedLimitRepository(
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(8, TimeUnit.SECONDS)
+            .build()
+    )
+    private var speedText = "0 mph"
+    private var lastLimitMph: Int? = null
+    private var lastFetchedLat = 0.0
+    private var lastFetchedLon = 0.0
+
     init {
         scope.launch {
             db.cachedFeedVideoDao().observeFeed(50).collect { list ->
@@ -821,11 +898,45 @@ class FrontPorchCarSubscriptionsScreen(
                 invalidate()
             }
         }
+
+        speedTracker.start {}
+        scope.launch {
+            while (true) {
+                maybeFetchSpeedLimit()
+                val speed = speedTracker.currentSpeedMph
+                val newText = if (lastLimitMph != null) {
+                    "$speed mph • Limit $lastLimitMph"
+                } else {
+                    "$speed mph"
+                }
+                if (newText != speedText) {
+                    speedText = newText
+                    invalidate()
+                }
+                kotlinx.coroutines.delay(1_000L)
+            }
+        }
+
         lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onDestroy(owner: LifecycleOwner) {
+                speedTracker.stop()
                 scope.cancel()
             }
         })
+    }
+
+    private fun maybeFetchSpeedLimit() {
+        if (!speedTracker.hasLocationPermission) return
+        val lat = speedTracker.lastLat
+        val lon = speedTracker.lastLon
+        if (lat == 0.0 && lon == 0.0) return
+        val movedMeters = hypot(lat - lastFetchedLat, lon - lastFetchedLon) * 111_000
+        if (lastFetchedLat != 0.0 && movedMeters <= 50.0) return
+        lastFetchedLat = lat
+        lastFetchedLon = lon
+        scope.launch {
+            speedLimitRepository.getSpeedLimitMph(lat, lon)?.let { lastLimitMph = it }
+        }
     }
 
     override fun onGetTemplate(): Template {
@@ -868,6 +979,16 @@ class FrontPorchCarSubscriptionsScreen(
                 Header.Builder()
                     .setTitle("YouTube Subscriptions")
                     .setStartHeaderAction(Action.BACK)
+                    .build()
+            )
+            .setActionStrip(
+                ActionStrip.Builder()
+                    .addAction(
+                        Action.Builder()
+                            .setTitle(speedText)
+                            .setOnClickListener { }
+                            .build()
+                    )
                     .build()
             )
             .setSingleList(itemList.build())

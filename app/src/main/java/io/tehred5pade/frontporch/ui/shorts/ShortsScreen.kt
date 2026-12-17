@@ -108,7 +108,9 @@ import io.tehred5pade.frontporch.ui.player.applyCaptionTrackSelection
 import io.tehred5pade.frontporch.ui.player.isGenericCaptionSelection
 import io.tehred5pade.frontporch.ui.player.resolveCaptionTrack
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelChildren
@@ -119,6 +121,10 @@ import kotlinx.coroutines.withContext
 private const val SHORT_PREPARE_TIMEOUT_MS = 25_000L
 private const val SHORT_RENDER_TIMEOUT_MS = 15_000L
 private const val SHORT_WATCHDOG_POLL_MS = 200L
+// Absolute cap for the watchdog including time spent resolving/buffering, where
+// the per-phase timers reset. Without it a player stuck in STATE_BUFFERING
+// (stalled socket, looping manifest) spun the user forever instead of moving on.
+private const val SHORT_TOTAL_TIMEOUT_MS = 60_000L
 
 /**
  * One-shot request from another tab to play a specific Short. The token makes repeat
@@ -323,23 +329,9 @@ fun ShortsScreen(
         }
     }
 
-    // A pinned Search Short that cannot play must release its request so the user can retry
-    // or continue through the feed instead of leaving the launch stuck forever.
-    fun failShort(id: String, reason: String) {
-        if (activeRequest?.videoId == id) {
-            val fromSearch = activeRequest?.fromSearch == true
-            activeRequest?.let { onRequestedShortHandled(it.token) }
-            activeRequest = null
-            if (fromSearch) returnToSearchOnBack = false
-        }
-        if (reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
-            reason.contains("UNPLAYABLE", ignoreCase = true) ||
-            reason.contains("bot", ignoreCase = true)
-        ) {
-            resolvePausedUntil = System.currentTimeMillis() + 30_000L
-        }
-        viewModel.hideBrokenShort(id, reason)
-    }
+    // Per-Short failure count for failShort (declared here, defined after the
+    // player pool so it can clear slot state; see below).
+    val shortFailCounts = remember { java.util.concurrent.ConcurrentHashMap<String, Int>() }
 
     // Upcoming streams are resolved here, outside the pager's LaunchedEffects. Those effects
     // are canceled on every swipe, so prefetching inside them would abort mid-request and
@@ -347,6 +339,35 @@ fun ShortsScreen(
     val prefetchRootJob = remember { SupervisorJob() }
     val prefetchScope = remember { CoroutineScope(prefetchRootJob + Dispatchers.IO) }
     val prefetchInFlight = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
+
+    // Single-flight stream resolution: the prefetch pass and the playback effect
+    // used to resolve the same Short concurrently (duplicate YouTube player
+    // requests for one swipe), doubling latency and bot-gate exposure. Every
+    // resolve now goes through here so concurrent callers share one flight
+    // running in prefetchScope (survives page swipes, unlike effect scopes).
+    val resolveFlights = remember {
+        java.util.concurrent.ConcurrentHashMap<String, Deferred<Result<ResolvedShortStream>>>()
+    }
+
+    fun resolveShortSingleFlight(
+        id: String,
+        forceInvidious: Boolean = false
+    ): Deferred<Result<ResolvedShortStream>> {
+        // Language is part of the key: a stream resolved for the previous
+        // Settings language must never be reused after the user changes it.
+        val key = (if (forceInvidious) "$id#invidious" else id) + "|" + preferredAudioLanguage
+        resolveFlights[key]?.takeIf { !it.isCompleted }?.let { return it }
+        val flight = prefetchScope.async {
+            resolveShortStreamForPlayback(
+                app, id, app.cachedVisitorData,
+                maxStreamHeight, preferredAudioLanguage, streamTargetFps,
+                forceInvidious
+            )
+        }
+        resolveFlights[key] = flight
+        flight.invokeOnCompletion { resolveFlights.remove(key, flight) }
+        return flight
+    }
 
     // Leave no speculative lookups running once the tab is off-screen. The effects below
     // start new ones only while active, so a background tab does no network work at all.
@@ -376,14 +397,8 @@ fun ShortsScreen(
             if (prefetchInFlight.add(shortId)) {
                 prefetchScope.launch {
                     try {
-                        resolveShortStreamForPlayback(
-                            app,
-                            shortId,
-                            app.cachedVisitorData,
-                            maxStreamHeight,
-                            preferredAudioLanguage,
-                            streamTargetFps
-                        ).getOrNull()?.let { cacheResolvedShort(shortId, it) }
+                        resolveShortSingleFlight(shortId).await().getOrNull()
+                            ?.let { cacheResolvedShort(shortId, it) }
                     } finally {
                         prefetchInFlight.remove(shortId)
                     }
@@ -488,6 +503,15 @@ fun ShortsScreen(
                             renderedFirstFrame[slotIndex] = true
                         }
 
+                        override fun onIsPlayingChanged(isPlaying: Boolean) {
+                            if (isPlaying) {
+                                // Playing again earns this Short a fresh one-shot
+                                // recovery for any later transient failure instead
+                                // of consuming its only retry for the whole session.
+                                preparedVideoIds[slotIndex]?.let { recoveredShortIds.remove(it) }
+                            }
+                        }
+
                         override fun onPlayerError(error: PlaybackException) {
                             // A standby player can report an error from the video it held before
                             // being reassigned. Blocking that id hides a Short that never failed.
@@ -496,11 +520,75 @@ fun ShortsScreen(
                             if (slotIndex != pagerState.currentPage % 2) return
                             val videoId = preparedVideoIds[slotIndex] ?: return
                             val handler = errorHandlerRef.value
-                            if (handler != null) handler(slotIndex, videoId, error)
-                            else failShort(videoId, "player-error")
+                            if (handler != null) {
+                                handler(slotIndex, videoId, error)
+                            } else {
+                                // Handler is assigned later in the same composition;
+                                // a player error before that (pool just built) has
+                                // no current Short to blame yet.
+                                android.util.Log.w(
+                                    "FRONTPORCH_SHORTS",
+                                    "player error before handler ready slot=$slotIndex id=$videoId"
+                                )
+                            }
                         }
                     })
                 }
+        }
+    }
+
+    // A pinned Search Short that cannot play must release its request so the user can retry
+    // or continue through the feed instead of leaving the launch stuck forever.
+    //
+    // Definitive failures (wrong-language preference, long/AI videos, decoder
+    // errors) hide the Short immediately. Everything else — timeouts, network
+    // drops, 403/429s, bot-gates — is usually transient: the old behavior hid the
+    // Short on the first such failure (permanently for non-throttled reasons),
+    // which is exactly the "sometimes fails and auto-skips" report. Transient
+    // failures now keep the Short in the feed, clear its slot so a revisit
+    // re-resolves, advance past it if it's on screen, and only hide it after
+    // repeated failures.
+    fun failShort(id: String, reason: String) {
+        if (activeRequest?.videoId == id) {
+            val fromSearch = activeRequest?.fromSearch == true
+            activeRequest?.let { onRequestedShortHandled(it.token) }
+            activeRequest = null
+            if (fromSearch) returnToSearchOnBack = false
+        }
+        if (reason.contains("LOGIN_REQUIRED", ignoreCase = true) ||
+            reason.contains("UNPLAYABLE", ignoreCase = true) ||
+            reason.contains("bot", ignoreCase = true)
+        ) {
+            resolvePausedUntil = System.currentTimeMillis() + 30_000L
+        }
+        val definitive = reason.contains("audio track", ignoreCase = true) ||
+            reason.contains("skipped long video", ignoreCase = true) ||
+            reason.contains("AI-disclosed", ignoreCase = true) ||
+            reason.contains("DECODER", ignoreCase = true) ||
+            reason.contains("codec", ignoreCase = true)
+        val failures = (shortFailCounts[id] ?: 0) + 1
+        shortFailCounts[id] = failures
+        if (definitive || failures >= 3) {
+            viewModel.hideBrokenShort(id, reason)
+            return
+        }
+        android.util.Log.w(
+            "FRONTPORCH_SHORTS",
+            "transient failure #$failures for $id ($reason); keeping in feed for retry"
+        )
+        streamCache.remove(id)
+        val index = shorts.indexOfFirst { it.id == id }
+        if (index >= 0) {
+            val slot = index % 2
+            if (preparedVideoIds.getOrNull(slot) == id) {
+                preparedVideoIds[slot] = null
+                renderedFirstFrame[slot] = false
+                slotReady[slot] = false
+                playerPool.getOrNull(slot)?.stop()
+            }
+            if (pagerState.currentPage == index && index < shorts.lastIndex) {
+                scope.launch { pagerState.animateScrollToPage(index + 1) }
+            }
         }
     }
 
@@ -508,6 +596,24 @@ fun ShortsScreen(
         onDispose {
             prefetchScope.cancel()
             playerPool.forEach { it.release() }
+        }
+    }
+
+    // The Settings default audio language is authoritative for Shorts. When it
+    // changes: re-apply track selection to the pooled players (built once with
+    // the then-current value) and drop streams/failures resolved under the old
+    // language, otherwise upcoming Shorts keep playing the previous language's
+    // audio from cache until the process restarts.
+    LaunchedEffect(preferredAudioLanguage) {
+        streamCache.clear()
+        resolveFlights.clear()
+        shortFailCounts.clear()
+        val target = if (AudioLanguageMatcher.isAuto(preferredAudioLanguage)) null
+            else preferredAudioLanguage.lowercase()
+        playerPool.forEach { player ->
+            player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                .setPreferredAudioLanguage(target)
+                .build()
         }
     }
 
@@ -754,14 +860,7 @@ fun ShortsScreen(
             if (!prefetchInFlight.add(short.id)) continue
             prefetchScope.launch {
                 try {
-                    resolveShortStreamForPlayback(
-                        app,
-                        short.id,
-                        app.cachedVisitorData,
-                        maxStreamHeight,
-                        preferredAudioLanguage,
-                        streamTargetFps
-                    ).getOrNull()?.let { resolved ->
+                    resolveShortSingleFlight(short.id).await().getOrNull()?.let { resolved ->
                         if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !resolved.hasPreferredAudio) {
                             withContext(Dispatchers.Main) {
                                 failShort(short.id, "no $preferredAudioLanguage audio track")
@@ -815,10 +914,17 @@ fun ShortsScreen(
             }
         }
         // Never let the next Short inherit the previous one's caption selection.
+        // Audio language is (re)applied at prepare time from the *current*
+        // Settings value: the pool players were built once with whatever
+        // language was set then, which silently went stale after a change.
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
             .setPreferredTextLanguage(null)
+            .setPreferredAudioLanguage(
+                if (AudioLanguageMatcher.isAuto(preferredAudioLanguage)) null
+                else preferredAudioLanguage.lowercase()
+            )
             .build()
         preparedVideoIds[playerIndex] = videoId
         renderedFirstFrame[playerIndex] = false
@@ -831,30 +937,39 @@ fun ShortsScreen(
     // Invidious proxy before treating the Short as broken and moving to the next one.
     errorHandlerRef.value = recover@{ slot, videoId, error ->
         if (slot != pagerState.currentPage % 2 || !pageActiveForPlayer) {
-            failShort(videoId, "player-error-background")
+            // Not the on-screen Short (standby slot, or tab inactive): its error
+            // says nothing about the Short itself. It surfaces again if/when the
+            // Short becomes current; hiding it here skipped valid Shorts.
             return@recover
         }
         val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-        if (httpCode != 403 && httpCode != 429) {
-            failShort(videoId, "player-error")
+        // Recoverable = the stream/network failed, not the Short itself: stale
+        // IP-bound URLs (403), throttling (429), server errors (5xx), expired
+        // URLs (404) and plain connectivity loss all get ONE fresh resolve.
+        // Previously only 403/429 retried, so a momentary network drop during
+        // load hid the Short outright.
+        val retryable = httpCode == 403 || httpCode == 429 || httpCode == 404 ||
+            (httpCode != null && httpCode >= 500) ||
+            error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+            error.cause is java.io.IOException
+        if (!retryable) {
+            failShort(videoId, "player-error-${error.errorCodeName}")
             return@recover
         }
         if (!recoveredShortIds.add(videoId)) {
-            failShort(videoId, "player-error-$httpCode")
+            failShort(videoId, "player-error-${httpCode ?: error.errorCodeName}")
             return@recover
         }
         streamCache.remove(videoId)
         prefetchScope.launch {
             val fresh = runCatching {
-                resolveShortStreamForPlayback(
-                    app,
-                    videoId,
-                    app.cachedVisitorData,
-                    maxStreamHeight,
-                    preferredAudioLanguage,
-                    streamTargetFps,
-                    forceInvidious = true
-                ).getOrNull()
+                // 403 = direct URL is IP/session-bound dead, go straight to the
+                // proxy. Other failures may be a momentary network blip, so try
+                // a fresh direct resolve first (the resolver falls back to
+                // Invidious itself when direct fails).
+                resolveShortSingleFlight(videoId, forceInvidious = httpCode == 403)
+                    .await()
+                    .getOrNull()
             }.getOrNull()
             withContext(Dispatchers.Main) {
                 if (fresh != null && preparedVideoIds[slot] == videoId) {
@@ -865,7 +980,7 @@ fun ShortsScreen(
                         autoPlay = slot == pagerState.currentPage % 2 && pageActiveForPlayer
                     )
                 } else {
-                    failShort(videoId, "player-error-$httpCode")
+                    failShort(videoId, "player-error-${httpCode ?: error.errorCodeName}")
                 }
             }
         }
@@ -925,14 +1040,7 @@ fun ShortsScreen(
             var resolveError: String? = null
             val resolved = currentShort.resolvedStream?.let { ResolvedShortStream(it, currentShort.resolvedCaptions) }
                 ?: streamCache[currentShort.id]
-                ?: resolveShortStreamForPlayback(
-                    app,
-                    currentShort.id,
-                    app.cachedVisitorData,
-                    maxStreamHeight,
-                    preferredAudioLanguage,
-                    streamTargetFps
-                ).let { result ->
+                ?: resolveShortSingleFlight(currentShort.id).await().let { result ->
                     result.getOrNull()?.also { cacheResolvedShort(currentShort.id, it) }
                         ?: run {
                             resolveError = result.exceptionOrNull()?.message ?: "unknown error"
@@ -968,7 +1076,7 @@ fun ShortsScreen(
             delay(120L)
             val nextResolved = nextShort.resolvedStream?.let { ResolvedShortStream(it, nextShort.resolvedCaptions) }
                 ?: streamCache[nextShort.id]
-                ?: resolveShortStreamForPlayback(app, nextShort.id, app.cachedVisitorData, maxStreamHeight, preferredAudioLanguage, streamTargetFps).getOrNull()?.also {
+                ?: resolveShortSingleFlight(nextShort.id).await().getOrNull()?.also {
                     cacheResolvedShort(nextShort.id, it)
                 }
 
@@ -997,12 +1105,23 @@ fun ShortsScreen(
 
         // Wait until the playback effect has handed this Short to its player slot.
         var waited = 0L
+        var totalWaited = 0L
         while (preparedVideoIds[slot] != short.id) {
+            totalWaited += SHORT_WATCHDOG_POLL_MS
             if (player.playerError != null && short.id !in recoveredShortIds) {
                 failShort(short.id, "prep-player-error")
                 return@LaunchedEffect
             }
+            if (totalWaited >= SHORT_TOTAL_TIMEOUT_MS) {
+                failShort(short.id, "prep-timeout")
+                return@LaunchedEffect
+            }
             if (!isResumed(lifecycle)) {
+                waited = 0L
+            } else if (isResolvingCurrent) {
+                // Resolution is legitimately in flight in the playback effect;
+                // counting it against the prepare timer hid slow-but-fine
+                // Shorts mid-resolve. The total cap above still bounds it.
                 waited = 0L
             } else if (slotBuffering[slot]) {
                 waited = 0L
@@ -1018,9 +1137,15 @@ fun ShortsScreen(
         // Then require an actual rendered frame. A player that reports a video track but
         // never paints is exactly the blank-black-screen case.
         waited = 0L
+        totalWaited = 0L
         while (!renderedFirstFrame[slot]) {
+            totalWaited += SHORT_WATCHDOG_POLL_MS
             if (player.playerError != null && short.id !in recoveredShortIds) {
                 failShort(short.id, "render-player-error")
+                return@LaunchedEffect
+            }
+            if (totalWaited >= SHORT_TOTAL_TIMEOUT_MS) {
+                failShort(short.id, "render-timeout")
                 return@LaunchedEffect
             }
             if (!isResumed(lifecycle)) {

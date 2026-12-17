@@ -12,7 +12,9 @@ import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.recommendation.ShortsRecommendationEngine
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
+import io.tehred5pade.frontporch.data.util.ShortCandidate
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
+import io.tehred5pade.frontporch.data.util.isLikelySpam
 import io.tehred5pade.frontporch.fetchVisitorData
 import io.tehred5pade.frontporch.shorts.PoolChannelEntity
 import io.tehred5pade.frontporch.ui.models.ShortItem
@@ -27,6 +29,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -52,6 +55,12 @@ class ShortsViewModel(
         started = SharingStarted.Eagerly,
         initialValue = UserSettings()
     )
+
+    // Live subscription set for the spam filter's subscribed-channel exemption
+    // (low-view Shorts from subscribed creators are kept).
+    private val subscribedChannelIds: StateFlow<Set<String>> = subscriptionDao.observeAll()
+        .map { subs -> subs.mapNotNull { it.channelId.takeIf { id -> id.isNotBlank() } }.toSet() }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     private val _shorts = MutableStateFlow<List<ShortItem>>(emptyList())
     val shorts: StateFlow<List<ShortItem>> = _shorts.asStateFlow()
@@ -229,18 +238,91 @@ class ShortsViewModel(
      * Disliked Shorts, blocked creators, and channels with 2+ dislikes and no Like are hidden
      * everywhere.
      */
-    private fun isHiddenByFeedback(item: ShortItem): Boolean {
-        if (isBlockedCreator(item)) return true
+    private fun isHiddenByFeedback(
+        item: ShortItem,
+        allowPlaceholderCreator: Boolean = false
+    ): Boolean {
+        // Reel-sequence items arrive with a placeholder channel (no byline in
+        // the response); exempt only that check for them — identity enriches
+        // lazily once playing. Liked/disliked/blocked checks still apply.
+        if (!allowPlaceholderCreator && isBlockedCreator(item)) return true
         val settings = userSettings.value
         if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return true
         return item.channelId.isNotBlank() && item.channelId in settings.blockedShortChannelIds
     }
 
-    /** Central allowlist filter: no blocked/hidden/disliked/slop/clickbait items. */
+    /** Central allowlist filter: no blocked/hidden/disliked/slop/clickbait/spam items. */
     private fun isAllowedShort(item: ShortItem, settings: UserSettings = userSettings.value): Boolean {
         if (item.id in blockedShortIds) return false
-        if (isHiddenByFeedback(item)) return false
-        return !SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)
+        if (isHiddenByFeedback(item, allowPlaceholderCreator = item.fromReelSequence)) return false
+        if (SlopAndClickbaitFilter.isSlopOrClickbait(item.title, item.channelTitle)) return false
+        // Stateless spam rules (blocked channel / duration bounds / view gate /
+        // hashtag-stuffing / ALL-CAPS bait). The per-channel flood cap needs
+        // running counts, so it lives in admitCandidates below; passing empty
+        // counts here keeps that one rule inert in this central gate.
+        return !isLikelySpam(
+            item.toShortCandidate(),
+            settings.blockedShortChannelIds,
+            emptyMap(),
+            item.isSubscribedChannel()
+        )
+    }
+
+    private fun ShortItem.isSubscribedChannel(): Boolean =
+        channelId.isNotBlank() && channelId in subscribedChannelIds.value
+
+    private fun ShortItem.toShortCandidate(): ShortCandidate = ShortCandidate(
+        videoId = id,
+        title = title,
+        channelId = channelId,
+        viewCount = parseShortViewCount(overlayViews),
+        // 0 means the source exposed no length; the spam filter treats null as unknown.
+        durationSeconds = durationSeconds.takeIf { it > 0 }
+    )
+
+    /** Parses pivot-grid overlay text ("1.8M views", "850K views", "12,345 views"). */
+    private fun parseShortViewCount(text: String?): Long? =
+        io.tehred5pade.frontporch.data.util.parseShortViewCount(text)
+
+    /**
+     * Admits new Shorts into the feed in order, applying the central allowlist
+     * plus the spam filter's per-channel flood cap with running counts seeded
+     * from the current queue — so a batch can't put 3+ Shorts from one channel
+     * into the swipe queue even though each passes on its own.
+     */
+    private fun admitCandidates(
+        candidates: List<ShortItem>,
+        settings: UserSettings
+    ): List<ShortItem> {
+        val runningCounts = _shorts.value
+            .filter { it.channelId.isNotBlank() }
+            .groupingBy { it.channelId }
+            .eachCount()
+            .toMutableMap()
+        val seenIds = HashSet<String>()
+        val admitted = ArrayList<ShortItem>(candidates.size)
+        for (item in candidates) {
+            if (!seenIds.add(item.id)) continue
+            if (!isAllowedShort(item, settings)) continue
+            if (isLikelySpam(
+                    item.toShortCandidate(),
+                    settings.blockedShortChannelIds,
+                    runningCounts,
+                    item.isSubscribedChannel()
+                )
+            ) {
+                android.util.Log.d(
+                    "FRONTPORCH_SHORTS",
+                    "spam-filtered ${item.id} channel=${item.channelId} title=${item.title.take(40)}"
+                )
+                continue
+            }
+            admitted += item
+            if (item.channelId.isNotBlank()) {
+                runningCounts[item.channelId] = (runningCounts[item.channelId] ?: 0) + 1
+            }
+        }
+        return admitted
     }
 
     private val database = FrontPorchDatabase.getDatabase(application)
@@ -309,6 +391,18 @@ class ShortsViewModel(
             ) { _, _ -> Unit }
                 .collect {
                     reloadFeed()
+                }
+        }
+
+        // "No <language> audio" blocks are language-specific: a Short hidden for
+        // lacking Spanish may have an English track. When the Settings default
+        // language changes, unblock everything so future batches judge Shorts
+        // against the new language instead of the old one's block list.
+        viewModelScope.launch {
+            userSettings.map { it.preferredAudioLanguage }.distinctUntilChanged()
+                .drop(1)
+                .collect {
+                    blockedShortIds.clear()
                 }
         }
     }
@@ -600,7 +694,7 @@ class ShortsViewModel(
         )
 
         return recommendationEngine.applyFeedMix(
-            candidates.filter { isAllowedShort(it, settings) }.distinctBy { it.id }
+            admitCandidates(candidates, settings)
         )
     }
 
@@ -617,7 +711,7 @@ class ShortsViewModel(
         )
 
         return recommendationEngine.applyFeedMix(
-            candidates.filter { isAllowedShort(it, settings) }.distinctBy { it.id }
+            admitCandidates(candidates, settings)
         )
     }
 
@@ -632,13 +726,10 @@ class ShortsViewModel(
 
                 // Only use allowed sources: subscriptions, similar-to-subscribed,
                 // selected categories, and thumbs-up-similar. Avoid generic reel drift.
-                val mixedNew = fetchCombinedShortsBatch()
-                    .asSequence()
-                    .filter { it.id !in existingIds }
-                    .filter { isAllowedShort(it, settings) }
-                    .distinctBy { it.id }
-                    .take(12)
-                    .toList()
+                val mixedNew = admitCandidates(
+                    fetchCombinedShortsBatch().filter { it.id !in existingIds },
+                    settings
+                ).take(12)
                 if (mixedNew.isNotEmpty() || requestedShortPin != null) {
                     _shorts.value = withRequestedShortPin(currentList + mixedNew)
                 }

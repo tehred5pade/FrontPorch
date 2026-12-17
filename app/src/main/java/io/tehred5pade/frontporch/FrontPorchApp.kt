@@ -292,9 +292,15 @@ suspend fun fetchVisitorData(okHttpClient: OkHttpClient): String? = withContext(
 private fun hasMatchingAudioTrack(root: JSONObject, preferredAudioLanguage: String): Boolean = true
 
 @Volatile
-private var cachedPlayerVisitorData: String? = "CgtCbGR2Rnl3QkVFRSICLUgA"
+private var cachedPlayerVisitorData: String? = null
 @Volatile
 private var cachedPlayerCookie: String? = null
+
+// Last-resort token if the sw.js_data fetch below fails. It was previously the
+// *initial* cached value, which meant the real session fetch never ran and every
+// resolve used a stale token minted in a different session/IP — a routine source
+// of LOGIN_REQUIRED / bot-gate failures (and the slow fallback cascade after them).
+private const val FALLBACK_PLAYER_VISITOR = "CgtCbGR2Rnl3QkVFRSICLUgA"
 
 /**
  * The plain ANDROID_VR visitor_id token is routinely bot-gated by the player endpoint. The
@@ -323,10 +329,12 @@ internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, Strin
             if (!visitor.isNullOrBlank()) {
                 cachedPlayerVisitorData = visitor
                 cachedPlayerCookie = cookie
+                visitor to cookie
+            } else {
+                FALLBACK_PLAYER_VISITOR to cookie
             }
-            visitor to cookie
         }
-    }.getOrDefault(null to null)
+    }.getOrDefault(FALLBACK_PLAYER_VISITOR to null)
 }
 
 suspend fun resolveShortStream(
@@ -509,6 +517,7 @@ suspend fun resolveShortStream(
                 var bestAudioUrl: String? = null
                 var bestAudioScore = -1
                 var bestAudioBitrate = -1
+                var bestAudioUnlabeled = false
 
                 for (i in 0 until adaptive.length()) {
                     val item = adaptive.optJSONObject(i) ?: continue
@@ -552,6 +561,10 @@ suspend fun resolveShortStream(
                             bestAudioScore = score
                             bestAudioBitrate = bitrate
                             bestAudioUrl = url
+                            // No audioTrack metadata at all (common for single-track
+                            // originals): the language is unknown, not "not English".
+                            bestAudioUnlabeled = audioTrack?.optString("id").isNullOrBlank() &&
+                                audioTrack?.optString("displayName").isNullOrBlank()
                         }
                     }
                 }
@@ -566,7 +579,12 @@ suspend fun resolveShortStream(
                         resolvedChannelTitle,
                         userAgent,
                         sessionCookie,
-                        hasPreferredAudio = bestAudioScore >= 3
+                        // Unlabeled originals count as acceptable: rejecting them
+                        // blocked most single-track Shorts as "no <lang> track"
+                        // even when the creator's original audio was the
+                        // preferred language. Labeled non-matching tracks (score
+                        // 2 with metadata) still report false and are skipped.
+                        hasPreferredAudio = bestAudioScore >= 3 || bestAudioUnlabeled
                     ))
                 }
             }
@@ -581,7 +599,12 @@ suspend fun resolveShortStream(
             // A specific dub was requested and no adaptive pair was available: a muxed
             // stream still beats dropping playback, even though it carries original audio.
             if (bestMuxedUrl != null) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = false))
+                // Muxed formats are original-audio-only. When a specific
+                // language is required they don't satisfy it (the caller skips
+                // the Short); in auto mode they are the default audio. (The
+                // adaptive path above is where unlabeled originals pass: a dub,
+                // when one exists, is labeled and wins the scoring there.)
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = !preferSpecificAudio))
             }
         }
 

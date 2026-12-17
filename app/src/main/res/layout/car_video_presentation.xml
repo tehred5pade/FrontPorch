@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Car (Android Auto) video surface. PlayerView is inflated from XML with a
+     TextureView surface on purpose: programmatically created PlayerViews
+     default to SurfaceView, whose separate surface can cover sibling overlay
+     views (title/status/speed) depending on host compositing. TextureView
+     draws in normal view hierarchy order, so overlays added after the player
+     always render on top of the video. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
+    android:id="@+id/car_root"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="@android:color/black">
+
+    <androidx.media3.ui.PlayerView
+        android:id="@+id/car_player_view"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        app:resize_mode="fit"
+        app:show_buffering="always"
+        app:shutter_background_color="@android:color/black"
+        app:surface_type="texture_view"
+        app:use_controller="false" />
+</FrameLayout>

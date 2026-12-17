@@ -53,7 +53,13 @@ interface ShortsFeedSource {
         seedVideoId: String?,
         continuation: String?,
         visitorData: String?,
-        preferredAudioLanguage: String
+        preferredAudioLanguage: String,
+        /**
+         * Base64 sequenceParams blob captured from the reelWatchEndpoint that
+         * surfaced the seed (search/channel context). When null, the seed
+         * videoId alone is used to construct a minimal sequence context.
+         */
+        sequenceParams: String? = null
     ): Pair<List<ShortItem>, String?>
 
     suspend fun searchShortsByQuery(
