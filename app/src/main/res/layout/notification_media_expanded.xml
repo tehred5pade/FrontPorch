@@ -1,0 +1,201 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Expanded playback notification. Samsung/AOSP plain notifications render at
+     most 3 actions, so per-kind control rows (up to 7 buttons for music) are
+     built as RemoteViews buttons instead. Unused slots are hidden per kind. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@+id/media_root"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <!-- Frosted backdrop: blurred artwork bitmap supplied by
+         BackgroundPlaybackService (apps cannot live-blur behind a notification
+         window the way Haze does in-app). Hidden when no artwork is loaded. -->
+    <ImageView
+        android:id="@+id/expanded_bg"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="@null"
+        android:scaleType="centerCrop" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingStart="12dp"
+        android:paddingEnd="12dp"
+        android:paddingTop="10dp"
+        android:paddingBottom="6dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <ImageView
+            android:id="@+id/expanded_art"
+            android:layout_width="56dp"
+            android:layout_height="56dp"
+            android:contentDescription="@null"
+            android:scaleType="centerCrop" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_marginStart="12dp"
+            android:layout_weight="1"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="@+id/expanded_title"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="15sp" />
+
+            <TextView
+                android:id="@+id/expanded_subtitle"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:ellipsize="end"
+                android:maxLines="1"
+                android:textSize="13sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Playback progress: elapsed | bar | remaining. Display only (a RemoteViews
+         ProgressBar has no touch seeking); the -/+10s buttons below do the seeking. -->
+    <LinearLayout
+        android:id="@+id/expanded_progress_row"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <TextView
+            android:id="@+id/expanded_elapsed"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="0:00"
+            android:textSize="11sp" />
+
+        <!-- Bitmap bar (not a ProgressBar widget): BackgroundPlaybackService
+             draws played/buffered segments tinted with the user's selected
+             highlight color, which RemoteViews cannot do to a drawable. -->
+        <ImageView
+            android:id="@+id/expanded_progress"
+            android:layout_width="0dp"
+            android:layout_height="4dp"
+            android:layout_marginStart="8dp"
+            android:layout_marginEnd="8dp"
+            android:layout_weight="1"
+            android:contentDescription="Playback progress"
+            android:scaleType="fitXY" />
+
+        <TextView
+            android:id="@+id/expanded_remaining"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:text="-0:00"
+            android:textSize="11sp" />
+    </LinearLayout>
+
+    <!-- Fixed-width buttons in a centered row: Play/Pause sits in the middle
+         slot so the group centers it. (Weighted side containers collapsed to
+         intrinsic width inside Samsung's inset custom-content host, leaving
+         Play/Pause right of screen center.) -->
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:gravity="center_horizontal|center_vertical"
+        android:orientation="horizontal">
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="end|center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btn_dislike"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Dislike"
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_dislike" />
+
+            <ImageButton
+                android:id="@+id/btn_prev"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Previous track"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_previous" />
+
+            <ImageButton
+                android:id="@+id/btn_rew"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Rewind 10 seconds"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_rewind" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/btn_playpause"
+            android:layout_width="56dp"
+            android:layout_height="52dp"
+            android:background="@android:color/transparent"
+            android:contentDescription="Play or pause"
+            android:padding="10dp"
+            android:scaleType="centerInside"
+            android:src="@drawable/ic_media_pause" />
+
+        <LinearLayout
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="start|center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/btn_ff"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Fast forward 10 seconds"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_forward" />
+
+            <ImageButton
+                android:id="@+id/btn_next"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Next track"
+                android:padding="10dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_next" />
+
+            <ImageButton
+                android:id="@+id/btn_like"
+                android:layout_width="48dp"
+                android:layout_height="52dp"
+                android:background="@android:color/transparent"
+                android:contentDescription="Like"
+                android:padding="12dp"
+                android:scaleType="centerInside"
+                android:src="@drawable/ic_media_like" />
+        </LinearLayout>
+    </LinearLayout>
+    </LinearLayout>
+</FrameLayout>

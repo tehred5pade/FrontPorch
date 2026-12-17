@@ -47,6 +47,12 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.datasource.cache.CacheDataSink
+import androidx.media3.datasource.cache.CacheDataSource
+import androidx.media3.datasource.cache.LeastRecentlyUsedCacheEvictor
+import androidx.media3.datasource.cache.SimpleCache
+import androidx.media3.database.StandaloneDatabaseProvider
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
@@ -62,6 +68,7 @@ import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -100,13 +107,75 @@ val sharedMusicHttpClient = OkHttpClient.Builder()
 val musicLoadControl: DefaultLoadControl
     get() = DefaultLoadControl.Builder()
         .setBufferDurationsMs(
-            /* minBufferMs = */ 10_000,
-            /* maxBufferMs = */ 30_000,
+            // Effectively "buffer the whole track": the loader keeps going until
+            // EOF, which for a normal song (a few minutes) means the entire song
+            // is buffered while it plays. The 30-minute cap only kicks in for
+            // very long tracks/podcast episodes, which then stay 30 minutes ahead.
+            // bufferForPlayback stays at 500ms, so playback still starts fast and
+            // doesn't wait for the whole buffer before sounding.
+            /* minBufferMs = */ 1_800_000,
+            /* maxBufferMs = */ 1_800_000,
             /* bufferForPlaybackMs = */ 500,               // Start playback after 0.5s buffer (faster start)
             /* bufferForPlaybackAfterRebufferMs = */ 1_000
         )
         .setPrioritizeTimeOverSizeThresholds(true)
         .build()
+
+/** How much of the next track the preload player buffers while the current one plays. */
+const val NEXT_TRACK_PRELOAD_MS = 30_000L
+
+@get:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+val preloadLoadControl: DefaultLoadControl
+    get() = DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            /* minBufferMs = */ NEXT_TRACK_PRELOAD_MS.toInt(),
+            /* maxBufferMs = */ NEXT_TRACK_PRELOAD_MS.toInt(),
+            /* bufferForPlaybackMs = */ 500,
+            /* bufferForPlaybackAfterRebufferMs = */ 1_000
+        )
+        .setPrioritizeTimeOverSizeThresholds(true)
+        .build()
+
+/**
+ * Process-wide disk cache for streamed music audio. The main player and the
+ * next-track preload player share it, so the ~30s the preload player buffers of
+ * the next song are still there (keyed by the resolved googlevideo URL) when
+ * that song becomes current — it starts instantly and keeps playing from cache
+ * through the preloaded section while the rest streams. Only the phone player
+ * path uses it; the car service's resolving factory is left uncached.
+ */
+private object MusicStreamCache {
+    @Volatile
+    private var instance: SimpleCache? = null
+
+    fun get(context: android.content.Context): SimpleCache {
+        instance?.let { return it }
+        return synchronized(this) {
+            instance ?: SimpleCache(
+                java.io.File(context.applicationContext.cacheDir, "music_stream_cache"),
+                LeastRecentlyUsedCacheEvictor(200L * 1024 * 1024),
+                StandaloneDatabaseProvider(context.applicationContext)
+            ).also { instance = it }
+        }
+    }
+}
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private fun createCachedHttpDataSourceFactory(
+    context: android.content.Context,
+    okHttpClient: OkHttpClient,
+    userAgent: String
+): DataSource.Factory {
+    val cache = MusicStreamCache.get(context)
+    return CacheDataSource.Factory()
+        .setCache(cache)
+        .setUpstreamDataSourceFactory(createSmartHttpDataSourceFactory(okHttpClient, userAgent))
+        .setCacheWriteDataSinkFactory(
+            CacheDataSink.Factory().setCache(cache).setFragmentSize(256L * 1024)
+        )
+        // A corrupt/stale cache entry must never break playback: fall back upstream.
+        .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
+}
 
 data class YtmAudioResult(
     val url: String,
@@ -470,10 +539,13 @@ fun buildMusicastExoPlayer(
     context: android.content.Context,
     okHttpClient: OkHttpClient = sharedMusicHttpClient,
     extractorUserAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-    dataSourceFactoryOverride: DataSource.Factory? = null
+    dataSourceFactoryOverride: DataSource.Factory? = null,
+    loadControl: LoadControl = musicLoadControl
 ): ExoPlayer {
+    // The override (car service's resolving factory) is used as-is; the phone
+    // players go through the shared disk cache so preloads can be reused.
     val httpDataSourceFactory = dataSourceFactoryOverride
-        ?: createSmartHttpDataSourceFactory(okHttpClient, extractorUserAgent)
+        ?: createCachedHttpDataSourceFactory(context, okHttpClient, extractorUserAgent)
 
     val defaultDataSourceFactory = DefaultDataSource.Factory(
         context,
@@ -482,7 +554,7 @@ fun buildMusicastExoPlayer(
 
     return ExoPlayer.Builder(context)
         .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(defaultDataSourceFactory))
-        .setLoadControl(musicLoadControl)
+        .setLoadControl(loadControl)
         .setAudioAttributes(
             androidx.media3.common.AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)
@@ -590,6 +662,12 @@ fun PodcastPlayerOverlay(
     onNextTrack: () -> Unit = {},
     hasPreviousTrack: Boolean = false,
     hasNextTrack: Boolean = false,
+    // Upcoming queue entry, used to preload its first ~30s once the current
+    // song is fully buffered. mediaUrl is the already-prefetched stream URL when
+    // MainActivity has resolved one, so the preload and the eventual playback
+    // share the same URL (and therefore the same disk-cache entry).
+    nextTrackVideoId: String? = null,
+    nextTrackMediaUrl: String? = null,
     onPlaybackEnded: () -> Unit = {},
     onStartRadio: (String) -> Unit = {}
 ) {
@@ -666,6 +744,8 @@ fun PodcastPlayerOverlay(
     val hasNextTrackState = rememberUpdatedState(hasNextTrack)
     val hasPreviousTrackState = rememberUpdatedState(hasPreviousTrack)
     val trackIdentityRef = rememberUpdatedState(videoId to isMusicTrack)
+    val nextTrackIdRef = rememberUpdatedState(nextTrackVideoId)
+    val nextTrackUrlRef = rememberUpdatedState(nextTrackMediaUrl)
     var consecutiveErrors by remember { mutableIntStateOf(0) }
 
     // Prefetched innertube URLs can go stale before a queued track actually starts. Give a
@@ -675,9 +755,22 @@ fun PodcastPlayerOverlay(
     var forceFreshResolution by remember { mutableStateOf(false) }
     var retriedThisTrack by remember { mutableStateOf(false) }
     var resolveNonce by remember { mutableIntStateOf(0) }
+    // Bumped to rebuild the player from scratch after a load failure. Reusing an
+    // ExoPlayer that was released by another owner (or that threw during load)
+    // silently no-ops every later setMediaItem/prepare/play, wedging all music
+    // until the process died. A fresh instance is the recovery.
+    var playerGeneration by remember { mutableIntStateOf(0) }
+    var recreatedThisTrack by remember { mutableStateOf(false) }
+    // Next-track preload: a throwaway player that buffers the first ~30s of the
+    // upcoming song into the shared disk cache (see maybePreloadNextTrack).
+    // preloadForId doubles as the "already attempted for this next track" claim,
+    // so the 200ms progress loop can't pile up duplicate preload attempts.
+    var preloadPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
+    var preloadForId by remember { mutableStateOf<String?>(null) }
     LaunchedEffect(videoId) {
         forceFreshResolution = false
         retriedThisTrack = false
+        recreatedThisTrack = false
         consecutiveErrors = 0
         // Progress state is shared across tracks; clear the previous song's values. The
         // progress loop repopulates them from the player within one tick.
@@ -687,10 +780,22 @@ fun PodcastPlayerOverlay(
         scrubFraction = 0f
     }
 
+    // Drop a preload once it no longer targets the upcoming track (normal
+    // advance makes the preloaded song current; a manual skip changes the
+    // target). The buffered bytes stay in the disk cache either way.
+    LaunchedEffect(videoId, nextTrackVideoId) {
+        val target = preloadForId
+        if (target != null && target != nextTrackVideoId) {
+            preloadPlayer?.release()
+            preloadPlayer = null
+            preloadForId = null
+        }
+    }
+
     // Reuse one player for every track in the queue. Recreating it per videoId meant the
     // background auto-advance path had to wait for a recomposition that never arrives while
     // the activity is stopped.
-    val exoPlayer = remember(context) {
+    val exoPlayer = remember(context, playerGeneration) {
         val client = okHttpClient ?: sharedMusicHttpClient
         val player = buildMusicastExoPlayer(context, client)
         player.also { p ->
@@ -708,7 +813,15 @@ fun PodcastPlayerOverlay(
 
                 override fun onIsPlayingChanged(playing: Boolean) {
                     PlaybackSessionHolder.updatePlayState(playing)
-                    if (playing) consecutiveErrors = 0
+                    if (playing) {
+                        consecutiveErrors = 0
+                        // A track that actually plays earns a fresh stream retry for a
+                        // later mid-stream failure. This also covers background-swapped
+                        // tracks, whose LaunchedEffect(videoId) reset never runs while
+                        // the activity is stopped.
+                        retriedThisTrack = false
+                        recreatedThisTrack = false
+                    }
                 }
 
                 override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
@@ -720,10 +833,16 @@ fun PodcastPlayerOverlay(
                     val (currentId, musicTrack) = trackIdentityRef.value
                     if (musicTrack && !retriedThisTrack && currentId.isNotBlank()) {
                         retriedThisTrack = true
-                        forceFreshResolution = true
-                        resolveNonce++
                         if (!PlaybackSessionHolder.isAppForeground) {
+                            // Background: composition is frozen, so the fresh-resolution
+                            // effect below cannot rerun for this (stale) track. Let the
+                            // queue advance instead; MainActivity swaps the next track
+                            // onto the live player directly. Setting forceFresh here
+                            // used to leak into whatever track was current on return.
                             onPlaybackEndedRef.value.invoke()
+                        } else {
+                            forceFreshResolution = true
+                            resolveNonce++
                         }
                         return
                     }
@@ -737,7 +856,30 @@ fun PodcastPlayerOverlay(
         }
     }
 
+    // Bare play() does nothing on a player in STATE_IDLE (error/stopped) or
+    // STATE_ENDED. Route those through the reload effect / a seek-to-start so the
+    // play button can always recover the current track instead of staying silent.
+    val togglePlayPause: () -> Unit = {
+        when {
+            exoPlayer.isPlaying -> exoPlayer.pause()
+            exoPlayer.playbackState == Player.STATE_ENDED &&
+                exoPlayer.currentMediaItem?.mediaId == videoId -> {
+                exoPlayer.seekTo(0)
+                exoPlayer.play()
+            }
+            exoPlayer.playbackState == Player.STATE_IDLE &&
+                (retriedThisTrack || consecutiveErrors > 0) &&
+                (exoPlayer.mediaItemCount == 0 || exoPlayer.currentMediaItem?.mediaId == videoId) -> {
+                retriedThisTrack = false
+                forceFreshResolution = true
+                resolveNonce++
+            }
+            else -> exoPlayer.play()
+        }
+    }
+
     LaunchedEffect(exoPlayer, videoId, source, mediaUrl, resolveNonce) {
+      try {
         // The background direct-play path swaps the media item on this same player before
         // Compose recomposes. Skip reloading (and restarting) the item that is already loaded.
         // A forced re-resolution bypasses this guard because the loaded item just failed.
@@ -837,7 +979,8 @@ fun PodcastPlayerOverlay(
 
         // Priority 3: YouTube fallbacks (no local file/mediaUrl, or a forced fresh resolution)
         if (!mediaItemSet && !videoId.isBlank()) {
-            val fastTrack = fetchFastYtmAudioUrl(metadataClient, videoId, preferredAudioLanguage, musicQuality, context)
+            val audioLang = if (isMusicTrack) "auto" else preferredAudioLanguage
+            val fastTrack = fetchFastYtmAudioUrl(metadataClient, videoId, audioLang, musicQuality, context)
             if (fastTrack != null) {
                 val (url, mime, userAgent) = fastTrack
                 val actualMime = if (url.contains("m3u8", ignoreCase = true) || mime == MimeTypes.APPLICATION_M3U8) MimeTypes.APPLICATION_M3U8 else mime
@@ -853,7 +996,7 @@ fun PodcastPlayerOverlay(
                 exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
                 mediaItemSet = true
             } else {
-                val audioStream = resolveYtmAudioStream(videoId, preferredAudioLanguage, musicQuality)
+                val audioStream = resolveYtmAudioStream(videoId, audioLang, musicQuality)
                 if (audioStream != null) {
                     val mimeType = if (audioStream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
                         MimeTypes.AUDIO_MP4
@@ -890,8 +1033,16 @@ fun PodcastPlayerOverlay(
             return@LaunchedEffect
         }
 
-        // If still no media item, stop cleanly and advance if a next track is available
+        // If still no media item, stop cleanly and advance if a next track is available.
+        // First, though, rebuild the player once: if this instance died (released by
+        // another owner, threw during load), every retry on it silently no-ops and
+        // all later songs fail too. A fresh player gets one full re-resolution.
         if (!mediaItemSet) {
+            if (!recreatedThisTrack) {
+                recreatedThisTrack = true
+                playerGeneration++
+                return@LaunchedEffect
+            }
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
             forceFreshResolution = false
@@ -922,6 +1073,86 @@ fun PodcastPlayerOverlay(
                 PlaybackSessionHolder.PlaybackKind.PODCAST
             }
         )
+      } catch (e: CancellationException) {
+        throw e
+      } catch (e: Exception) {
+        // A throwing load (e.g. a released/dead player instance) must not silently
+        // wedge every later track. Rebuild the player once and let the effect
+        // rerun the full resolution on the fresh instance.
+        android.util.Log.e("PodcastPlayerOverlay", "Failed to load track $videoId", e)
+        if (!recreatedThisTrack) {
+            recreatedThisTrack = true
+            playerGeneration++
+        } else {
+            consecutiveErrors++
+            if (consecutiveErrors <= 2 && hasNextTrackState.value) {
+                onPlaybackEndedRef.value.invoke()
+            }
+        }
+      }
+    }
+
+    // Buffers the first ~30s of the next track once the current song is fully
+    // buffered (bufferedPosition reaches the end). The preload player is
+    // prepared but never played; its load control caps buffering at 30s and the
+    // bytes land in the shared disk cache, so when the song advances the main
+    // player starts from cache. Then the cycle repeats for the following track.
+    fun maybePreloadNextTrack() {
+        val (currentId, musicTrack) = trackIdentityRef.value
+        if (!musicTrack || currentId.isBlank()) return
+        val duration = exoPlayer.duration
+        if (duration <= 0L) return
+        // In the background the composition refs above are stale (they still name
+        // the previous track, whose next-track is the one actually playing now).
+        // Only preload when the player's real item matches the referenced track.
+        if (exoPlayer.currentMediaItem?.mediaId != currentId) return
+        // 1s tolerance for EOF rounding of bufferedPosition.
+        if (exoPlayer.bufferedPosition < duration - 1_000L) return
+        val nextId = nextTrackIdRef.value?.takeIf { it.isNotBlank() && it != currentId } ?: return
+        if (preloadForId == nextId) return
+        // Claim this next track before the async resolve so progress ticks
+        // don't launch duplicate preloads while resolution is in flight.
+        preloadForId = nextId
+        val knownUrl = nextTrackUrlRef.value?.takeIf { it.isNotBlank() }
+        scope.launch {
+            val url = knownUrl ?: withContext(Dispatchers.IO) {
+                fetchFastYtmAudioUrl(metadataClient, nextId, "auto", musicQuality, context)?.url
+                    ?: resolveYtmAudioStream(nextId, "auto", musicQuality)?.content
+            }
+            if (url.isNullOrBlank()) return@launch
+            // Superseded while resolving (track changed / target changed)?
+            if (preloadForId != nextId) return@launch
+            if (trackIdentityRef.value.first != currentId) return@launch
+            runCatching {
+                preloadPlayer?.release()
+                val player = buildMusicastExoPlayer(
+                    context,
+                    okHttpClient ?: sharedMusicHttpClient,
+                    loadControl = preloadLoadControl
+                )
+                player.setMediaItem(
+                    MediaItem.Builder().setMediaId(nextId).setUri(Uri.parse(url)).build()
+                )
+                player.prepare()
+                preloadPlayer = player
+            }
+        }
+    }
+
+    // Once the preload player has its ~30s (or a short track's entirety), its
+    // job is done: release it so it holds no codec/resources. The bytes remain
+    // in the disk cache for the main player to pick up.
+    fun checkPreloadComplete() {
+        val player = preloadPlayer ?: return
+        val targetDuration = player.duration
+        val buffered = player.bufferedPosition
+        if (buffered < 0L) return
+        val done = buffered >= NEXT_TRACK_PRELOAD_MS ||
+            (targetDuration > 0L && buffered >= targetDuration - 1_000L)
+        if (done) {
+            player.release()
+            preloadPlayer = null
+        }
     }
 
     LaunchedEffect(exoPlayer) {
@@ -941,16 +1172,35 @@ fun PodcastPlayerOverlay(
                     positionMs = current,
                     durationMs = duration.coerceAtLeast(0L),
                     hasNext = hasNextTrackState.value,
-                    hasPrevious = hasPreviousTrackState.value
+                    hasPrevious = hasPreviousTrackState.value,
+                    bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 )
+                // Whole-song buffering means "current fully buffered" happens
+                // well before the song ends, which is when next-track preload
+                // kicks in; checkPreloadComplete retires the preload player
+                // once its 30s are safely in the disk cache.
+                maybePreloadNextTrack()
+                checkPreloadComplete()
             }
         }
     }
 
     DisposableEffect(exoPlayer) {
         onDispose {
-            PlaybackSessionHolder.stopAndReleaseAll()
+            // Only the holder's current player may be stopped: when the player is
+            // rebuilt (playerGeneration), disposing the OLD instance must not tear
+            // down the session the new instance is about to attach to.
+            if (PlaybackSessionHolder.activeExoPlayer === exoPlayer) {
+                PlaybackSessionHolder.stopAndReleaseAll()
+            }
             runCatching { exoPlayer.release() }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            preloadPlayer?.release()
+            preloadPlayer = null
         }
     }
 
@@ -1000,6 +1250,19 @@ fun PodcastPlayerOverlay(
         if (expandTick > 0) {
             settleCollapse(0f)
             settleDismiss(0f)
+            // Re-tapping the song that just failed bumps expandTick but does not
+            // change the load effect's keys (same videoId/mediaUrl), so without
+            // this the tap would leave the errored player untouched forever.
+            // Only recover when the player is idle after an error for this track;
+            // a normally playing track is never restarted by an expand.
+            val idleAfterError = exoPlayer.playbackState == Player.STATE_IDLE &&
+                (retriedThisTrack || consecutiveErrors > 0) &&
+                (exoPlayer.mediaItemCount == 0 || exoPlayer.currentMediaItem?.mediaId == videoId)
+            if (idleAfterError) {
+                retriedThisTrack = false
+                forceFreshResolution = true
+                resolveNonce++
+            }
         }
     }
 
@@ -1042,7 +1305,7 @@ fun PodcastPlayerOverlay(
                 onNextTrack = onNextTrack,
                 onClick = { settleCollapse(0f) },
                 onPlayPauseClick = {
-                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                    togglePlayPause()
                 },
                 onStopPlayback = onClosePlayer
             )
@@ -1057,18 +1320,23 @@ fun PodcastPlayerOverlay(
             onCollapseProgressChange(0f)
         }
         Box(
-            modifier = Modifier.fillMaxSize(),
+            // The landscape tab rail sits at the right edge (and draws above this
+            // player), so stop the panel before it instead of sliding underneath.
+            // navRailWidth is 0 in portrait/TV (rail on the left there).
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(end = navRailWidth),
             contentAlignment = Alignment.CenterEnd
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth(0.5f)
                     .fillMaxHeight()
-                    // No navigationBarsPadding here: ExpandedPodcastContent
-                    // already applies it, so it was being counted twice and
-                    // shrinking the panel's content in landscape.
+                    // No navigationBarsPadding / bottom-bar padding here: the tab
+                    // bar is a side rail in landscape (bottomBarHeightPx is the
+                    // portrait bar's height) and ExpandedPodcastContent already
+                    // applies navigationBarsPadding, so both were double-counted.
                     .padding(8.dp)
-                    .padding(bottom = with(density) { bottomBarHeightPx.toDp() })
                     .frostedGlass(
                         hazeState = hazeState,
                         glassStyle = glassStyle,
@@ -1100,7 +1368,7 @@ fun PodcastPlayerOverlay(
                     onNextTrack = onNextTrack,
                     onStartRadio = onStartRadio,
                     onPlayPauseClick = {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                        togglePlayPause()
                     },
                     onFastForwardClick = {
                         exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L).coerceAtMost(exoPlayer.duration))
@@ -1121,7 +1389,8 @@ fun PodcastPlayerOverlay(
                     },
                     onClose = onClosePlayer,
                     onStopPlayback = onClosePlayer,
-                    showCloseButton = false
+                    showCloseButton = false,
+                    isLandscapeLayout = true
                 )
             }
         }
@@ -1203,7 +1472,7 @@ fun PodcastPlayerOverlay(
                             onNextTrack = onNextTrack,
                             onStartRadio = onStartRadio,
                             onPlayPauseClick = {
-                                if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                                togglePlayPause()
                             },
                             onFastForwardClick = {
                                 exoPlayer.seekTo((exoPlayer.currentPosition + 10_000L).coerceAtMost(exoPlayer.duration))
@@ -1253,7 +1522,7 @@ fun PodcastPlayerOverlay(
                         onNextTrack = onNextTrack,
                         onClick = { settleCollapse(0f) },
                         onPlayPauseClick = {
-                            if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                            togglePlayPause()
                         },
                         onStopPlayback = onClosePlayer
                     )
@@ -1295,13 +1564,21 @@ fun ExpandedPodcastContent(
     onScrubEnd: (Float) -> Unit,
     onClose: () -> Unit,
     onStopPlayback: () -> Unit,
-    showCloseButton: Boolean = true
+    showCloseButton: Boolean = true,
+    // Landscape panel has more vertical room (full height, single-line title
+    // row): tighter padding and a bigger artwork cap give the space to the art.
+    isLandscapeLayout: Boolean = false
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .navigationBarsPadding()
-            .padding(top = 24.dp, bottom = 24.dp, start = 24.dp, end = 24.dp),
+            .padding(
+                top = if (isLandscapeLayout) 8.dp else 24.dp,
+                bottom = if (isLandscapeLayout) 8.dp else 24.dp,
+                start = if (isLandscapeLayout) 16.dp else 24.dp,
+                end = if (isLandscapeLayout) 16.dp else 24.dp
+            ),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1315,7 +1592,7 @@ fun ExpandedPodcastContent(
                 .fillMaxWidth(),
             contentAlignment = Alignment.Center
         ) {
-            val artworkSide = minOf(maxWidth, maxHeight, 320.dp)
+            val artworkSide = minOf(maxWidth, maxHeight, if (isLandscapeLayout) 420.dp else 320.dp)
             Box(
                 modifier = Modifier
                     .size(artworkSide)
@@ -1390,6 +1667,67 @@ fun ExpandedPodcastContent(
             modifier = Modifier.fillMaxWidth(),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
+          if (isLandscapeLayout) {
+            // Single line: [download] Artist • Song [radio]. The panel is wide
+            // enough for artist and title side by side, which also frees the
+            // vertical space the stacked portrait layout spends on two rows.
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center
+            ) {
+                if (isMusicTrack && onDownloadTrack != null) {
+                    IconButton(onClick = onDownloadTrack, modifier = Modifier.size(36.dp)) {
+                        Icon(
+                            imageVector = Icons.Default.Download,
+                            contentDescription = "Download song",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(2.dp))
+                }
+                if (channelName.isNotBlank()) {
+                    Text(
+                        text = channelName,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (title.isNotBlank()) {
+                        Text(
+                            text = "  •  ",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (isMusicTrack) {
+                    Spacer(modifier = Modifier.width(2.dp))
+                    IconButton(
+                        onClick = { onStartRadio(channelName) },
+                        modifier = Modifier.size(36.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Radio,
+                            contentDescription = "Start radio similar to $channelName",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+          } else {
             Text(
                 text = title,
                 style = MaterialTheme.typography.titleLarge,
@@ -1435,6 +1773,7 @@ fun ExpandedPodcastContent(
                     }
                 }
             }
+          }
         }
 
         Column(modifier = Modifier.fillMaxWidth()) {

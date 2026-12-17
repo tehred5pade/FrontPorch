@@ -395,6 +395,7 @@ class MainActivity : ComponentActivity() {
             var maybePrefetchAiRadioRef by remember { mutableStateOf<() -> Unit>({}) }
             var skipMusicTrackRef by remember { mutableStateOf<(Int) -> Unit>({}) }
             var prefetchNextMusicTrackRef by remember { mutableStateOf<() -> Unit>({}) }
+            var stopPlaybackRef by remember { mutableStateOf<() -> Unit>({}) }
             // Dislikes applied during this session. The DataStore flow can lag a frame behind
             // the tap, so AI Radio filtering also consults these keys to never re-queue a
             // track the user just disliked.
@@ -718,6 +719,7 @@ class MainActivity : ComponentActivity() {
                 playerCollapseProgress = 0f
                 playbackMode = PlaybackMode.NORMAL
             }
+            stopPlaybackRef = { stopPlayback() }
 
             fun effectiveDislikedSongKeys(): Set<String> =
                 userSettings.dislikedSongIds + sessionDislikedSongKeys
@@ -863,10 +865,10 @@ class MainActivity : ComponentActivity() {
                             ?: fetchFastYtmAudioUrl(
                                 app.apiHttpClient,
                                 videoId,
-                                userSettings.preferredAudioLanguage,
+                                "auto",
                                 quality
                             )?.url
-                            ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
+                            ?: resolveYtmAudioStream(videoId, "auto", quality)
                         if (!url.isNullOrBlank()) {
                             withContext(Dispatchers.Main) {
                                 val stillCurrent = activeVideo?.videoId == videoId
@@ -1068,10 +1070,10 @@ class MainActivity : ComponentActivity() {
                     val url = fetchFastYtmAudioUrl(
                         app.apiHttpClient,
                         videoId,
-                        userSettings.preferredAudioLanguage,
+                        "auto",
                         quality
                     )?.url
-                        ?: resolveYtmAudioStream(videoId, userSettings.preferredAudioLanguage, quality)
+                        ?: resolveYtmAudioStream(videoId, "auto", quality)
                     if (!url.isNullOrBlank()) {
                         withContext(Dispatchers.Main) {
                             musicQueueState.queue = musicQueueState.queue.map {
@@ -1683,7 +1685,14 @@ class MainActivity : ComponentActivity() {
                 val dislikeCurrent: () -> Unit = { currentFeedbackVideo()?.let(::dislikeCurrentVideo) }
                 PlaybackSessionHolder.onLikeCurrent = likeCurrent
                 PlaybackSessionHolder.onDislikeCurrent = dislikeCurrent
+                // Notification/session stop: clear the overlay too (via the ref, so
+                // this always calls the latest stopPlayback), not just the player.
+                val stopExternally: () -> Unit = { stopPlaybackRef() }
+                PlaybackSessionHolder.onStoppedExternally = stopExternally
                 onDispose {
+                    if (PlaybackSessionHolder.onStoppedExternally === stopExternally) {
+                        PlaybackSessionHolder.onStoppedExternally = null
+                    }
                     if (PlaybackSessionHolder.onSkipPrevious === skipPrevious) {
                         PlaybackSessionHolder.onSkipPrevious = null
                     }
@@ -1771,6 +1780,15 @@ class MainActivity : ComponentActivity() {
                     val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
                     controller.isAppearanceLightStatusBars = isLightTheme
                     controller.isAppearanceLightNavigationBars = isLightTheme
+                    // Android draws a translucent black contrast scrim behind the
+                    // gesture navigation bar. In portrait the tab bar covers it,
+                    // but in landscape the tab bar is a side rail, leaving a black
+                    // bar along the bottom edge. The appearance flags above already
+                    // keep the gesture handle itself contrasting, so drop the scrim.
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        window.isNavigationBarContrastEnforced = false
+                    }
+                    window.navigationBarColor = android.graphics.Color.TRANSPARENT
                 }
 
                 val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -1867,13 +1885,15 @@ class MainActivity : ComponentActivity() {
                 ) {
                     val screenWidth = maxWidth
                     val podcastLandscapePlaying = isLandscape && activeVideo?.isPodcast == true
-                    val landscapePlayerWidth = screenWidth * 0.5f
+                    // The landscape panel takes half of the width left of the rail;
+                    // end clearance reserves rail + panel so lists stop before both.
+                    val landscapePlayerWidth = (screenWidth - measuredTabBarDp) * 0.5f
                     val railStartClearance = when {
                         isLandscape && isTvByConfig -> measuredTabBarDp
                         else -> 0.dp
                     }
                     val railEndClearance = when {
-                        podcastLandscapePlaying -> landscapePlayerWidth + 8.dp
+                        podcastLandscapePlaying -> measuredTabBarDp + landscapePlayerWidth + 8.dp
                         isLandscape && !isTvByConfig -> measuredTabBarDp
                         else -> 0.dp
                     }
@@ -2013,7 +2033,7 @@ class MainActivity : ComponentActivity() {
                                                     downloadManager.enqueueVideos(
                                                         videos = listOf(videoItem),
                                                         quality = DownloadQuality.AUDIO_ONLY,
-                                                        preferredAudioLanguage = userSettings.preferredAudioLanguage
+                                                        preferredAudioLanguage = "auto"
                                                     )
                                                     Toast.makeText(context, "Downloading \"${track.title}\"...", Toast.LENGTH_SHORT).show()
                                                 },
@@ -2327,6 +2347,9 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onSpeedOverlayChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateSpeedOverlayEnabled(enabled) }
+                                                },
+                                                onPreferredAudioLanguageChanged = { languageCode ->
+                                                    scope.launch { settingsRepository.updatePreferredAudioLanguage(languageCode) }
                                                 },
                                                 onEnabledTabsChanged = { enabledTabs ->
                                                     scope.launch { settingsRepository.updateEnabledTabs(enabledTabs) }
@@ -2787,6 +2810,14 @@ class MainActivity : ComponentActivity() {
                     when (playbackMode) {
                         PlaybackMode.NORMAL -> {
                             if (video.isPodcast) {
+                                // Upcoming queue entry for next-track preload (its
+                                // prefetched URL when prefetchNextMusicTrack has run).
+                                val currentMusicIndex = if (musicQueueState.index in musicQueueState.queue.indices) {
+                                    musicQueueState.index
+                                } else {
+                                    musicQueueState.queue.indexOfFirst { it.videoId == video.videoId }
+                                }
+                                val nextMusicMeta = musicQueueState.queue.getOrNull(currentMusicIndex + 1)
                                 PodcastPlayerOverlay(
                                     videoId = video.videoId,
                                     title = video.title,
@@ -2798,7 +2829,8 @@ class MainActivity : ComponentActivity() {
                                     isMusicTrack = video.isMusicTrack,
                                     expandTick = podcastExpandTick,
                                     bottomBarHeightPx = bottomBarHeightPx,
-                                    navRailWidth = measuredTabBarDp,
+                                    // Landscape phone rail is on the right edge; TV's is on the left.
+                                    navRailWidth = if (isLandscape && !isTvByConfig) measuredTabBarDp else 0.dp,
                                     hazeState = hazeState,
                                     glassStyle = sharedGlassStyle,
                                     watchProgressRepository = watchProgressRepository,
@@ -2884,7 +2916,7 @@ class MainActivity : ComponentActivity() {
                                         downloadManager.enqueueVideos(
                                             videos = listOf(videoItem),
                                             quality = DownloadQuality.AUDIO_ONLY,
-                                            preferredAudioLanguage = userSettings.preferredAudioLanguage
+                                            preferredAudioLanguage = "auto"
                                         )
                                         Toast.makeText(context, "Downloading \"${video.title}\"...", Toast.LENGTH_SHORT).show()
                                     },
@@ -2894,6 +2926,8 @@ class MainActivity : ComponentActivity() {
                                     hasNextTrack = (musicQueueState.index + 1) in musicQueueState.queue.indices ||
                                         musicQueueState.pending.isNotEmpty() ||
                                         musicQueueState.isAiRadio,
+                                    nextTrackVideoId = nextMusicMeta?.videoId,
+                                    nextTrackMediaUrl = nextMusicMeta?.mediaUrl,
                                     onPlaybackEnded = {
                                         val idx = when {
                                             musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index

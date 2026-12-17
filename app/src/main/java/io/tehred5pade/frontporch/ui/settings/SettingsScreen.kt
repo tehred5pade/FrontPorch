@@ -47,6 +47,8 @@ import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Card
+import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -172,6 +174,7 @@ fun SettingsScreen(
     onAllowHighResContentChanged: (Boolean) -> Unit = {},
     onPlayerGesturesChanged: (Boolean) -> Unit = {},
     onSpeedOverlayChanged: (Boolean) -> Unit = {},
+    onPreferredAudioLanguageChanged: (String) -> Unit = {},
     onEnabledTabsChanged: (Set<String>) -> Unit = {},
     onGeminiApiKeyChanged: (String) -> Unit = {},
     onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
@@ -489,8 +492,18 @@ fun SettingsScreen(
             }
         }
 
-        // 9. App Updates (GitHub Releases / APK installer)
+        // 9. Audio Language Selection
         item {
+            Spacer(modifier = Modifier.height(16.dp))
+            AudioLanguageSettingsCard(
+                selectedLanguage = userSettings.preferredAudioLanguage,
+                onLanguageSelected = onPreferredAudioLanguageChanged
+            )
+        }
+
+        // 10. App Updates (GitHub Releases / APK installer)
+        item {
+            Spacer(modifier = Modifier.height(16.dp))
             UpdateSettingsSection()
         }
     }
@@ -2404,6 +2417,122 @@ fun GeminiSettingsCard(
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+            }
+        }
+    }
+}
+
+private data class AudioLanguageOption(val code: String, val label: String)
+
+private val AudioLanguageOptions = listOf(
+    AudioLanguageOption("auto", "Default / Original Track"),
+    AudioLanguageOption("en", "English"),
+    AudioLanguageOption("es", "Spanish (Español)"),
+    AudioLanguageOption("fr", "French (Français)"),
+    AudioLanguageOption("de", "German (Deutsch)"),
+    AudioLanguageOption("ja", "Japanese (日本語)"),
+    AudioLanguageOption("pt", "Portuguese (Português)"),
+    AudioLanguageOption("it", "Italian (Italiano)"),
+    AudioLanguageOption("ru", "Russian (Русский)"),
+    AudioLanguageOption("ko", "Korean (한국어)"),
+    AudioLanguageOption("hi", "Hindi (हिंदी)"),
+    AudioLanguageOption("zh", "Chinese (中文)"),
+    AudioLanguageOption("ar", "Arabic (العربية)"),
+    AudioLanguageOption("bn", "Bengali (বাংলা)"),
+    AudioLanguageOption("id", "Indonesian (Bahasa Indonesia)"),
+    AudioLanguageOption("mr", "Marathi (मराठी)"),
+    AudioLanguageOption("pa", "Punjabi (ਪੰਜਾਬੀ)"),
+    AudioLanguageOption("pl", "Polish (Polski)"),
+    AudioLanguageOption("ta", "Tamil (தமிழ்)"),
+    AudioLanguageOption("te", "Telugu (తెలుగు)"),
+    AudioLanguageOption("th", "Thai (ไทย)"),
+    AudioLanguageOption("tr", "Turkish (Türkçe)"),
+    AudioLanguageOption("vi", "Vietnamese (Tiếng Việt)")
+)
+
+@Composable
+private fun AudioLanguageSettingsCard(
+    selectedLanguage: String,
+    onLanguageSelected: (String) -> Unit
+) {
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val currentLabel = AudioLanguageOptions.firstOrNull {
+        it.code.equals(selectedLanguage, ignoreCase = true)
+    }?.label ?: AudioLanguageOptions.first().label
+
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            SettingsText(
+                text = "Audio Language Selection",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SettingsText(
+                text = "Select your preferred audio language for YouTube videos, Shorts, and downloaded videos. If unavailable on a video, the default original audio track is used. Note: YouTube Music tracks will always use their default original audio.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+
+            Box(modifier = Modifier.fillMaxWidth()) {
+                Surface(
+                    shape = RoundedCornerShape(8.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(8.dp))
+                        .tvFocusHighlight(shape = RoundedCornerShape(8.dp))
+                        .clickable { menuExpanded = true }
+                        .padding(horizontal = 12.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        SettingsText(
+                            text = currentLabel,
+                            style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium)
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(top = 44.dp)
+                        .zIndex(2f)
+                ) {
+                    InlineMenu(expanded = menuExpanded, onDismiss = { menuExpanded = false }) {
+                        AudioLanguageOptions.forEach { option ->
+                            DropdownMenuItem(
+                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodyMedium) },
+                                onClick = {
+                                    onLanguageSelected(option.code)
+                                    menuExpanded = false
+                                },
+                                modifier = Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)),
+                                trailingIcon = {
+                                    if (selectedLanguage.equals(option.code, ignoreCase = true)) {
+                                        Icon(Icons.Default.Check, contentDescription = null)
+                                    }
+                                }
+                            )
+                        }
+                    }
+                }
             }
         }
     }

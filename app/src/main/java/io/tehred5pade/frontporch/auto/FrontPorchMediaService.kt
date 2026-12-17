@@ -103,6 +103,11 @@ class FrontPorchMediaService : MediaLibraryService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var mediaLibrarySession: MediaLibrarySession? = null
     private var player: Player? = null
+    // The only player this service owns (built in buildCarExoPlayer). A phone player
+    // adopted via attachPlayer/onCreate is borrowed: releasing it here killed phone
+    // playback when Android Auto disconnected, and the phone UI kept reusing the
+    // released instance, so no song would play again until force-close.
+    private var ownedCarPlayer: ExoPlayer? = null
     private var preferredAudioLanguage: String = "en"
     @Volatile private var currentSettings: UserSettings? = null
 
@@ -130,7 +135,8 @@ class FrontPorchMediaService : MediaLibraryService() {
             }
         }
 
-        val exoPlayer = PlaybackSessionHolder.activeExoPlayer ?: buildCarExoPlayer()
+        val exoPlayer = PlaybackSessionHolder.activeExoPlayer
+            ?: buildCarExoPlayer().also { ownedCarPlayer = it }
         player = exoPlayer
         val openApp = PendingIntent.getActivity(
             this,
@@ -170,7 +176,10 @@ class FrontPorchMediaService : MediaLibraryService() {
         serviceScope.cancel()
         mediaLibrarySession?.release()
         mediaLibrarySession = null
-        player?.release()
+        // Only release the player built here. If the session was driving the phone's
+        // borrowed player, that player belongs to the phone UI and must outlive us.
+        ownedCarPlayer?.release()
+        ownedCarPlayer = null
         player = null
         super.onDestroy()
     }
@@ -182,6 +191,20 @@ class FrontPorchMediaService : MediaLibraryService() {
         // suppresses/cancels the Media3 copy while phone playback is active.
         // Cancel eagerly too, in case no player event follows the swap.
         if (PlaybackSessionHolder.nowPlaying.value != null) cancelMedia3Notification()
+    }
+
+    /**
+     * The phone player the session has been borrowing is going away (stopped by
+     * PlaybackSessionHolder; its owner releases it on dispose). Point the session
+     * back at this service's own player so car controls never drive a dead player.
+     * The owned player is kept alive while borrowed so it can serve as the fallback.
+     */
+    fun detachSharedPlayer(released: ExoPlayer) {
+        val session = mediaLibrarySession ?: return
+        if (player !== released) return
+        val fallback = ownedCarPlayer ?: buildCarExoPlayer().also { ownedCarPlayer = it }
+        player = fallback
+        session.player = fallback
     }
 
     // ------------------------------------------------------------------------------------
@@ -327,11 +350,11 @@ class FrontPorchMediaService : MediaLibraryService() {
         // NewPipe fills in anything it misses. StreamAutoResolver is the final safety net.
         val musicQuality = currentSettings?.let { applicationContext.currentMusicQuality(it) }
             ?: MusicQuality.HIGH
-        fetchFastYtmAudioUrl(app.apiHttpClient, videoId, preferredAudioLanguage, musicQuality)?.let { result ->
+        fetchFastYtmAudioUrl(app.apiHttpClient, videoId, "auto", musicQuality)?.let { result ->
             if (result.url.isNotBlank()) return Uri.parse(result.url)
         }
 
-        runCatching { resolveYtmAudioStream(videoId, preferredAudioLanguage, musicQuality)?.content }
+        runCatching { resolveYtmAudioStream(videoId, "auto", musicQuality)?.content }
             .getOrNull()
             ?.takeIf { it.isNotBlank() }
             ?.let { return Uri.parse(it) }
