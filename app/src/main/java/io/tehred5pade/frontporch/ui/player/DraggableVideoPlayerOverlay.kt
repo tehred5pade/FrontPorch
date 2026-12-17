@@ -459,8 +459,8 @@ fun DraggableVideoPlayerOverlay(
                     // into the tab bar's glass panel.
                     elevation = lerp(0.dp, 10.dp, p) * (1f - p),
                     shape = morphedDockShape,
-                    ambientColor = Color.Black.copy(alpha = 0.45f),
-                    spotColor = Color.Black.copy(alpha = 0.45f)
+                    ambientColor = Color.Black,
+                    spotColor = Color.Black
                 )
                 .clip(morphedDockShape)
                 .then(

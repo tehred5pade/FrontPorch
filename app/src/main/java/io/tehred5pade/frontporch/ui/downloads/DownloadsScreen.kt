@@ -497,7 +497,7 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(
                     start = startContentPadding + 16.dp,
                     end = 96.dp + endContentPadding,
-                    top = topContentPadding.coerceAtLeast(60.dp),
+                    top = topContentPadding.coerceAtLeast(60.dp) + 52.dp,
                     bottom = 16.dp
                 ),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -586,7 +586,7 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(
                     start = startContentPadding + 16.dp,
                     end = 16.dp + endContentPadding,
-                    top = topContentPadding,
+                    top = topContentPadding + 52.dp,
                     bottom = bottomContentPadding + 76.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -725,14 +725,11 @@ fun DownloadsScreen(
                 }
             }
         } else if (sortedDownloads.isNotEmpty() || playlistStore != null) {
-            // Category pills (Videos vs Music) pinned top-left
+            // Category pills (Videos vs Music) centered at top
             Row(
                 modifier = Modifier
-                    .align(Alignment.TopStart)
-                    .padding(
-                        start = 16.dp + startContentPadding,
-                        top = topContentPadding
-                    )
+                    .align(Alignment.TopCenter)
+                    .padding(top = topContentPadding)
                     .frostedGlass(
                         hazeState = hazeState,
                         glassStyle = glassStyle,
@@ -775,92 +772,97 @@ fun DownloadsScreen(
                 }
             }
 
-            // Sort + playlist pill pinned top-right, using the exact same frosted
-            // glass recipe as the tab bar. The playlists action must stay available
-            // even with no downloads so playlists can always be browsed/managed.
-            Box(
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(
-                        end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
-                        top = topContentPadding
-                    )
-                    .frostedGlass(
-                        hazeState = hazeState,
-                        glassStyle = glassStyle,
-                        shape = RoundedCornerShape(50),
-                        elevation = 6.dp
-                    )
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.padding(horizontal = 2.dp)
-                ) {
-                    if (sortedDownloads.isNotEmpty()) {
-                        IconButton(
-                            onClick = { internalSortNewestFirst = !internalSortNewestFirst },
-                            modifier = Modifier.size(44.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.Sort,
-                                contentDescription = if (internalSortNewestFirst) "Sorted Newest First" else "Sorted Oldest First",
-                                tint = scheme.onSurface,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
-
-                        Box(
-                            modifier = Modifier
-                                .size(width = 1.dp, height = 24.dp)
-                                .background(scheme.onSurface.copy(alpha = 0.12f))
+            // Sort pill pinned top-right
+            if (sortedDownloads.isNotEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(
+                            end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
+                            top = topContentPadding
                         )
-                    }
-
-                    if (playlistStore != null) {
-                        IconButton(
-                            onClick = { showPlaylistDialog = true },
-                            modifier = Modifier.size(44.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
-                                contentDescription = "Playlists",
-                                tint = scheme.onSurface,
-                                modifier = Modifier.size(24.dp)
-                            )
-                        }
+                        .frostedGlass(
+                            hazeState = hazeState,
+                            glassStyle = glassStyle,
+                            shape = RoundedCornerShape(50),
+                            elevation = 6.dp
+                        )
+                ) {
+                    IconButton(
+                        onClick = { internalSortNewestFirst = !internalSortNewestFirst },
+                        modifier = Modifier.size(42.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.Sort,
+                            contentDescription = if (internalSortNewestFirst) "Sorted Newest First" else "Sorted Oldest First",
+                            tint = scheme.onSurface,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
             }
 
-            // Squircle Play button, sharing the tab bar's frost recipe.
-            if (sortedDownloads.isNotEmpty()) {
+            // Playlist button + Play All button combined into a pill at bottom-right
+            if (playlistStore != null || sortedDownloads.isNotEmpty()) {
                 Box(
-                    contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(
                             end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
                             bottom = if (isLandscape) 16.dp else bottomContentPadding
                         )
-                        .size(56.dp)
                         .frostedGlass(
                             hazeState = hazeState,
                             glassStyle = glassStyle,
-                            shape = RoundedCornerShape(24.dp)
+                            shape = RoundedCornerShape(50),
+                            elevation = 6.dp
                         )
-                        .clickable {
-                            if (playableDownloads.isNotEmpty()) {
-                                activePlaylist = playableDownloads
-                                activePlaylistStartIndex = 0
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 2.dp)
+                    ) {
+                        if (playlistStore != null) {
+                            IconButton(
+                                onClick = { showPlaylistDialog = true },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                    contentDescription = "Playlists",
+                                    tint = scheme.onSurface,
+                                    modifier = Modifier.size(24.dp)
+                                )
                             }
                         }
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.PlayArrow,
-                        contentDescription = "Play All",
-                        tint = scheme.onSurface,
-                        modifier = Modifier.size(28.dp)
-                    )
+
+                        if (playlistStore != null && sortedDownloads.isNotEmpty()) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 1.dp, height = 24.dp)
+                                    .background(scheme.onSurface.copy(alpha = 0.12f))
+                            )
+                        }
+
+                        if (sortedDownloads.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    if (playableDownloads.isNotEmpty()) {
+                                        activePlaylist = playableDownloads
+                                        activePlaylistStartIndex = 0
+                                    }
+                                },
+                                modifier = Modifier.size(48.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PlayArrow,
+                                    contentDescription = "Play All",
+                                    tint = scheme.onSurface,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                            }
+                        }
+                    }
                 }
             }
         }

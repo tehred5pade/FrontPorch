@@ -30,10 +30,13 @@ class ResilientStreamResolver(
     private val httpClient: OkHttpClient,
     private val context: android.content.Context? = null
 ) {
-    // Remotely overridable via a small JSON file in your GitHub repo or auto-scraped from yt-dlp/YouTube
-    @Volatile var vrClientVersion = "1.60.19"
-    @Volatile var iosClientVersion = "20.10.4"
-    @Volatile var androidClientVersion = "20.10.38"
+    // Remotely overridable via a small JSON file in your GitHub repo or auto-scraped from yt-dlp/YouTube.
+    // Defaults track yt-dlp's INNERTUBE_CLIENTS; AutoVersionScraper refreshes them after a
+    // total failure (the old hardcoded versions eventually 404 / LOGIN_REQUIRED).
+    @Volatile var vrClientVersion = "1.65.10"
+    @Volatile var iosClientVersion = "21.26.4"
+    @Volatile var androidClientVersion = "21.26.364"
+    @Volatile var webClientVersion = "2.20260708.00.00"
     @Volatile var cachedVisitorData: String? = null
 
     init {
@@ -43,6 +46,7 @@ class ResilientStreamResolver(
                 prefs?.getString("vr", null)?.let { vrClientVersion = it }
                 prefs?.getString("ios", null)?.let { iosClientVersion = it }
                 prefs?.getString("android", null)?.let { androidClientVersion = it }
+                prefs?.getString("web", null)?.let { webClientVersion = it }
             }
         }
     }
@@ -78,9 +82,13 @@ class ResilientStreamResolver(
         val tiers: List<Pair<String, suspend () -> ResolvedMediaStreams?>> = listOf(
             "Tier1_ANDROID_VR" to { queryInnerTubeClient(videoId, ClientProfile.ANDROID_VR, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
             "Tier2_IOS" to { queryInnerTubeClient(videoId, ClientProfile.IOS, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
-            "Tier3_TV_EMBED" to { queryInnerTubeClient(videoId, ClientProfile.TV_EMBED, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
-            "Tier4_ANDROID_FRESH_VISITOR" to {
-                cachedVisitorData = fetchFreshVisitorData()
+            "Tier3_WEB_EMBEDDED" to { queryInnerTubeClient(videoId, ClientProfile.WEB_EMBEDDED, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
+            // Plain ANDROID with NO visitorData: a fresh visitor_id token flips this
+            // client to LOGIN_REQUIRED ("Sign in to confirm you're not a bot"), while
+            // the bare request returns plain stream URLs. (Browser-session visitors
+            // from sw.js_data are a different token and are tried by the music
+            // fast path / Shorts resolver, not here.)
+            "Tier4_ANDROID_PLAIN" to {
                 queryInnerTubeClient(videoId, ClientProfile.ANDROID, audioOnly, maxHeight, targetFps, preferredAudioLanguage)
             },
             "Tier5_NEWPIPE_EXTRACTOR" to { queryNewPipeFallback(videoId, audioOnly, maxHeight, targetFps, preferredAudioLanguage) }
@@ -97,7 +105,7 @@ class ResilientStreamResolver(
         null
     }
 
-    private enum class ClientProfile { ANDROID_VR, IOS, TV_EMBED, ANDROID }
+    private enum class ClientProfile { ANDROID_VR, IOS, WEB_EMBEDDED, ANDROID }
 
     /** A direct format entry with the fields needed for quality and codec-family selection. */
     private data class FormatCandidate(
@@ -247,18 +255,20 @@ class ResilientStreamResolver(
                 extra = """"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iOS","osVersion":"18.2"""",
                 thirdParty = ""
             )
-            ClientProfile.TV_EMBED -> ClientSpec(
-                name = "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
-                version = "2.0",
-                ua = "Mozilla/5.0 (SMART-TV; Linux; Tizen 7.0) AppleWebKit/537.36 Chrome/120.0.0.0 TV Safari/537.36",
-                extra = """"clientScreen":"EMBED"""",
+            // Was TVHTML5_SIMPLY_EMBEDDED_PLAYER "2.0", which now answers HTTP 403.
+            // WEB_EMBEDDED_PLAYER is the embed client yt-dlp currently ships.
+            ClientProfile.WEB_EMBEDDED -> ClientSpec(
+                name = "WEB_EMBEDDED_PLAYER",
+                version = webClientVersion,
+                ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                extra = "",
                 thirdParty = ""","thirdParty":{"embedUrl":"https://www.youtube.com/"}"""
             )
             ClientProfile.ANDROID -> ClientSpec(
                 name = "ANDROID",
                 version = androidClientVersion,
-                ua = "com.google.android.youtube/$androidClientVersion (Linux; U; Android 14) gzip",
-                extra = """"osName":"Android","osVersion":"14","androidSdkVersion":34""",
+                ua = "com.google.android.youtube/$androidClientVersion (Linux; U; Android 11) gzip",
+                extra = """"osName":"Android","osVersion":"11","androidSdkVersion":30""",
                 thirdParty = ""
             )
         }
@@ -324,22 +334,6 @@ class ResilientStreamResolver(
 
             return selectFromAdaptive(adaptive, audioOnly, maxHeight, targetFps, hlsUrl, userAgent, preferredAudioLanguage)
         }
-    }
-
-    private fun fetchFreshVisitorData(): String? {
-        val payload = """{"context":{"client":{"clientName":"WEB","clientVersion":"2.20261201.01.00"}}}"""
-        val req = Request.Builder()
-            .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
-        return runCatching {
-            httpClient.newCall(req).execute().use { res ->
-                JSONObject(res.body?.string().orEmpty())
-                    .optJSONObject("responseContext")
-                    ?.optString("visitorData")
-                    ?.takeIf { it.isNotBlank() }
-            }
-        }.getOrNull()
     }
 
     private fun queryNewPipeFallback(

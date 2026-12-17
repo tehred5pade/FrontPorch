@@ -372,8 +372,13 @@ fun PlayerGestureOverlay(
                                                     val percentDelta = -accumulatedY / pixelsPerPercent
                                                     val finalPercent = (startPercent + percentDelta).coerceIn(0f, 100f)
                                                     val finalFraction = finalPercent / 100f
-                                                    val targetVol = (finalFraction * maxVol).roundToInt().coerceIn(0, maxVol)
-                                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                                    val isCarActive = io.tehred5pade.frontporch.auto.FrontPorchCarAppService.hasActiveSession() ||
+                                                        (context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR ||
+                                                        io.tehred5pade.frontporch.auto.FrontPorchMediaService.instance != null
+                                                    if (!isCarActive) {
+                                                        val targetVol = (finalFraction * maxVol).roundToInt().coerceIn(0, maxVol)
+                                                        audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                                    }
                                                 }
                                                 // Only the centre-column pull-down changes the
                                                 // collapse progress; volume/brightness swipes must
@@ -520,8 +525,13 @@ fun PlayerGestureOverlay(
                                                     "var v=document.querySelector('video'); if(v) v.volume = $fraction;",
                                                     null
                                                 )
-                                                val targetVol = (fraction * maxVol).roundToInt().coerceIn(0, maxVol)
-                                                audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                                val isCarActive = io.tehred5pade.frontporch.auto.FrontPorchCarAppService.hasActiveSession() ||
+                                                    (context.getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR ||
+                                                    io.tehred5pade.frontporch.auto.FrontPorchMediaService.instance != null
+                                                if (!isCarActive) {
+                                                    val targetVol = (fraction * maxVol).roundToInt().coerceIn(0, maxVol)
+                                                    audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, targetVol, 0)
+                                                }
 
                                                 showIndicator(IndicatorType.VOLUME, fraction)
                                             }

@@ -80,5 +80,6 @@ class AutoVersionScraper(
         prefs.getString("vr", null)?.let { resolver.vrClientVersion = it }
         prefs.getString("ios", null)?.let { resolver.iosClientVersion = it }
         prefs.getString("android", null)?.let { resolver.androidClientVersion = it }
+        prefs.getString("web", null)?.let { resolver.webClientVersion = it }
     }
 }

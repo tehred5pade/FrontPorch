@@ -301,7 +301,7 @@ private var cachedPlayerCookie: String? = null
  * normal video player uses a browser-equivalent visitorData plus VISITOR_INFO1_LIVE cookie
  * from sw.js_data; Shorts must use the same session or every player request is rejected.
  */
-private fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
+internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
     cachedPlayerVisitorData?.let { return it to cachedPlayerCookie }
     return runCatching {
         val request = okhttp3.Request.Builder()

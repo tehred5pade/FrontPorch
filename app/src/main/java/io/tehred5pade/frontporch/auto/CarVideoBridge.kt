@@ -22,7 +22,8 @@ data class CarVideoInfo(
     val isPodcast: Boolean = false,
     val localVideoPath: String? = null,
     val mediaUrl: String? = null,
-    val description: String? = null
+    val description: String? = null,
+    val isCarInitiated: Boolean = false
 )
 
 object CarVideoBridge {
@@ -36,6 +37,7 @@ object CarVideoBridge {
     private const val KEY_LOCAL = "local_path"
     private const val KEY_MEDIA = "media_url"
     private const val KEY_DESCRIPTION = "description"
+    private const val KEY_CAR_INITIATED = "is_car_initiated"
 
     private val _current = MutableStateFlow<CarVideoInfo?>(null)
     val current: StateFlow<CarVideoInfo?> = _current.asStateFlow()
@@ -66,7 +68,8 @@ object CarVideoBridge {
             isPodcast = prefs.getBoolean(KEY_PODCAST, false),
             localVideoPath = prefs.getString(KEY_LOCAL, null),
             mediaUrl = prefs.getString(KEY_MEDIA, null),
-            description = prefs.getString(KEY_DESCRIPTION, null)
+            description = prefs.getString(KEY_DESCRIPTION, null),
+            isCarInitiated = prefs.getBoolean(KEY_CAR_INITIATED, false)
         )
     }
 
@@ -85,6 +88,7 @@ object CarVideoBridge {
             .putString(KEY_LOCAL, info.localVideoPath)
             .putString(KEY_MEDIA, info.mediaUrl)
             .putString(KEY_DESCRIPTION, info.description)
+            .putBoolean(KEY_CAR_INITIATED, info.isCarInitiated)
             .apply()
     }
 

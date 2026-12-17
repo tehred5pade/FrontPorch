@@ -323,9 +323,15 @@ fun MusicScreen(
                 null
             }
             val videoId = knownId ?: videoItem?.id.orEmpty()
-            val artwork = track.thumbnailUrl?.takeIf { it.isNotBlank() }
+            val appleArtwork = SongArtworkResolver.fetchAppleMusicArtwork(
+                okHttpClient = okHttpClient,
+                title = track.title,
+                artist = track.artist
+            )
+            val artwork = appleArtwork
+                ?: track.thumbnailUrl?.takeIf { it.isNotBlank() }
                 ?: videoItem?.thumbnailUrl?.takeIf { it.isNotBlank() }
-                ?: videoId.takeIf { it.isNotBlank() }?.let { "https://i.ytimg.com/vi/$it/mqdefault.jpg" }
+                ?: videoId.takeIf { it.isNotBlank() }?.let { "https://i.ytimg.com/vi/$it/hqdefault.jpg" }
             settingsRepository.recordMusicPlayback(
                 title = track.title,
                 artist = track.artist,
@@ -569,6 +575,7 @@ fun MusicScreen(
                                     scope.launch { settingsRepository.setSongDisliked(song.title, song.artist, song.videoId, disliked) }
                                 },
                                 onDownloadClick = null,
+                                okHttpClient = okHttpClient,
                                 onClick = { onPlayNormalQueue(sortedList, index) }
                             )
                         }
@@ -620,6 +627,7 @@ fun MusicScreen(
                                         song = song,
                                         isLastPlayed = false,
                                         modifier = Modifier.weight(1f),
+                                        okHttpClient = okHttpClient,
                                         onDownloadClick = { onDownloadSong(song) },
                                         onClick = {
                                             scope.launch {
@@ -692,6 +700,7 @@ fun MusicScreen(
                                             song = song,
                                             isLastPlayed = songIndex == 0 && !userSettings.lastPlayedSongTitle.isNullOrBlank(),
                                             modifier = Modifier.weight(1f),
+                                            okHttpClient = okHttpClient,
                                             onDownloadClick = { onDownloadSong(song) },
                                             onClick = {
                                                 scope.launch {
@@ -1112,6 +1121,7 @@ fun GenreDetailScreen(
                             }
                         },
                         onDownloadClick = { onDownloadSong(song) },
+                        okHttpClient = okHttpClient,
                         onClick = { playGenreSong(song, index) }
                     )
                 }
@@ -1136,9 +1146,29 @@ fun GenreDetailScreen(
 @Composable
 private fun SongArtwork(
     thumbnailUrl: String?,
+    title: String? = null,
+    artist: String? = null,
+    okHttpClient: OkHttpClient? = null,
     modifier: Modifier = Modifier,
     cornerSize: Dp = 8.dp
 ) {
+    var appleArtworkUrl by remember(title, artist, thumbnailUrl) { mutableStateOf<String?>(null) }
+
+    if (!title.isNullOrBlank() && !artist.isNullOrBlank() && okHttpClient != null) {
+        LaunchedEffect(title, artist, thumbnailUrl) {
+            val resolved = SongArtworkResolver.fetchAppleMusicArtwork(okHttpClient, title, artist)
+            if (!resolved.isNullOrBlank()) {
+                appleArtworkUrl = resolved
+            }
+        }
+    }
+
+    val displayUrl = remember(appleArtworkUrl, thumbnailUrl) {
+        appleArtworkUrl ?: thumbnailUrl?.let { url ->
+            if (url.contains("mqdefault.jpg")) url.replace("mqdefault.jpg", "hqdefault.jpg") else url
+        }
+    }
+
     Box(
         modifier = modifier
             .clip(RoundedCornerShape(cornerSize))
@@ -1152,7 +1182,7 @@ private fun SongArtwork(
             ),
         contentAlignment = Alignment.Center
     ) {
-        if (thumbnailUrl.isNullOrBlank()) {
+        if (displayUrl.isNullOrBlank()) {
             Icon(
                 imageVector = Icons.Default.MusicNote,
                 contentDescription = null,
@@ -1160,7 +1190,7 @@ private fun SongArtwork(
             )
         } else {
             AsyncImage(
-                model = thumbnailUrl,
+                model = displayUrl,
                 contentDescription = null,
                 contentScale = ContentScale.Crop,
                 error = ColorPainter(MaterialTheme.colorScheme.secondaryContainer),
@@ -1176,6 +1206,7 @@ fun SongGridCard(
     song: RadioTrack?,
     isLastPlayed: Boolean,
     modifier: Modifier = Modifier,
+    okHttpClient: OkHttpClient? = null,
     onDownloadClick: (() -> Unit)? = null,
     onClick: () -> Unit
 ) {
@@ -1210,6 +1241,9 @@ fun SongGridCard(
         ) {
             SongArtwork(
                 thumbnailUrl = song.thumbnailUrl,
+                title = song.title,
+                artist = song.artist,
+                okHttpClient = okHttpClient,
                 cornerSize = 10.dp,
                 modifier = Modifier.size(56.dp)
             )
@@ -1286,6 +1320,7 @@ fun SongRowItem(
     onLikeChanged: (Boolean) -> Unit,
     onDislikeChanged: (Boolean) -> Unit,
     onDownloadClick: (() -> Unit)? = null,
+    okHttpClient: OkHttpClient? = null,
     onClick: () -> Unit
 ) {
     Surface(
@@ -1314,6 +1349,9 @@ fun SongRowItem(
             ) {
                 SongArtwork(
                     thumbnailUrl = song.thumbnailUrl,
+                    title = song.title,
+                    artist = song.artist,
+                    okHttpClient = okHttpClient,
                     cornerSize = 6.dp,
                     modifier = Modifier.size(44.dp)
                 )
