@@ -53,6 +53,38 @@ data class AffinityScoreEntity(
     val lastUpdated: Long
 )
 
+@Entity(tableName = "shorts_channel_weights")
+data class ChannelWeightEntity(
+    @PrimaryKey val channelId: String,
+    val channelName: String,
+    val weight: Double = 1.0,
+    val fullWatchCount: Int = 0,
+    val lastUpdated: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "shorts_seed_topic_weights")
+data class SeedTopicWeightEntity(
+    @PrimaryKey val topic: String,
+    val weight: Double = 1.0,
+    val fullWatchCount: Int = 0,
+    val quickSwipeCount: Int = 0,
+    val lastUpdated: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "blocked_short_channels")
+data class BlockedShortChannelEntity(
+    @PrimaryKey val channelId: String,
+    val channelName: String,
+    val blockedAt: Long = System.currentTimeMillis()
+)
+
+@Entity(tableName = "seed_topic_expansions")
+data class SeedTopicExpansionEntity(
+    @PrimaryKey val seedTopic: String,
+    val expandedPhrasesJson: String,
+    val createdAt: Long = System.currentTimeMillis()
+)
+
 @Dao
 interface RecommendationDao {
     @Query("SELECT * FROM short_feedback WHERE videoId = :videoId LIMIT 1")
@@ -132,4 +164,61 @@ interface RecommendationDao {
 
     @Query("DELETE FROM seen_shorts WHERE timestamp < :cutoffTimestamp")
     suspend fun pruneSeenOlderThan(cutoffTimestamp: Long)
+
+    @Query("SELECT * FROM shorts_channel_weights")
+    suspend fun getAllChannelWeights(): List<ChannelWeightEntity>
+
+    @Query("SELECT * FROM shorts_channel_weights WHERE channelId = :channelId LIMIT 1")
+    suspend fun getChannelWeight(channelId: String): ChannelWeightEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertChannelWeight(entity: ChannelWeightEntity)
+
+    @Query("DELETE FROM shorts_channel_weights")
+    suspend fun clearAllChannelWeights()
+
+    @Query("SELECT * FROM shorts_seed_topic_weights")
+    suspend fun getAllSeedTopicWeights(): List<SeedTopicWeightEntity>
+
+    @Query("SELECT * FROM shorts_seed_topic_weights WHERE topic = :topic LIMIT 1")
+    suspend fun getSeedTopicWeight(topic: String): SeedTopicWeightEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSeedTopicWeight(entity: SeedTopicWeightEntity)
+
+    @Query("DELETE FROM shorts_seed_topic_weights")
+    suspend fun clearAllSeedTopicWeights()
+
+    @Query("SELECT * FROM blocked_short_channels ORDER BY blockedAt DESC")
+    fun observeBlockedChannels(): Flow<List<BlockedShortChannelEntity>>
+
+    @Query("SELECT * FROM blocked_short_channels ORDER BY blockedAt DESC")
+    suspend fun getBlockedChannels(): List<BlockedShortChannelEntity>
+
+    @Query("SELECT channelId FROM blocked_short_channels")
+    suspend fun getBlockedChannelIds(): List<String>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertBlockedChannel(entity: BlockedShortChannelEntity)
+
+    @Query("DELETE FROM blocked_short_channels WHERE channelId = :channelId")
+    suspend fun deleteBlockedChannel(channelId: String)
+
+    @Query("DELETE FROM blocked_short_channels")
+    suspend fun clearBlockedChannels()
+
+    @Query("SELECT * FROM seed_topic_expansions WHERE seedTopic = :topic LIMIT 1")
+    suspend fun getSeedExpansion(topic: String): SeedTopicExpansionEntity?
+
+    @Query("SELECT * FROM seed_topic_expansions")
+    suspend fun getAllSeedExpansions(): List<SeedTopicExpansionEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertSeedExpansion(entity: SeedTopicExpansionEntity)
+
+    @Query("DELETE FROM seed_topic_expansions WHERE seedTopic = :topic")
+    suspend fun deleteSeedExpansion(topic: String)
+
+    @Query("DELETE FROM seed_topic_expansions")
+    suspend fun clearSeedExpansions()
 }

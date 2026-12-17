@@ -203,8 +203,9 @@ fun DownloadsScreen(
     endContentPadding: Dp = 0.dp,
     preferredAudioLanguage: String = "en",
     playerGesturesEnabled: Boolean = true,
+    autoDeleteUnavailableDownloads: Boolean = true,
     playlistStore: PlaylistStore? = null,
-    onPlayPlaylistEntry: (PlaylistEntry) -> Unit = {},
+    onPlayPlaylistEntry: (PlaylistEntry, List<PlaylistEntry>) -> Unit = { _, _ -> },
     onOfflinePlayingChanged: (Boolean) -> Unit = {},
     onPlayVideo: (DownloadedVideoEntity) -> Unit = {},
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> }
@@ -243,19 +244,13 @@ fun DownloadsScreen(
             downloads.associate { it.videoId to isDownloadedMediaAvailable(it.localVideoPath) }
         }
     }
-    LaunchedEffect(downloads, availableById) {
+    LaunchedEffect(downloads, availableById, autoDeleteUnavailableDownloads) {
+        if (!autoDeleteUnavailableDownloads) return@LaunchedEffect
         if (availableById.isEmpty()) return@LaunchedEffect
         val missing = downloads.filter { availableById[it.videoId] == false }
         if (missing.isEmpty()) return@LaunchedEffect
         withContext(Dispatchers.IO) { missing.forEach { dao.deleteById(it.videoId) } }
-        val label = if (missing.size == 1) "download" else "downloads"
-        Toast.makeText(
-            context,
-            "Removed ${missing.size} unavailable $label — the video file is missing",
-            Toast.LENGTH_LONG
-        ).show()
     }
-    var selectedCategory by rememberSaveable { mutableStateOf("VIDEOS") }
     val isAudioItem: (DownloadedVideoEntity) -> Boolean = { item ->
         item.localVideoPath.endsWith(".m4a", ignoreCase = true) ||
             item.localVideoPath.contains("m4a", ignoreCase = true) ||
@@ -263,12 +258,8 @@ fun DownloadsScreen(
             item.localVideoPath.endsWith(".aac", ignoreCase = true)
     }
 
-    val filteredDownloads = remember(sortedDownloads, selectedCategory) {
-        if (selectedCategory == "MUSIC") {
-            sortedDownloads.filter { isAudioItem(it) }
-        } else {
-            sortedDownloads.filter { !isAudioItem(it) }
-        }
+    val filteredDownloads = remember(sortedDownloads) {
+        sortedDownloads.filter { !isAudioItem(it) }
     }
     val playableDownloads = remember(filteredDownloads, availableById) {
         filteredDownloads.filter { availableById[it.videoId] != false }
@@ -332,6 +323,8 @@ fun DownloadsScreen(
         OfflineVideoPlayer(
             playlist = activePlaylist,
             startIndex = startIdx,
+            dao = dao,
+            autoDeleteUnavailableDownloads = autoDeleteUnavailableDownloads,
             watchProgressRepository = watchProgressRepository,
             playerGesturesEnabled = playerGesturesEnabled,
             sponsorBlockRepo = remember { SponsorBlockRepository(okHttpClient) },
@@ -411,7 +404,7 @@ fun DownloadsScreen(
                     .padding(top = 48.dp)
             ) {
                 Text(
-                    text = if (selectedCategory == "MUSIC") "No downloaded music songs yet." else "No downloaded videos yet.",
+                    text = "No downloaded videos yet.",
                     style = MaterialTheme.typography.bodyMedium,
                     color = scheme.onSurfaceVariant
                 )
@@ -496,8 +489,14 @@ fun DownloadsScreen(
                 columns = GridCells.Fixed(3),
                 contentPadding = PaddingValues(
                     start = startContentPadding + 16.dp,
-                    end = 96.dp + endContentPadding,
-                    top = topContentPadding.coerceAtLeast(60.dp) + 52.dp,
+                    end = 16.dp + endContentPadding,
+                    // First video sits exactly one vertical spacing (16.dp)
+                    // below the status bar: caller clearance is status+8 in
+                    // landscape, the zero-height header slot adds the 16.dp
+                    // spacing after it, so start at status+0 here. In
+                    // selection mode the header row takes that slot instead.
+                    top = if (isSelectionMode) topContentPadding
+                    else (topContentPadding - 8.dp).coerceAtLeast(0.dp),
                     bottom = 16.dp
                 ),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -586,7 +585,13 @@ fun DownloadsScreen(
                 contentPadding = PaddingValues(
                     start = startContentPadding + 16.dp,
                     end = 16.dp + endContentPadding,
-                    top = topContentPadding + 52.dp,
+                    // First video sits exactly one vertical spacing (12.dp)
+                    // below the status bar: caller clearance is status+16 in
+                    // portrait, the zero-height header slot adds the 12.dp
+                    // spacing after it, so start at status+0 here. In
+                    // selection mode the header row takes that slot instead.
+                    top = if (isSelectionMode) (topContentPadding - 4.dp).coerceAtLeast(0.dp)
+                    else (topContentPadding - 16.dp).coerceAtLeast(0.dp),
                     bottom = bottomContentPadding + 76.dp
                 ),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -677,8 +682,11 @@ fun DownloadsScreen(
                 shape = selectionBarShape,
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = bottomContentPadding)
-                    .padding(horizontal = 16.dp)
+                    .padding(
+                        start = 16.dp + startContentPadding,
+                        end = 16.dp + endContentPadding,
+                        bottom = bottomContentPadding
+                    )
                     .frostedGlass(
                         hazeState = hazeState,
                         glassStyle = glassStyle,
@@ -724,61 +732,13 @@ fun DownloadsScreen(
                     }
                 }
             }
-        } else if (sortedDownloads.isNotEmpty() || playlistStore != null) {
-            // Category pills (Videos vs Music) centered at top
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = topContentPadding)
-                    .frostedGlass(
-                        hazeState = hazeState,
-                        glassStyle = glassStyle,
-                        shape = RoundedCornerShape(50),
-                        elevation = 6.dp
-                    )
-                    .padding(4.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Surface(
-                    onClick = { selectedCategory = "VIDEOS" },
-                    shape = RoundedCornerShape(50),
-                    color = if (selectedCategory == "VIDEOS") scheme.primaryContainer else Color.Transparent,
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
-                        Text(
-                            text = "Videos",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = if (selectedCategory == "VIDEOS") scheme.onPrimaryContainer else scheme.onSurface
-                        )
-                    }
-                }
-                Spacer(modifier = Modifier.width(4.dp))
-                Surface(
-                    onClick = { selectedCategory = "MUSIC" },
-                    shape = RoundedCornerShape(50),
-                    color = if (selectedCategory == "MUSIC") scheme.primaryContainer else Color.Transparent,
-                    modifier = Modifier.height(34.dp)
-                ) {
-                    Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(horizontal = 14.dp)) {
-                        Text(
-                            text = "Music",
-                            style = MaterialTheme.typography.labelLarge,
-                            fontWeight = FontWeight.Bold,
-                            color = if (selectedCategory == "MUSIC") scheme.onPrimaryContainer else scheme.onSurface
-                        )
-                    }
-                }
-            }
-
+        } else if (sortedDownloads.isNotEmpty()) {
             // Sort pill pinned top-right
-            if (sortedDownloads.isNotEmpty()) {
-                Box(
+            Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(
-                            end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
+                            end = 16.dp + endContentPadding,
                             top = topContentPadding
                         )
                         .frostedGlass(
@@ -800,7 +760,6 @@ fun DownloadsScreen(
                         )
                     }
                 }
-            }
 
             // Playlist button + Play All button combined into a pill at bottom-right
             if (playlistStore != null || sortedDownloads.isNotEmpty()) {
@@ -808,7 +767,7 @@ fun DownloadsScreen(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(
-                            end = if (isLandscape) 96.dp + endContentPadding else 16.dp + endContentPadding,
+                            end = 16.dp + endContentPadding,
                             bottom = if (isLandscape) 16.dp else bottomContentPadding
                         )
                         .frostedGlass(
@@ -1080,6 +1039,8 @@ private fun DownloadedVideoRow(
 fun OfflineVideoPlayer(
     playlist: List<DownloadedVideoEntity>,
     startIndex: Int,
+    dao: DownloadedVideoDao? = null,
+    autoDeleteUnavailableDownloads: Boolean = true,
     watchProgressRepository: WatchProgressRepository,
     sponsorBlockRepo: SponsorBlockRepository,
     onMarkVideoWatched: (videoId: String) -> Unit,
@@ -1166,10 +1127,17 @@ fun OfflineVideoPlayer(
     KeepScreenOnEffect(keepScreenOn = isPlaying)
 
     LaunchedEffect(currentVideo.videoId) {
-        // A stale row (see the pruning in DownloadsScreen) must not hand ExoPlayer a missing
-        // file: that only produces a black surface and an I/O error. Surface it instead.
+        // A stale row must not hand ExoPlayer a missing file. If auto-delete is enabled or Play All is active,
+        // quietly delete the missing record and continue playing onto the next video.
         if (!isDownloadedMediaAvailable(currentVideo.localVideoPath)) {
-            playbackError = "This video's file is missing from storage."
+            if (autoDeleteUnavailableDownloads && dao != null) {
+                withContext(Dispatchers.IO) { dao.deleteById(currentVideo.videoId) }
+            }
+            if (playlist.size > 1 && currentIndex < playlist.lastIndex) {
+                currentIndex++
+            } else {
+                onClose()
+            }
             return@LaunchedEffect
         }
         // Starting another item from the playlist should behave like opening it fresh.

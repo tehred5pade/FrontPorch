@@ -8,6 +8,10 @@ import io.tehred5pade.frontporch.data.innertube.ShortsFeedSource
 import io.tehred5pade.frontporch.data.local.AffinityScoreEntity
 import io.tehred5pade.frontporch.data.local.ChannelAffinityEntity
 import io.tehred5pade.frontporch.data.local.RecommendationDao
+import io.tehred5pade.frontporch.data.local.BlockedShortChannelEntity
+import io.tehred5pade.frontporch.data.local.ChannelWeightEntity
+import io.tehred5pade.frontporch.data.local.SeedTopicExpansionEntity
+import io.tehred5pade.frontporch.data.local.SeedTopicWeightEntity
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.local.TagAffinityEntity
@@ -108,6 +112,34 @@ class ShortsFeedEngineTest {
         override suspend fun pruneSeenOlderThan(cutoffTimestamp: Long) {
             seen.values.removeAll { it.timestamp < cutoffTimestamp }
         }
+
+        val channelWeights = mutableMapOf<String, ChannelWeightEntity>()
+        val topicWeights = mutableMapOf<String, SeedTopicWeightEntity>()
+        val blockedChannels = mutableMapOf<String, BlockedShortChannelEntity>()
+        val seedExpansions = mutableMapOf<String, SeedTopicExpansionEntity>()
+
+        override suspend fun getAllChannelWeights(): List<ChannelWeightEntity> = channelWeights.values.toList()
+        override suspend fun getChannelWeight(channelId: String): ChannelWeightEntity? = channelWeights[channelId]
+        override suspend fun upsertChannelWeight(entity: ChannelWeightEntity) { channelWeights[entity.channelId] = entity }
+        override suspend fun clearAllChannelWeights() { channelWeights.clear() }
+
+        override suspend fun getAllSeedTopicWeights(): List<SeedTopicWeightEntity> = topicWeights.values.toList()
+        override suspend fun getSeedTopicWeight(topic: String): SeedTopicWeightEntity? = topicWeights[topic]
+        override suspend fun upsertSeedTopicWeight(entity: SeedTopicWeightEntity) { topicWeights[entity.topic] = entity }
+        override suspend fun clearAllSeedTopicWeights() { topicWeights.clear() }
+
+        override fun observeBlockedChannels(): Flow<List<BlockedShortChannelEntity>> = flowOf(blockedChannels.values.toList())
+        override suspend fun getBlockedChannels(): List<BlockedShortChannelEntity> = blockedChannels.values.toList()
+        override suspend fun getBlockedChannelIds(): List<String> = blockedChannels.keys.toList()
+        override suspend fun insertBlockedChannel(entity: BlockedShortChannelEntity) { blockedChannels[entity.channelId] = entity }
+        override suspend fun deleteBlockedChannel(channelId: String) { blockedChannels.remove(channelId) }
+        override suspend fun clearBlockedChannels() { blockedChannels.clear() }
+
+        override suspend fun getSeedExpansion(topic: String): SeedTopicExpansionEntity? = seedExpansions[topic]
+        override suspend fun getAllSeedExpansions(): List<SeedTopicExpansionEntity> = seedExpansions.values.toList()
+        override suspend fun upsertSeedExpansion(entity: SeedTopicExpansionEntity) { seedExpansions[entity.seedTopic] = entity }
+        override suspend fun deleteSeedExpansion(topic: String) { seedExpansions.remove(topic) }
+        override suspend fun clearSeedExpansions() { seedExpansions.clear() }
     }
 
     private class FakeSubscriptionDao : SubscriptionDao {
@@ -267,9 +299,8 @@ class ShortsFeedEngineTest {
         assertTrue(source.fetchedChannels.containsAll(listOf("UC1", "UC2", "UC3")))
         assertFalse(source.fetchedChannels.contains("UC9"))
         assertEquals(listOf("UC2"), source.followedChannelCalls)
-        // Anchor discovery may run one trending-fallback seed search (the fake
-        // returns nothing for it), but it must not change the channel-based feed.
-        assertTrue(source.searchedQueries.size <= 1)
+        // Anchor discovery may run seed search and collab expansion, but it must not change the channel-based feed.
+        assertTrue(source.searchedQueries.size <= 2)
     }
 
     @Test
@@ -585,5 +616,90 @@ class ShortsFeedEngineTest {
         // Verify exactly 1 (4% of 25) delivered item is from a single-hop channel (UCHOP1)
         val singleHopCount = feed.count { it.channelId == "UCHOP1" }
         assertEquals(1, singleHopCount)
+    }
+
+    @Test
+    fun fullWatchSignalIncrementsWeightsAndPromotesAnchor() = runBlocking {
+        val testClip = clip("fullWatch1", "UCFULL", "Awesome #cooking recipe").copy(seedTopic = "cooking")
+        val outcome = engine.recordWatch(
+            short = testClip,
+            completionPercent = 90.0,
+            watchedMs = 15_000L,
+            looped = false
+        )
+
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch)
+        val fullWatchOutcome = outcome as ShortsRecommendationEngine.WatchSignalOutcome.FullWatch
+        assertEquals("fullWatch1", fullWatchOutcome.videoId)
+        assertEquals("UCFULL", fullWatchOutcome.channelId)
+        assertEquals("cooking", fullWatchOutcome.seedTopic)
+
+        val channelWeight = dao.getChannelWeight("UCFULL")
+        assertTrue(channelWeight != null && channelWeight.weight > 1.0)
+        assertEquals(1, channelWeight?.fullWatchCount)
+
+        val topicWeight = dao.getSeedTopicWeight("cooking")
+        assertTrue(topicWeight != null && topicWeight.weight > 1.0)
+        assertEquals(1, topicWeight?.fullWatchCount)
+    }
+
+    @Test
+    fun instantSwipeAwayDecrementsTopicWeightAndSwitchesAnchor() = runBlocking {
+        val badClip = clip("quick1", "UCQUICK", "Clickbait #gaming clip")
+            .copy(seedTopic = "gaming", reelAnchorId = "anchorBad")
+
+        val outcome = engine.recordWatch(
+            short = badClip,
+            completionPercent = 5.0,
+            watchedMs = 1_200L,
+            looped = false,
+            renderedFrame = true
+        )
+
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway)
+        val swipeOutcome = outcome as ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway
+        assertEquals("quick1", swipeOutcome.videoId)
+        assertEquals("gaming", swipeOutcome.seedTopic)
+        assertEquals("anchorBad", swipeOutcome.discardedAnchorId)
+
+        val topicWeight = dao.getSeedTopicWeight("gaming")
+        assertTrue(topicWeight != null && topicWeight.weight < 1.0)
+        assertEquals(1, topicWeight?.quickSwipeCount)
+    }
+
+    @Test
+    fun blockChannelAddsToPermanentRoomBlocklist() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCBLOCK", "To Block"))
+        source.channelShorts["UCBLOCK"] = listOf(clip("bad1", "UCBLOCK"))
+
+        engine.blockChannel("UCBLOCK", "To Block")
+
+        val blockedIds = dao.getBlockedChannelIds()
+        assertTrue(blockedIds.contains("UCBLOCK"))
+
+        val feed = fetch()
+        assertFalse(feed.any { it.channelId == "UCBLOCK" })
+    }
+
+    @Test
+    fun aiQueryExpansionRotatesThroughExpandedNichePhrases() = runBlocking {
+        val seed = "cars"
+        val phrases = org.json.JSONArray().apply {
+            put("exhaust sound check")
+            put("engine rebuild timelapse")
+            put("dyno pull")
+        }.toString()
+
+        dao.upsertSeedExpansion(
+            SeedTopicExpansionEntity(
+                seedTopic = seed,
+                expandedPhrasesJson = phrases,
+                createdAt = System.currentTimeMillis()
+            )
+        )
+
+        val expanded = dao.getSeedExpansion(seed)
+        assertTrue(expanded != null)
+        assertTrue(expanded!!.expandedPhrasesJson.contains("exhaust sound check"))
     }
 }

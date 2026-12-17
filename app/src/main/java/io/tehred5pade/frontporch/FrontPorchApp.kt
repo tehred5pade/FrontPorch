@@ -238,8 +238,13 @@ fun Context.currentStreamTargetFps(settings: UserSettings): Int {
 }
 
 /** YouTube Music audio quality for the current connection (separate Wi-Fi / mobile choices). */
-fun Context.currentMusicQuality(settings: UserSettings): MusicQuality =
+fun Context.currentMusicStreamingQuality(settings: UserSettings): MusicQuality =
     if (isUnmeteredConnection()) settings.wifiMusicQuality else settings.mobileMusicQuality
+
+fun Context.currentMusicDownloadQuality(settings: UserSettings): MusicQuality =
+    if (isUnmeteredConnection()) settings.wifiMusicDownloadQuality else settings.mobileMusicDownloadQuality
+
+fun Context.currentMusicQuality(settings: UserSettings): MusicQuality = currentMusicStreamingQuality(settings)
 
 /**
  * Caps downloads to the quality the user chose in Settings for the current connection.
@@ -307,6 +312,12 @@ private const val FALLBACK_PLAYER_VISITOR = "CgtCbGR2Rnl3QkVFRSICLUgA"
  * normal video player uses a browser-equivalent visitorData plus VISITOR_INFO1_LIVE cookie
  * from sw.js_data; Shorts must use the same session or every player request is rejected.
  */
+/** Currently cached player session (visitor id + cookie) WITHOUT any network
+ *  fetch. Returns nulls until [fetchPlayerSession] has run once. Safe to call
+ *  from request interceptors on background threads. */
+internal fun cachedPlayerSession(): Pair<String?, String?> =
+    cachedPlayerVisitorData to cachedPlayerCookie
+
 internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
     cachedPlayerVisitorData?.let { return it to cachedPlayerCookie }
     return runCatching {

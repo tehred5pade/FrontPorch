@@ -29,7 +29,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import io.tehred5pade.frontporch.util.isTvDevice
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.ClosedCaption
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbDown
@@ -436,6 +438,7 @@ fun ShortsScreen(
     // point is the blank-black-screen case the watchdog blocks.
     val renderedFirstFrame = remember { mutableStateListOf(false, false) }
     val slotReady = remember { mutableStateListOf(false, false) }
+    val slotLooped = remember { mutableStateMapOf<Int, Boolean>() }
 
     val defaultShortsUserAgent =
         "Mozilla/5.0 (Linux; Android 15; mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -494,6 +497,16 @@ fun ShortsScreen(
                             if (playbackState == Player.STATE_ENDED &&
                                 pageActiveForPlayer && slotIndex == pagerState.currentPage % 2
                             ) {
+                                slotLooped[slotIndex] = true
+                                val activeIndex = pagerState.currentPage
+                                shorts.getOrNull(activeIndex)?.let { activeShort ->
+                                    viewModel.recordShortWatch(
+                                        activeShort,
+                                        completionPercent = 1.0,
+                                        watchedMs = duration.coerceAtLeast(0L),
+                                        looped = true
+                                    )
+                                }
                                 seekTo(0L)
                                 play()
                             }
@@ -1010,8 +1023,10 @@ fun ShortsScreen(
             val completionPercent = if (durationMs > 0L) {
                 (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
             } else 0.0
+            val wasLooped = slotLooped[prevSlot] == true
 
-            viewModel.recordShortWatch(prevShort, completionPercent, watchedMs)
+            viewModel.recordShortWatch(prevShort, completionPercent, watchedMs, looped = wasLooped)
+            slotLooped[prevSlot] = false
         }
         lastActiveIndex = currentIndex
         lastActiveStartTime = System.currentTimeMillis()
@@ -1401,12 +1416,7 @@ fun ShortsScreen(
                                 )
                             }
 
-                            // The user opts out of a creator's Shorts only after a real dislike
-                            // streak on the channel. At that point the block action is offered right
-                            // next to the subscribe pill instead of hidden somewhere else.
-                            val channelDislikes = dislikedChannelCounts[channelId] ?: 0
-                            val canBlockChannel = channelDislikes >= SHORTS_BLOCK_DISLIKE_THRESHOLD &&
-                                channelId !in blockedShortChannelIds
+                            val canBlockChannel = channelId.isNotBlank() && channelId !in blockedShortChannelIds
                             if (canBlockChannel) {
                                 Spacer(Modifier.width(8.dp))
                                 Box(
@@ -1417,7 +1427,7 @@ fun ShortsScreen(
                                         .padding(horizontal = 12.dp, vertical = 6.dp)
                                 ) {
                                     Text(
-                                        text = "Block",
+                                        text = "Not Interested",
                                         color = Color.White,
                                         style = MaterialTheme.typography.labelMedium
                                     )
@@ -1461,10 +1471,11 @@ fun ShortsScreen(
 
             if (isCurrentPage && showShortsControls && pageShort != null) {
                 var captionMenuExpanded by remember { mutableStateOf(false) }
+                var moreOptionsExpanded by remember { mutableStateOf(false) }
                 val isLiked = pageShort.id in likedShortIds
                 val isDisliked = pageShort.id in dislikedShortIds
 
-                // Like / dislike sit directly above the CC button on the right edge.
+                // Like / dislike sit directly above the CC and More options button on the right edge.
                 Column(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
@@ -1560,6 +1571,41 @@ fun ShortsScreen(
                                     }
                                 )
                             }
+                        }
+                    }
+
+                    Box {
+                        IconButton(
+                            onClick = { moreOptionsExpanded = true },
+                            modifier = Modifier
+                                .size(40.dp)
+                                .clip(CircleShape)
+                                .background(Color.Black.copy(alpha = 0.45f))
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.MoreVert,
+                                contentDescription = "More Options",
+                                tint = Color.White,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = moreOptionsExpanded,
+                            onDismissRequest = { moreOptionsExpanded = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text("Not Interested / Block Channel") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Default.Block,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    moreOptionsExpanded = false
+                                    onBlockChannel(pageShort.channelId, pageShort.channelTitle)
+                                }
+                            )
                         }
                     }
                 }

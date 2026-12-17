@@ -186,11 +186,11 @@ class FrontPorchMediaService : MediaLibraryService() {
 
     fun attachPlayer(exoPlayer: ExoPlayer, title: String, artist: String) {
         player = exoPlayer
-        mediaLibrarySession?.player = exoPlayer
-        // Swapping the session player fires onUpdateNotification, which now
-        // suppresses/cancels the Media3 copy while phone playback is active.
-        // Cancel eagerly too, in case no player event follows the swap.
-        if (PlaybackSessionHolder.nowPlaying.value != null) cancelMedia3Notification()
+        mediaLibrarySession?.let { session ->
+            if (session.player !== exoPlayer) {
+                session.player = exoPlayer
+            }
+        }
     }
 
     /**
@@ -606,6 +606,14 @@ class FrontPorchMediaService : MediaLibraryService() {
         ): ListenableFuture<MediaItemsWithStartPosition> {
             val future = SettableFuture.create<MediaItemsWithStartPosition>()
             serviceScope.launch {
+                val activePlayer = PlaybackSessionHolder.activeExoPlayer
+                if (activePlayer != null && activePlayer.playbackState != Player.STATE_IDLE && activePlayer.mediaItemCount > 0) {
+                    val items = (0 until activePlayer.mediaItemCount).map { activePlayer.getMediaItemAt(it) }
+                    val index = activePlayer.currentMediaItemIndex.coerceIn(0, items.lastIndex.coerceAtLeast(0))
+                    val pos = activePlayer.currentPosition
+                    future.set(MediaItemsWithStartPosition(items, index, pos))
+                    return@launch
+                }
                 val queue = withContext(Dispatchers.IO) {
                     runCatching {
                         val music = loadChildren("tab_music")

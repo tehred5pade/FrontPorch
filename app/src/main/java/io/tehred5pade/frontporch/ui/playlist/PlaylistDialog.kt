@@ -71,7 +71,7 @@ fun PlaylistDialog(
     entry: PlaylistEntry?,
     hazeState: HazeState? = null,
     glassStyle: HazeStyle? = null,
-    onPlayEntry: (PlaylistEntry) -> Unit,
+    onPlayEntry: (PlaylistEntry, List<PlaylistEntry>) -> Unit,
     onDismiss: () -> Unit
 ) {
     val playlists by store.playlists.collectAsState()
@@ -79,9 +79,11 @@ fun PlaylistDialog(
     var collapsedIds by remember { mutableStateOf(emptySet<String>()) }
     val scheme = MaterialTheme.colorScheme
 
-    // Tapping a video's title or thumbnail plays it and closes the dialog.
-    val play: (PlaylistEntry) -> Unit = { playlistEntry ->
-        onPlayEntry(playlistEntry)
+    // Tapping a video's title or thumbnail plays it (with its playlist as the
+    // playback queue context, so Prev/Next and end-of-track advance work) and
+    // closes the dialog.
+    val play: (PlaylistEntry, List<PlaylistEntry>) -> Unit = { playlistEntry, contextEntries ->
+        onPlayEntry(playlistEntry, contextEntries)
         onDismiss()
     }
 
@@ -213,7 +215,7 @@ fun PlaylistDialog(
                                         PlaylistEntryThumbnail(
                                             entry = playlistEntry,
                                             okHttpClient = okHttpClient,
-                                            onClick = { play(playlistEntry) },
+                                            onClick = { play(playlistEntry, playlist.entries) },
                                             modifier = Modifier
                                                 .width(84.dp)
                                                 .aspectRatio(16f / 9f)
@@ -229,7 +231,7 @@ fun PlaylistDialog(
                                             overflow = TextOverflow.Ellipsis,
                                             modifier = Modifier
                                                 .weight(1f)
-                                                .clickable { play(playlistEntry) }
+                                                .clickable { play(playlistEntry, playlist.entries) }
                                         )
 
                                         IconButton(

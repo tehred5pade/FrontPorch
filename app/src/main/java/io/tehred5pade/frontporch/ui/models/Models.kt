@@ -48,7 +48,11 @@ data class ShortItem(
      * placeholder channel; feed gates exempt them from the placeholder-creator
      * rejection only — identity is enriched lazily once playing.
      */
-    val fromReelSequence: Boolean = false
+    val fromReelSequence: Boolean = false,
+    /** Normalized/source seed query or topic that surfaced this Short. */
+    val seedTopic: String? = null,
+    /** Anchor videoId whose reel_watch_sequence chain produced this Short. */
+    val reelAnchorId: String? = null
 )
 
 data class CommentItem(

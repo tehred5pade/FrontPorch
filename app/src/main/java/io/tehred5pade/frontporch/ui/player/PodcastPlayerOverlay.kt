@@ -64,6 +64,9 @@ import io.tehred5pade.frontporch.ui.common.frostedGlass
 import io.tehred5pade.frontporch.data.local.WatchProgressRepository
 import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
+import io.tehred5pade.frontporch.player.ResolveResult
+import io.tehred5pade.frontporch.player.ResolvedPlaybackSource
+import io.tehred5pade.frontporch.player.StreamAutoResolver
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
@@ -476,59 +479,170 @@ suspend fun resolveYtmAudioStream(
     }.getOrNull()
 }
 
+private const val GOOGLEVIDEO_RANGE_WINDOW_BYTES = 16_777_216L
+
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 fun createSmartHttpDataSourceFactory(
     okHttpClient: OkHttpClient,
     userAgent: String
 ): DataSource.Factory {
-    val youtubeFactory = OkHttpDataSource.Factory(okHttpClient)
+    // googlevideo media requests minted under a player session are rejected
+    // (HTTP 403) unless they carry that session's visitor id / cookie — the
+    // same headers the video player and the downloader send. Read the cached
+    // session lazily per request (interceptor runs on OkHttp threads, after
+    // stream resolution has warmed the cache) instead of at factory build time.
+    val sessionClient = okHttpClient.newBuilder()
+        .addInterceptor { chain ->
+            val request = chain.request()
+            val host = request.url.host.lowercase(Locale.US)
+            if (host.contains("googlevideo.com")) {
+                val (visitor, cookie) = io.tehred5pade.frontporch.cachedPlayerSession()
+                val builder = request.newBuilder()
+                    .header("Connection", "close")
+                if (!visitor.isNullOrBlank()) builder.header("X-Goog-Visitor-Id", visitor)
+                if (!cookie.isNullOrBlank()) builder.header("Cookie", cookie)
+                val response = chain.proceed(builder.build())
+                response
+            } else {
+                chain.proceed(request)
+            }
+        }
+        .build()
+    val youtubeFactory = OkHttpDataSource.Factory(sessionClient)
         .setUserAgent(userAgent)
         .setDefaultRequestProperties(
             mapOf(
-                "Referer" to "https://www.youtube.com/",
-                "User-Agent" to userAgent,
-                "Origin" to "https://www.youtube.com"
+                "User-Agent" to userAgent
             )
         )
-    val genericFactory = OkHttpDataSource.Factory(okHttpClient)
+    val genericFactory = OkHttpDataSource.Factory(sessionClient)
         .setUserAgent(userAgent)
 
     return DataSource.Factory {
-        val youtubeSource = youtubeFactory.createDataSource()
-        val genericSource = genericFactory.createDataSource()
-
         object : DataSource {
-            private var activeSource: DataSource = genericSource
+            private var transferListener: TransferListener? = null
+            private var chosenFactory: DataSource.Factory? = null
+            private var firstSource: DataSource? = null
+            private var currentSource: DataSource? = null
+            private var baseSpec: DataSpec? = null
+            private var stitching = false
+            private var totalLength = C.LENGTH_UNSET.toLong()
+            private var logicalPosition = 0L
+            private var windowRemaining = 0L
+
+            private fun newSource(): DataSource =
+                checkNotNull(chosenFactory).createDataSource().also { src ->
+                    transferListener?.let { runCatching { src.addTransferListener(it) } }
+                }
+
+            private fun parseTotalLength(headers: Map<String, List<String>>, position: Long): Long {
+                val range = headers.entries.firstOrNull { it.key.equals("Content-Range", ignoreCase = true) }
+                    ?.value?.firstOrNull()
+                val fromRange = range?.substringAfterLast('/')?.toLongOrNull()
+                if (fromRange != null && fromRange > 0L) return fromRange
+                val contentLength = headers.entries.firstOrNull { it.key.equals("Content-Length", ignoreCase = true) }
+                    ?.value?.firstOrNull()?.toLongOrNull()
+                // A 200 response to a ranged request carries the whole file.
+                return if (contentLength != null && contentLength > 0L) contentLength + position else C.LENGTH_UNSET.toLong()
+            }
 
             override fun addTransferListener(transferListener: TransferListener) {
-                youtubeSource.addTransferListener(transferListener)
-                genericSource.addTransferListener(transferListener)
+                this.transferListener = transferListener
+                currentSource?.let { runCatching { it.addTransferListener(transferListener) } }
             }
 
             override fun open(dataSpec: DataSpec): Long {
                 val host = dataSpec.uri.host?.lowercase(Locale.US).orEmpty()
-                activeSource = if (host.contains("googlevideo.com") || host.contains("youtube.com") || host.contains("ytimg.com")) {
-                    youtubeSource
+                val isGoogleVideo = host.contains("googlevideo.com")
+                chosenFactory = if (isGoogleVideo || host.contains("youtube.com") || host.contains("ytimg.com")) {
+                    youtubeFactory
                 } else {
-                    genericSource
+                    genericFactory
                 }
-                return activeSource.open(dataSpec)
+                // googlevideo rejects both no-range and open-ended-range loads
+                // (HTTP 403); every progressive load must be a bounded Range.
+                // ExoPlayer treats a bounded response's EOF as end-of-stream, so
+                // stitch windows transparently behind one continuous DataSource.
+                stitching = isGoogleVideo &&
+                    dataSpec.length == C.LENGTH_UNSET.toLong() &&
+                    dataSpec.httpBody == null
+                baseSpec = dataSpec
+                logicalPosition = dataSpec.position
+                totalLength = C.LENGTH_UNSET.toLong()
+                val source = newSource()
+                firstSource = source
+                currentSource = source
+                val windowSpec = if (stitching) {
+                    dataSpec.buildUpon().setLength(GOOGLEVIDEO_RANGE_WINDOW_BYTES).build()
+                } else {
+                    dataSpec
+                }
+                val opened = source.open(windowSpec)
+                if (!stitching) return opened
+                totalLength = parseTotalLength(source.responseHeaders, dataSpec.position)
+                windowRemaining = if (totalLength != C.LENGTH_UNSET.toLong()) {
+                    minOf(GOOGLEVIDEO_RANGE_WINDOW_BYTES, (totalLength - dataSpec.position).coerceAtLeast(0L))
+                } else {
+                    GOOGLEVIDEO_RANGE_WINDOW_BYTES
+                }
+                // Report the full remaining length (not just this window) so
+                // CacheDataSource/the loader see one continuous stream.
+                return if (totalLength != C.LENGTH_UNSET.toLong()) {
+                    (totalLength - dataSpec.position).coerceAtLeast(0L)
+                } else {
+                    opened
+                }
+            }
+
+            private fun openNextWindow() {
+                runCatching { currentSource?.close() }
+                val source = newSource()
+                currentSource = source
+                val remaining = if (totalLength != C.LENGTH_UNSET.toLong()) {
+                    (totalLength - logicalPosition).coerceAtLeast(0L)
+                } else {
+                    GOOGLEVIDEO_RANGE_WINDOW_BYTES
+                }
+                val windowLen = minOf(GOOGLEVIDEO_RANGE_WINDOW_BYTES, remaining).coerceAtLeast(1L)
+                val spec = checkNotNull(baseSpec).buildUpon()
+                    .setPosition(logicalPosition)
+                    .setLength(windowLen)
+                    .build()
+                source.open(spec)
+                val parsed = parseTotalLength(source.responseHeaders, logicalPosition)
+                if (parsed != C.LENGTH_UNSET.toLong()) totalLength = parsed
+                windowRemaining = windowLen
             }
 
             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                return activeSource.read(buffer, offset, length)
+                val src = currentSource ?: return -1
+                if (!stitching) return src.read(buffer, offset, length)
+                while (true) {
+                    if (windowRemaining <= 0L) {
+                        if (totalLength != C.LENGTH_UNSET.toLong() && logicalPosition >= totalLength) return -1
+                        openNextWindow()
+                    }
+                    val n = checkNotNull(currentSource).read(buffer, offset, length)
+                    if (n == -1) {
+                        windowRemaining = 0L
+                        if (totalLength != C.LENGTH_UNSET.toLong() && logicalPosition >= totalLength) return -1
+                        continue
+                    }
+                    windowRemaining -= n
+                    logicalPosition += n
+                    return n
+                }
             }
 
-            override fun getUri(): Uri? {
-                return activeSource.uri
-            }
+            override fun getUri(): Uri? = currentSource?.uri ?: firstSource?.uri
 
-            override fun getResponseHeaders(): Map<String, List<String>> {
-                return activeSource.responseHeaders
-            }
+            override fun getResponseHeaders(): Map<String, List<String>> =
+                firstSource?.responseHeaders ?: emptyMap()
 
             override fun close() {
-                activeSource.close()
+                runCatching { currentSource?.close() }
+                currentSource = null
+                firstSource = null
             }
         }
     }
@@ -980,33 +1094,63 @@ fun PodcastPlayerOverlay(
         // Priority 3: YouTube fallbacks (no local file/mediaUrl, or a forced fresh resolution)
         if (!mediaItemSet && !videoId.isBlank()) {
             val audioLang = if (isMusicTrack) "auto" else preferredAudioLanguage
-            val fastTrack = fetchFastYtmAudioUrl(metadataClient, videoId, audioLang, musicQuality, context)
-            if (fastTrack != null) {
-                val (url, mime, userAgent) = fastTrack
-                val actualMime = if (url.contains("m3u8", ignoreCase = true) || mime == MimeTypes.APPLICATION_M3U8) MimeTypes.APPLICATION_M3U8 else mime
-                val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                    createSmartHttpDataSourceFactory(metadataClient, userAgent)
-                )
+            // NewPipe first: its URLs stream across many range windows, while
+            // the fast path's ANDROID_VR URLs 403 after the first window.
+            val audioStream = resolveYtmAudioStream(videoId, audioLang, musicQuality)
+            if (audioStream != null) {
+                val mimeType = if (audioStream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
+                    MimeTypes.AUDIO_MP4
+                } else {
+                    MimeTypes.AUDIO_WEBM
+                }
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(videoId)
-                    .setUri(url)
-                    .setMimeType(actualMime)
+                    .setUri(audioStream.content)
+                    .setMimeType(mimeType)
                     .setMediaMetadata(mediaMetadata)
                     .build()
-                exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
+                exoPlayer.setMediaItem(mediaItem)
                 mediaItemSet = true
             } else {
-                val audioStream = resolveYtmAudioStream(videoId, audioLang, musicQuality)
-                if (audioStream != null) {
-                    val mimeType = if (audioStream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
-                        MimeTypes.AUDIO_MP4
-                    } else {
-                        MimeTypes.AUDIO_WEBM
-                    }
+                val fastTrack = fetchFastYtmAudioUrl(metadataClient, videoId, audioLang, musicQuality, context)
+                if (fastTrack != null) {
+                    val (url, mime, userAgent) = fastTrack
+                    val actualMime = if (url.contains("m3u8", ignoreCase = true) || mime == MimeTypes.APPLICATION_M3U8) MimeTypes.APPLICATION_M3U8 else mime
+                    val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                        createSmartHttpDataSourceFactory(metadataClient, userAgent)
+                    )
                     val mediaItem = MediaItem.Builder()
                         .setMediaId(videoId)
-                        .setUri(audioStream.content)
-                        .setMimeType(mimeType)
+                        .setUri(url)
+                        .setMimeType(actualMime)
+                        .setMediaMetadata(mediaMetadata)
+                        .build()
+                    exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
+                    mediaItemSet = true
+                }
+            }
+        }
+
+        // Priority 3.5: StreamAutoResolver fallback for YouTube Music tracks when fast endpoints fail
+        if (!mediaItemSet && videoId.isNotBlank()) {
+            val autoResolved = runCatching {
+                StreamAutoResolver(context, metadataClient).resolve(
+                    videoId = videoId,
+                    preferredAudioLanguage = if (isMusicTrack) "auto" else preferredAudioLanguage,
+                    maxHeight = 1080,
+                    maxAudioBitrateKbps = musicQuality.maxBitrateKbps.takeIf { it < Int.MAX_VALUE } ?: 0
+                )
+            }.getOrNull()
+
+            if (autoResolved is ResolveResult.Success) {
+                val audioUrl = when (val s = autoResolved.source) {
+                    is ResolvedPlaybackSource.SingleStream -> s.url
+                    is ResolvedPlaybackSource.AdaptivePair -> s.audioUrl
+                }
+                if (audioUrl.isNotBlank()) {
+                    val mediaItem = MediaItem.Builder()
+                        .setMediaId(videoId)
+                        .setUri(audioUrl)
                         .setMediaMetadata(mediaMetadata)
                         .build()
                     exoPlayer.setMediaItem(mediaItem)
@@ -1116,8 +1260,10 @@ fun PodcastPlayerOverlay(
         val knownUrl = nextTrackUrlRef.value?.takeIf { it.isNotBlank() }
         scope.launch {
             val url = knownUrl ?: withContext(Dispatchers.IO) {
-                fetchFastYtmAudioUrl(metadataClient, nextId, "auto", musicQuality, context)?.url
-                    ?: resolveYtmAudioStream(nextId, "auto", musicQuality)?.content
+                // NewPipe first: VR-minted fast-path URLs only survive one
+                // range window, so preloading one would just burn the URL.
+                resolveYtmAudioStream(nextId, "auto", musicQuality)?.content
+                    ?: fetchFastYtmAudioUrl(metadataClient, nextId, "auto", musicQuality, context)?.url
             }
             if (url.isNullOrBlank()) return@launch
             // Superseded while resolving (track changed / target changed)?

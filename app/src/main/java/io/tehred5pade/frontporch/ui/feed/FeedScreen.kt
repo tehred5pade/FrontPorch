@@ -217,7 +217,7 @@ fun FeedScreen(
     defaultDownloadQuality: String = "BEST_AVAILABLE",
     allowHighResDownloads: Boolean = true,
     playlistStore: PlaylistStore? = null,
-    onPlayPlaylistEntry: (PlaylistEntry) -> Unit = {},
+    onPlayPlaylistEntry: (PlaylistEntry, List<PlaylistEntry>) -> Unit = { _, _ -> },
     onStartBackgroundPlay: (FeedVideoItem) -> Unit = { onVideoClick(it) },
     onStartPopupPlay: (FeedVideoItem) -> Unit = { onVideoClick(it) },
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> },

@@ -96,12 +96,16 @@ interface DownloadsDao {
         TagAffinityEntity::class,
         SeenShortEntity::class,
         AffinityScoreEntity::class,
+        ChannelWeightEntity::class,
+        SeedTopicWeightEntity::class,
+        BlockedShortChannelEntity::class,
+        SeedTopicExpansionEntity::class,
         PoolChannelEntity::class,
         ShortsSeenShortEntity::class,
         PodcastSubscriptionEntity::class,
         PodcastEpisodeEntity::class
     ],
-    version = 12,
+    version = 14,
     exportSchema = false
 )
 abstract class FrontPorchDatabase : RoomDatabase() {
@@ -337,6 +341,62 @@ abstract class FrontPorchDatabase : RoomDatabase() {
             }
         }
 
+        /** Adds implicit Shorts channel/topic weights and permanent Shorts channel blocklist. */
+        private val MIGRATION_12_13 = object : Migration(12, 13) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shorts_channel_weights` (
+                        `channelId` TEXT NOT NULL,
+                        `channelName` TEXT NOT NULL,
+                        `weight` REAL NOT NULL,
+                        `fullWatchCount` INTEGER NOT NULL,
+                        `lastUpdated` INTEGER NOT NULL,
+                        PRIMARY KEY(`channelId`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `shorts_seed_topic_weights` (
+                        `topic` TEXT NOT NULL,
+                        `weight` REAL NOT NULL,
+                        `fullWatchCount` INTEGER NOT NULL,
+                        `quickSwipeCount` INTEGER NOT NULL,
+                        `lastUpdated` INTEGER NOT NULL,
+                        PRIMARY KEY(`topic`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `blocked_short_channels` (
+                        `channelId` TEXT NOT NULL,
+                        `channelName` TEXT NOT NULL,
+                        `blockedAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`channelId`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
+        /** Adds AI expanded seed phrases cache table. */
+        private val MIGRATION_13_14 = object : Migration(13, 14) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `seed_topic_expansions` (
+                        `seedTopic` TEXT NOT NULL,
+                        `expandedPhrasesJson` TEXT NOT NULL,
+                        `createdAt` INTEGER NOT NULL,
+                        PRIMARY KEY(`seedTopic`)
+                    )
+                    """.trimIndent()
+                )
+            }
+        }
+
         fun getDatabase(context: Context): FrontPorchDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -347,7 +407,7 @@ abstract class FrontPorchDatabase : RoomDatabase() {
                 .addMigrations(
                     MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7,
                     MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10, MIGRATION_10_11,
-                    MIGRATION_11_12
+                    MIGRATION_11_12, MIGRATION_12_13, MIGRATION_13_14
                 )
                 .fallbackToDestructiveMigration()
                 .build()

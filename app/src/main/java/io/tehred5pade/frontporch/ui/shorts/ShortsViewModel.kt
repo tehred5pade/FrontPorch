@@ -405,6 +405,29 @@ class ShortsViewModel(
                     blockedShortIds.clear()
                 }
         }
+
+        // When a Gemini API key is configured, expand broad seed topics into 10 low-spam niche phrases in the background.
+        viewModelScope.launch(Dispatchers.IO) {
+            userSettings.collect { settings ->
+                val apiKey = settings.geminiApiKey.orEmpty().trim()
+                if (apiKey.isNotBlank()) {
+                    val seeds = mutableListOf<String>()
+                    for (id in settings.selectedCategoryIds) {
+                        io.tehred5pade.frontporch.data.model.ShortsCategory.fromId(id)?.seedQuery?.takeIf { it.isNotBlank() }?.let { seeds += it }
+                    }
+                    for (entry in settings.customCategories) {
+                        val parts = entry.split("::")
+                        val seed = parts.getOrNull(2)?.trim().orEmpty()
+                            .ifBlank { parts.getOrNull(1)?.trim().orEmpty() }
+                            .ifBlank { entry.trim() }
+                        if (seed.isNotBlank()) seeds += seed
+                    }
+                    seeds.distinct().take(10).forEach { topic ->
+                        recommendationEngine.triggerSeedExpansionIfMissing(okHttpClient, apiKey, topic)
+                    }
+                }
+            }
+        }
     }
 
     fun recordShortViewed(videoId: String) {
@@ -413,10 +436,105 @@ class ShortsViewModel(
         }
     }
 
-    fun recordShortWatch(short: ShortItem, completionPercent: Double, watchedMs: Long) {
+    fun recordShortWatch(
+        short: ShortItem,
+        completionPercent: Double,
+        watchedMs: Long,
+        looped: Boolean = false
+    ) {
         viewModelScope.launch {
             settingsRepository.recordShortViewed(short.id)
-            recommendationEngine.recordWatch(short, completionPercent, watchedMs)
+            val outcome = recommendationEngine.recordWatch(
+                short = short,
+                completionPercent = completionPercent,
+                watchedMs = watchedMs,
+                looped = looped
+            )
+            when (outcome) {
+                is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch -> {
+                    handleFullWatchSignal(outcome)
+                }
+                is ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway -> {
+                    handleInstantSwipeAwaySignal(outcome)
+                }
+                ShortsRecommendationEngine.WatchSignalOutcome.Neutral -> Unit
+            }
+        }
+    }
+
+    private suspend fun handleFullWatchSignal(
+        outcome: ShortsRecommendationEngine.WatchSignalOutcome.FullWatch
+    ) {
+        val settings = userSettings.value
+        val currentList = _shorts.value
+        val existingIds = currentList.mapTo(HashSet()) { it.id }
+        val promotedItems = recommendationEngine.fetchPromotedAnchorShorts(
+            existingIds = existingIds,
+            settings = settings,
+            visitorData = visitorData,
+            count = 8
+        )
+        if (promotedItems.isNotEmpty()) {
+            val admitted = admitCandidates(promotedItems, settings)
+            if (admitted.isNotEmpty()) {
+                _shorts.update { list ->
+                    val mutable = list.toMutableList()
+                    val idx = mutable.indexOfFirst { it.id == outcome.videoId }
+                    val insertPos = if (idx >= 0) (idx + 1).coerceAtMost(mutable.size) else mutable.size
+                    val existingSet = mutable.mapTo(HashSet()) { it.id }
+                    val fresh = admitted.filterNot { it.id in existingSet }
+                    mutable.addAll(insertPos, fresh)
+                    withRequestedShortPin(mutable.distinctBy { item -> item.id })
+                }
+                android.util.Log.d(
+                    "FRONTPORCH_SHORTS",
+                    "FullWatch signal: promoted anchor ${outcome.videoId} inserted ${admitted.size} sequence items"
+                )
+            }
+        }
+    }
+
+    private suspend fun handleInstantSwipeAwaySignal(
+        outcome: ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway
+    ) {
+        val badAnchorId = outcome.discardedAnchorId ?: outcome.videoId
+        // 1. Purge remaining queued items from this reel_watch_sequence chain from current list
+        _shorts.update { list ->
+            val currentIdx = list.indexOfFirst { it.id == outcome.videoId }
+            if (currentIdx < 0) return@update list
+            val head = list.take(currentIdx + 1)
+            val tail = list.drop(currentIdx + 1).filterNot { item ->
+                item.id == badAnchorId ||
+                    item.reelAnchorId == badAnchorId ||
+                    (outcome.seedTopic != null &&
+                        item.seedTopic?.trim()?.equals(outcome.seedTopic.trim(), ignoreCase = true) == true)
+            }
+            withRequestedShortPin(head + tail)
+        }
+
+        // 2. Immediately switch to a different anchor so one bad recommendation doesn't drag down swipes
+        val settings = userSettings.value
+        val currentList = _shorts.value
+        val existingIds = currentList.mapTo(HashSet()) { it.id }
+        val differentAnchorItems = recommendationEngine.fetchDifferentAnchorShorts(
+            existingIds = existingIds,
+            excludeAnchorId = badAnchorId,
+            excludeTopic = outcome.seedTopic,
+            settings = settings,
+            visitorData = visitorData,
+            count = 10
+        )
+        if (differentAnchorItems.isNotEmpty()) {
+            val admitted = admitCandidates(differentAnchorItems, settings)
+            if (admitted.isNotEmpty()) {
+                _shorts.update { current ->
+                    withRequestedShortPin((current + admitted).distinctBy { it.id })
+                }
+                android.util.Log.d(
+                    "FRONTPORCH_SHORTS",
+                    "InstantSwipeAway signal: discarded anchor $badAnchorId, switched to fresh anchor (${admitted.size} items)"
+                )
+            }
         }
     }
 
@@ -537,22 +655,36 @@ class ShortsViewModel(
     }
 
     /**
-     * User-initiated Shorts-tab block. Persisted through the settings store so it survives
-     * restarts, then the in-memory feed drops every Short from that channel.
+     * User-initiated Shorts-tab block / Not Interested. Persisted through Room permanent
+     * blocklist and settings store so it survives restarts, dropping all queued items
+     * from that creator immediately.
      */
     fun blockChannel(channelId: String, channelTitle: String) {
         viewModelScope.launch {
-            settingsRepository.blockShortChannel(channelId.trim())
-            val settings = settingsRepository.settingsFlow.first()
             val cleanId = channelId.trim()
+            if (cleanId.isBlank()) return@launch
+
+            // 1. Add channelId to permanent Room blocklist and drop from candidate pools
+            recommendationEngine.blockChannel(cleanId, channelTitle)
+
+            // 2. Update DataStore settings store
+            settingsRepository.blockShortChannel(cleanId)
+
+            val settings = settingsRepository.settingsFlow.first()
+            if (requestedShortPin?.channelId == cleanId) requestedShortPin = null
+
+            // 3. Drop all queued items from that creator immediately
             _shorts.update { list ->
                 list.filterNot { it.channelId == cleanId }
             }
-            // Re-derive the allowed set from the fresh block state so any queued Shorts from
-            // this creator disappear even if a batch was already sitting in the pager.
             _shorts.update { list ->
                 list.filter { isAllowedShort(it, settings) }
             }
+
+            android.util.Log.d(
+                "FRONTPORCH_SHORTS",
+                "blockChannel: $cleanId ($channelTitle) added to permanent Room blocklist and purged from feed"
+            )
         }
     }
 

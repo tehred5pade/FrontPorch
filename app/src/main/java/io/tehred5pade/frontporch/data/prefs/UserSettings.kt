@@ -34,7 +34,7 @@ enum class ShortRepeatCooldown(val label: String, val durationMs: Long) {
 }
 
 private val DEFAULT_ENABLED_TABS = setOf(
-    "SUBSCRIPTIONS", "TRENDING", "MUSIC", "PODCASTS", "DOWNLOADS", "SEARCH", "SHORTS"
+    "SUBSCRIPTIONS", "TRENDING", "DOWNLOADS", "SHORTS", "SEARCH", "MUSIC", "MUSIC_DOWNLOADS", "PODCASTS"
 )
 
 data class UserSettings(
@@ -77,6 +77,7 @@ data class UserSettings(
     val playerGesturesEnabled: Boolean = false,
     val speedOverlayEnabled: Boolean = false,
     val enabledTabs: Set<String> = DEFAULT_ENABLED_TABS,
+    val autoDeleteUnavailableDownloads: Boolean = true,
     val geminiApiKey: String? = null,
     val geminiApiUsageCount: Int = 0,
     val geminiApiUsageDate: String = "",
@@ -106,6 +107,8 @@ data class UserSettings(
     val dislikedSongIds: Set<String> = emptySet(),
     val wifiMusicQuality: MusicQuality = MusicQuality.HIGH,
     val mobileMusicQuality: MusicQuality = MusicQuality.NORMAL,
+    val wifiMusicDownloadQuality: MusicQuality = MusicQuality.HIGH,
+    val mobileMusicDownloadQuality: MusicQuality = MusicQuality.HIGH,
     val lastPlayedSongIds: List<String> = emptyList(),
     // Full context for the most recent music playback so Continue Listening can resume
     // from the same playlist or genre instead of showing a fixed recommendation list.
@@ -210,6 +213,7 @@ class UserSettingsRepository(private val context: Context) {
         val ALLOW_HIGH_RES_DOWNLOADS_LEGACY = booleanPreferencesKey("allow_high_res_downloads")
         val PLAYER_GESTURES_ENABLED = booleanPreferencesKey("player_gestures_enabled")
         val SPEED_OVERLAY_ENABLED = booleanPreferencesKey("speed_overlay_enabled")
+        val AUTO_DELETE_UNAVAILABLE_DOWNLOADS = booleanPreferencesKey("auto_delete_unavailable_downloads")
         val SHORT_FEEDBACK = stringSetPreferencesKey("short_feedback")
         val BLOCKED_SHORT_CHANNELS = stringSetPreferencesKey("blocked_short_channels")
         val ENABLED_TABS = stringSetPreferencesKey("enabled_tabs")
@@ -229,6 +233,8 @@ class UserSettingsRepository(private val context: Context) {
         val DISLIKED_SONG_IDS = stringSetPreferencesKey("disliked_song_ids")
         val WIFI_MUSIC_QUALITY = stringPreferencesKey("wifi_music_quality")
         val MOBILE_MUSIC_QUALITY = stringPreferencesKey("mobile_music_quality")
+        val WIFI_MUSIC_DOWNLOAD_QUALITY = stringPreferencesKey("wifi_music_download_quality")
+        val MOBILE_MUSIC_DOWNLOAD_QUALITY = stringPreferencesKey("mobile_music_download_quality")
         val LAST_PLAYED_SONG_IDS = stringSetPreferencesKey("last_played_song_ids")
         val LAST_PLAYED_SONG_TITLE = stringPreferencesKey("last_played_song_title")
         val LAST_PLAYED_SONG_ARTIST = stringPreferencesKey("last_played_song_artist")
@@ -280,7 +286,10 @@ class UserSettingsRepository(private val context: Context) {
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
             speedOverlayEnabled = prefs[PreferencesKeys.SPEED_OVERLAY_ENABLED] ?: false,
-            enabledTabs = prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS,
+            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS).let { set ->
+                if ("MUSIC_DOWNLOADS" !in set && "DOWNLOADS" in set) set + "MUSIC_DOWNLOADS" else set
+            },
+            autoDeleteUnavailableDownloads = prefs[PreferencesKeys.AUTO_DELETE_UNAVAILABLE_DOWNLOADS] ?: true,
             geminiApiKey = prefs[PreferencesKeys.GEMINI_API_KEY],
             geminiApiUsageCount = prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] ?: 0,
             geminiApiUsageDate = prefs[PreferencesKeys.GEMINI_API_USAGE_DATE] ?: "",
@@ -315,6 +324,12 @@ class UserSettingsRepository(private val context: Context) {
             mobileMusicQuality = prefs[PreferencesKeys.MOBILE_MUSIC_QUALITY]
                 ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
                 ?: MusicQuality.NORMAL,
+            wifiMusicDownloadQuality = prefs[PreferencesKeys.WIFI_MUSIC_DOWNLOAD_QUALITY]
+                ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
+                ?: MusicQuality.HIGH,
+            mobileMusicDownloadQuality = prefs[PreferencesKeys.MOBILE_MUSIC_DOWNLOAD_QUALITY]
+                ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
+                ?: MusicQuality.HIGH,
             lastPlayedSongIds = prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.toList() ?: emptyList(),
             lastPlayedSongTitle = prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE],
             lastPlayedSongArtist = prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST],
@@ -505,6 +520,12 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
+    suspend fun updateAutoDeleteUnavailableDownloads(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.AUTO_DELETE_UNAVAILABLE_DOWNLOADS] = enabled
+        }
+    }
+
     /** Persists the hide/show-played toggle so it survives an app restart. */
     suspend fun toggleHidePlayedPodcastEpisodes() {
         UserSettingsDataStore.getInstance(context).edit { prefs ->
@@ -553,6 +574,14 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updateMobileMusicQuality(quality: MusicQuality) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.MOBILE_MUSIC_QUALITY] = quality.name }
+    }
+
+    suspend fun updateWifiMusicDownloadQuality(quality: MusicQuality) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.WIFI_MUSIC_DOWNLOAD_QUALITY] = quality.name }
+    }
+
+    suspend fun updateMobileMusicDownloadQuality(quality: MusicQuality) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.MOBILE_MUSIC_DOWNLOAD_QUALITY] = quality.name }
     }
 
     /**

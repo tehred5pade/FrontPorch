@@ -59,6 +59,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowUpward
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.LibraryMusic
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Podcasts
@@ -66,6 +67,8 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material.icons.filled.Subscriptions
 import androidx.compose.material.icons.filled.Whatshot
+import io.tehred5pade.frontporch.ui.downloads.DownloadsScreen
+import io.tehred5pade.frontporch.ui.downloads.MusicDownloadsScreen
 import io.tehred5pade.frontporch.ui.trending.TrendingScreen
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -233,10 +236,11 @@ enum class PlaybackMode {
 enum class AppTab(val label: String, val icon: ImageVector) {
     SUBSCRIPTIONS("Subscriptions", Icons.Default.Subscriptions),
     TRENDING("Trending", Icons.Default.Whatshot),
-    DOWNLOADS("Downloads", Icons.Default.Download),
+    DOWNLOADS("Video Downloads", Icons.Default.Download),
     SHORTS("Shorts", Icons.Default.PlayArrow),
     SEARCH("Search", Icons.Default.Search),
     MUSIC("Music", Icons.Default.MusicNote),
+    MUSIC_DOWNLOADS("Music Downloads", Icons.Default.LibraryMusic),
     PODCASTS("Podcasts", Icons.Default.Podcasts),
     SETTINGS("Settings", Icons.Default.Settings)
 }
@@ -436,6 +440,7 @@ class MainActivity : ComponentActivity() {
             val musicIndex = tabs.indexOf(AppTab.MUSIC).coerceAtLeast(0)
             val podcastIndex = tabs.indexOf(AppTab.PODCASTS).coerceAtLeast(0)
             val downloadsIndex = tabs.indexOf(AppTab.DOWNLOADS).coerceAtLeast(0)
+            val musicDownloadsIndex = tabs.indexOf(AppTab.MUSIC_DOWNLOADS).coerceAtLeast(0)
             val searchIndex = tabs.indexOf(AppTab.SEARCH).coerceAtLeast(0)
             val shortsIndex = tabs.indexOf(AppTab.SHORTS).coerceAtLeast(0)
             val settingsIndex = tabs.indexOf(AppTab.SETTINGS).coerceAtLeast(0)
@@ -861,14 +866,17 @@ class MainActivity : ComponentActivity() {
                 if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
                     scope.launch(Dispatchers.IO) {
                         val quality = applicationContext.currentMusicQuality(userSettings)
+                        // NewPipe-minted URLs first: the fast path's ANDROID_VR
+                        // URLs only survive a single ranged request (later
+                        // windows HTTP 403), while NewPipe ones stream fully.
                         val url = cachedMediaUrl
+                            ?: resolveYtmAudioStream(videoId, "auto", quality)
                             ?: fetchFastYtmAudioUrl(
                                 app.apiHttpClient,
                                 videoId,
                                 "auto",
                                 quality
                             )?.url
-                            ?: resolveYtmAudioStream(videoId, "auto", quality)
                         if (!url.isNullOrBlank()) {
                             withContext(Dispatchers.Main) {
                                 val stillCurrent = activeVideo?.videoId == videoId
@@ -937,6 +945,7 @@ class MainActivity : ComponentActivity() {
                         title = track.title,
                         channelName = track.artist,
                         isPodcast = true,
+                        isMusicTrack = true,
                         artworkUrl = appleArtwork ?: track.thumbnailUrl,
                         mediaUrl = null
                     )
@@ -968,6 +977,7 @@ class MainActivity : ComponentActivity() {
                             title = track.title,
                             channelName = track.artist,
                             isPodcast = true,
+                            isMusicTrack = true,
                             artworkUrl = appleArtwork ?: video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
                             mediaUrl = null
                         )
@@ -1067,13 +1077,16 @@ class MainActivity : ComponentActivity() {
                 val videoId = next.videoId
                 scope.launch(Dispatchers.IO) {
                     val quality = applicationContext.currentMusicQuality(userSettings)
-                    val url = fetchFastYtmAudioUrl(
-                        app.apiHttpClient,
-                        videoId,
-                        "auto",
-                        quality
-                    )?.url
-                        ?: resolveYtmAudioStream(videoId, "auto", quality)
+                    // NewPipe first (see openMusicSong): prefetched VR URLs
+                    // die after their first range window during playback.
+                    val newPipeUrl = resolveYtmAudioStream(videoId, "auto", quality)
+                    val url = newPipeUrl
+                        ?: fetchFastYtmAudioUrl(
+                            app.apiHttpClient,
+                            videoId,
+                            "auto",
+                            quality
+                        )?.url
                     if (!url.isNullOrBlank()) {
                         withContext(Dispatchers.Main) {
                             musicQueueState.queue = musicQueueState.queue.map {
@@ -1361,6 +1374,38 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            fun playDownloadedMusicQueue(tracks: List<DownloadedVideoEntity>, startIndex: Int = 0) {
+                if (tracks.isEmpty()) return
+                val clampedIndex = startIndex.coerceIn(0, tracks.lastIndex)
+                val metas = tracks.map { track ->
+                    val artwork = track.localThumbnailPath?.let { File(it) }?.takeIf { it.exists() }?.let { Uri.fromFile(it).toString() }
+                        ?: "https://i.ytimg.com/vi/${track.videoId}/hqdefault.jpg"
+                    ActiveVideoMeta(
+                        videoId = track.videoId,
+                        title = track.title,
+                        channelName = track.channelName,
+                        localVideoPath = track.localVideoPath,
+                        isPodcast = true,
+                        isMusicTrack = true,
+                        artworkUrl = artwork
+                    )
+                }
+                musicQueueState.queue = metas
+                musicQueueState.index = clampedIndex
+                musicQueueState.isAiRadio = false
+                musicQueueState.pending = emptyList()
+                musicQueueState.pendingSkipDelta = null
+                musicQueueState.resolvingNext = false
+                musicQueueState.resolvingTrack = false
+
+                val selectedMeta = metas[clampedIndex]
+                if (activeVideo != null) stopPlayback()
+                playMusicMeta(selectedMeta)
+                isPlayerMinimized = false
+                playerCollapseProgress = 0f
+                podcastExpandTick++
+            }
+
             // Normal music queue (playlist/genre/continue listening) - no Gemini refill.
             fun playNormalMusicQueue(tracks: List<RadioTrack>, startIndex: Int = 0) {
                 if (tracks.isEmpty()) return
@@ -1570,15 +1615,34 @@ class MainActivity : ComponentActivity() {
             }
 
             fun switchQueueVideo(item: QueueVideoItem) {
-                activeVideo = ActiveVideoMeta(item.videoId, item.title, item.channelName)
+                activeVideo = ActiveVideoMeta(
+                    item.videoId,
+                    item.title,
+                    item.channelName,
+                    localVideoPath = item.localVideoPath
+                )
                 isPlayerMinimized = false
                 playerCollapseProgress = 0f
             }
 
-            fun openPlaylistEntry(entry: PlaylistEntry) {
+            fun openPlaylistEntry(entry: PlaylistEntry, contextEntries: List<PlaylistEntry> = listOf(entry)) {
+                // Carry the whole playlist into the queue so Prev/Next and
+                // end-of-track advance have somewhere to go. This used to queue
+                // only the tapped entry, so playlist playback always stopped at
+                // the end of the first song.
+                val contextItems = contextEntries.map { ctx ->
+                    QueueVideoItem(
+                        videoId = ctx.videoId,
+                        title = ctx.title,
+                        channelName = ctx.channelName,
+                        localVideoPath = ctx.localVideoPath?.takeIf { isDownloadedMediaAvailable(it) }
+                    )
+                }
+                val item = contextItems.firstOrNull { it.videoId == entry.videoId }
+                    ?: QueueVideoItem(entry.videoId, entry.title, entry.channelName)
                 if (entry.localVideoPath != null && isDownloadedMediaAvailable(entry.localVideoPath)) {
                     if (activeVideo != null) PlaybackSessionHolder.stopAndReleaseAll()
-                    queueController.clear()
+                    queueController.openVideo(item, contextItems)
                     activeVideo = ActiveVideoMeta(
                         videoId = entry.videoId,
                         title = entry.title,
@@ -1590,7 +1654,7 @@ class MainActivity : ComponentActivity() {
                     isPlayerMinimized = false
                     playerCollapseProgress = 0f
                 } else {
-                    openQueueVideo(QueueVideoItem(entry.videoId, entry.title, entry.channelName))
+                    openQueueVideo(item, contextItems)
                 }
             }
 
@@ -1955,7 +2019,7 @@ class MainActivity : ComponentActivity() {
                                                 ).name,
                                                 allowHighResDownloads = userSettings.allowHighResContent,
                                                 playlistStore = playlistStore,
-                                                onPlayPlaylistEntry = { entry -> openPlaylistEntry(entry) },
+                                                onPlayPlaylistEntry = { entry, context -> openPlaylistEntry(entry, context) },
                                                 onStartBackgroundPlay = { video ->
                                                     openQueueVideo(
                                                         QueueVideoItem(video.videoId, video.title, video.channelName),
@@ -2193,18 +2257,25 @@ class MainActivity : ComponentActivity() {
                                                 watchProgressRepository = watchProgressRepository,
                                                 okHttpClient = app.apiHttpClient,
                                                 sortNewestFirst = downloadSortNewestFirst,
+                                                autoDeleteUnavailableDownloads = userSettings.autoDeleteUnavailableDownloads,
                                                 hazeState = activeHazeState,
                                                 glassStyle = activeGlassStyle,
                                                 topContentPadding = feedTopClearance,
                                                 bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = railStartClearance,
+                                                endContentPadding = railEndClearance,
                                                 preferredAudioLanguage = userSettings.preferredAudioLanguage,
                                                 playerGesturesEnabled = userSettings.playerGesturesEnabled,
                                                 playlistStore = playlistStore,
-                                                onPlayPlaylistEntry = { entry -> openPlaylistEntry(entry) },
+                                                onPlayPlaylistEntry = { entry, context -> openPlaylistEntry(entry, context) },
                                                 onOfflinePlayingChanged = { playing ->
                                                     isOfflineVideoPlaying = playing
+                                                    if (playing && activeVideo != null) {
+                                                        stopPlayback()
+                                                    }
                                                 },
                                                 onPlayVideo = { item ->
+                                                    if (activeVideo != null) stopPlayback()
                                                     playbackMode = PlaybackMode.NORMAL
                                                     isPlayerMinimized = false
                                                     playerCollapseProgress = 0f
@@ -2214,6 +2285,25 @@ class MainActivity : ComponentActivity() {
                                                         channelName = item.channelName,
                                                         localVideoPath = item.localVideoPath
                                                     )
+                                                },
+                                                onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) }
+                                            )
+
+                                            AppTab.MUSIC_DOWNLOADS -> MusicDownloadsScreen(
+                                                reloadTick = tabReloadTicks[musicDownloadsIndex],
+                                                dao = database.downloadedVideoDao(),
+                                                downloadManager = downloadManager,
+                                                okHttpClient = app.apiHttpClient,
+                                                hazeState = activeHazeState,
+                                                glassStyle = activeGlassStyle,
+                                                topContentPadding = feedTopClearance,
+                                                bottomContentPadding = feedBottomClearance,
+                                                startContentPadding = railStartClearance,
+                                                endContentPadding = railEndClearance,
+                                                currentlyPlayingVideoId = activeVideo?.videoId ?: nowPlayingMeta?.videoId,
+                                                isPlaying = nowPlayingMeta?.isPlaying == true,
+                                                onPlayDownloadedMusic = { tracks, startIndex ->
+                                                    playDownloadedMusicQueue(tracks, startIndex)
                                                 },
                                                 onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) }
                                             )
@@ -2326,6 +2416,12 @@ class MainActivity : ComponentActivity() {
                                                 onMobileMusicQualityChanged = { quality ->
                                                     scope.launch { settingsRepository.updateMobileMusicQuality(quality) }
                                                 },
+                                                onWifiMusicDownloadQualityChanged = { quality ->
+                                                    scope.launch { settingsRepository.updateWifiMusicDownloadQuality(quality) }
+                                                },
+                                                onMobileMusicDownloadQualityChanged = { quality ->
+                                                    scope.launch { settingsRepository.updateMobileMusicDownloadQuality(quality) }
+                                                },
                                                 onWifiDownloadQualityChanged = { height, fps ->
                                                     scope.launch {
                                                         settingsRepository.updateWifiDownloadHeight(height)
@@ -2341,6 +2437,10 @@ class MainActivity : ComponentActivity() {
                                                 allowHighResContent = userSettings.allowHighResContent,
                                                 onAllowHighResContentChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateAllowHighResContent(enabled) }
+                                                },
+                                                autoDeleteUnavailableDownloads = userSettings.autoDeleteUnavailableDownloads,
+                                                onAutoDeleteUnavailableDownloadsChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updateAutoDeleteUnavailableDownloads(enabled) }
                                                 },
                                                 onPlayerGesturesChanged = { enabled ->
                                                     scope.launch { settingsRepository.updatePlayerGesturesEnabled(enabled) }
@@ -2798,18 +2898,25 @@ class MainActivity : ComponentActivity() {
                 //    FLOATING is a compact draggable window; BACKGROUND_AUDIO is invisible.
                 activeVideo?.let { video ->
                     val onPlaybackEndedForMode: () -> Unit = {
-                        val isOffline = video.localVideoPath != null
-                        stopPlayback()
-                        if (isOffline) {
-                            selectTabByAppTab(AppTab.DOWNLOADS)
-                        } else if (queueController.hasNext) {
-                            queueController.playNext()?.let { switchQueueVideo(it) }
+                        // Advance BEFORE any teardown: stopPlayback() clears the
+                        // queue controller, so checking hasNext after it always
+                        // failed and playlist/feed playback stopped at the end
+                        // of every song instead of moving to the next track.
+                        val next = if (queueController.hasNext) queueController.playNext() else null
+                        if (next != null) {
+                            switchQueueVideo(next)
+                        } else {
+                            val isOffline = video.localVideoPath != null
+                            stopPlayback()
+                            if (isOffline) {
+                                selectTabByAppTab(AppTab.DOWNLOADS)
+                            }
                         }
                     }
 
                     when (playbackMode) {
                         PlaybackMode.NORMAL -> {
-                            if (video.isPodcast) {
+                            if (video.isPodcast && !isOfflineVideoPlaying) {
                                 // Upcoming queue entry for next-track preload (its
                                 // prefetched URL when prefetchNextMusicTrack has run).
                                 val currentMusicIndex = if (musicQueueState.index in musicQueueState.queue.indices) {
@@ -2936,7 +3043,13 @@ class MainActivity : ComponentActivity() {
                                         val hasNext = (idx + 1 in musicQueueState.queue.indices) ||
                                             musicQueueState.pending.isNotEmpty() ||
                                             musicQueueState.isAiRadio
-                                        if (hasNext) skipMusicTrack(1)
+                                        // Go through the ref (always the latest
+                                        // composition's skip) rather than the
+                                        // skipMusicTrack captured when this lambda
+                                        // was composed: at end-of-track in the
+                                        // background no recomposition runs to
+                                        // refresh the captured copy.
+                                        if (hasNext) skipMusicTrackRef(1)
                                     },
                                     onStartRadio = { artist -> startArtistRadio(artist) }
                                 )

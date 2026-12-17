@@ -1,14 +1,21 @@
 package io.tehred5pade.frontporch.data.recommendation
 
+import io.tehred5pade.frontporch.data.ai.GeminiSeedExpansionService
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
 import io.tehred5pade.frontporch.data.innertube.InnerTubeShortsService
 import io.tehred5pade.frontporch.data.innertube.ShortsFeedSource
+import io.tehred5pade.frontporch.data.local.BlockedShortChannelEntity
+import io.tehred5pade.frontporch.data.local.ChannelWeightEntity
 import io.tehred5pade.frontporch.data.local.RecommendationDao
+import io.tehred5pade.frontporch.data.local.SeedTopicExpansionEntity
+import io.tehred5pade.frontporch.data.local.SeedTopicWeightEntity
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.prefs.ShortRepeatCooldown
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import io.tehred5pade.frontporch.data.search.SearchFilter
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
+import io.tehred5pade.frontporch.data.search.YouTubeSearchResult
 import io.tehred5pade.frontporch.data.model.ShortsCategory
 import io.tehred5pade.frontporch.discover.DiscoverCategory
 import io.tehred5pade.frontporch.data.util.ShortCandidate
@@ -21,11 +28,13 @@ import io.tehred5pade.frontporch.shorts.TwoHopShortsDao
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
+import okhttp3.OkHttpClient
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
 
@@ -54,9 +63,27 @@ class ShortsRecommendationEngine(
 ) {
     companion object {
         const val WATCH_COMPLETE_PERCENT = 85.0
+        const val INSTANT_SWIPE_AWAY_MS = 2_500L
 
         private const val FEEDBACK_LIKE = "LIKE"
         private const val FEEDBACK_DISLIKE = "DISLIKE"
+
+        private const val DEFAULT_WEIGHT = 1.0
+        private const val FULL_WATCH_CHANNEL_DELTA = 0.5
+        private const val REWATCH_CHANNEL_DELTA = 0.75
+        private const val MIN_CHANNEL_WEIGHT = 0.25
+        private const val MAX_CHANNEL_WEIGHT = 10.0
+
+        private const val FULL_WATCH_TOPIC_DELTA = 0.5
+        private const val REWATCH_TOPIC_DELTA = 0.75
+        private const val INSTANT_SWIPE_TOPIC_PENALTY = 0.35
+        private const val MIN_TOPIC_WEIGHT = 0.1
+        private const val MAX_TOPIC_WEIGHT = 10.0
+
+        private const val MAX_PROMOTED_ANCHORS = 10
+        private const val MAX_HIGH_WEIGHT_CHANNELS = 8
+        private const val HIGH_WEIGHT_CHANNEL_THRESHOLD = 1.5
+        private const val DOUBLE_SLOT_WEIGHT_THRESHOLD = 2.0
 
         /** Keep discovery bounded when a user follows or likes many channels. */
         private const val MAX_SUBSCRIBED_CHANNELS = 24
@@ -68,6 +95,29 @@ class ShortsRecommendationEngine(
         private const val SEEN_RETENTION_MS = 90L * 24 * 60 * 60 * 1000
         private const val MAX_MIX_ITEMS = 256
     }
+
+    sealed interface WatchSignalOutcome {
+        data object Neutral : WatchSignalOutcome
+        data class FullWatch(
+            val videoId: String,
+            val channelId: String,
+            val seedTopic: String?,
+            val looped: Boolean
+        ) : WatchSignalOutcome
+
+        data class InstantSwipeAway(
+            val videoId: String,
+            val seedTopic: String?,
+            val discardedAnchorId: String?
+        ) : WatchSignalOutcome
+    }
+
+    private data class PromotedAnchor(
+        val videoId: String,
+        val sequenceParams: String?,
+        val seedTopic: String?,
+        val channelId: String
+    )
 
     private data class ChannelCandidate(
         val id: String,
@@ -112,6 +162,38 @@ class ShortsRecommendationEngine(
     private var seedQuerySignature: String? = null
     private val chainedAnchorIds = ConcurrentHashMap.newKeySet<String>()
     private val reelContinuations = ConcurrentHashMap<String, String>()
+    private val promotedAnchors = ArrayDeque<PromotedAnchor>()
+    private val rejectedAnchorIds = ConcurrentHashMap.newKeySet<String>()
+    private var lastRejectedSeedTopic: String? = null
+    private val seedExpansionRotation = ConcurrentHashMap<String, Int>()
+
+    private fun normalizeTopicKey(topic: String): String = topic.trim().lowercase()
+
+    suspend fun triggerSeedExpansionIfMissing(
+        okHttpClient: OkHttpClient,
+        apiKey: String,
+        seedTopic: String
+    ) = withContext(Dispatchers.IO) {
+        val key = normalizeTopicKey(seedTopic)
+        if (key.isBlank() || apiKey.isBlank()) return@withContext
+        val existing = runCatching { recommendationDao.getSeedExpansion(key) }.getOrNull()
+        if (existing != null) return@withContext
+
+        val result = GeminiSeedExpansionService.expandSeedTopic(okHttpClient, apiKey, seedTopic)
+        val phrases = result.getOrNull().orEmpty()
+        if (phrases.isNotEmpty()) {
+            val jsonArray = JSONArray()
+            phrases.forEach { jsonArray.put(it) }
+            recommendationDao.upsertSeedExpansion(
+                SeedTopicExpansionEntity(
+                    seedTopic = key,
+                    expandedPhrasesJson = jsonArray.toString(),
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+            logFeed("shorts AI expanded seed '$seedTopic' into ${phrases.size} niche phrases")
+        }
+    }
 
     suspend fun fetchNextShorts(
         existingIds: Set<String>,
@@ -126,6 +208,9 @@ class ShortsRecommendationEngine(
             val seenIds = recommendationDao.getAllSeenIds().toHashSet()
             val now = System.currentTimeMillis()
             val feedback = readChannelFeedback(settings)
+            val channelWeightEntities = runCatching { recommendationDao.getAllChannelWeights() }
+                .getOrDefault(emptyList())
+            val channelWeights = channelWeightEntities.associate { it.channelId to it.weight }
 
             // Keep seen items in the pool too. They are only handed out as a last resort
             // below, but caching them avoids re-fetching every channel when the unseen
@@ -142,7 +227,7 @@ class ShortsRecommendationEngine(
 
             if (candidatePool.size < count) {
                 val known = candidatePool.mapTo(HashSet()) { it.id }
-                val gathered = gatherCandidates(settings, feedback, seenIds, visitorData)
+                val gathered = gatherCandidates(settings, feedback, seenIds, visitorData, channelWeightEntities)
                     .filterNot { it.id in existingIds || it.id in known }
                 candidatePool.addAll(gathered)
                 logFeed("shorts sources subscribed+liked+likedOneHop fetched=${gathered.size}")
@@ -165,8 +250,8 @@ class ShortsRecommendationEngine(
                 item.channelId in oneHopChannels.keys
             }
 
-            val orderedSingleHop = orderRoundRobin(singleHopUnseen, lastChannelId, likedIds)
-            val orderedDirect = orderRoundRobin(directUnseen, lastChannelId, likedIds)
+            val orderedSingleHop = orderRoundRobin(singleHopUnseen, lastChannelId, likedIds, channelWeights)
+            val orderedDirect = orderRoundRobin(directUnseen, lastChannelId, likedIds, channelWeights)
 
             val ordered = interleaveProportionally(orderedSingleHop, orderedDirect, count, ratio = 0.04).toMutableList()
 
@@ -185,8 +270,8 @@ class ShortsRecommendationEngine(
                     item.channelId in oneHopChannels.keys
                 }
 
-                val orderedSingleHopSeen = orderRoundRobin(singleHopSeen, lastChannelId, likedIds)
-                val orderedDirectSeen = orderRoundRobin(directSeen, lastChannelId, likedIds)
+                val orderedSingleHopSeen = orderRoundRobin(singleHopSeen, lastChannelId, likedIds, channelWeights)
+                val orderedDirectSeen = orderRoundRobin(directSeen, lastChannelId, likedIds, channelWeights)
 
                 val needed = count - ordered.size
                 val repeats = interleaveProportionally(orderedSingleHopSeen, orderedDirectSeen, needed, ratio = 0.04)
@@ -280,12 +365,21 @@ class ShortsRecommendationEngine(
             dislikes[channelId] = (dislikes[channelId] ?: 0) + count
         }
 
-        val blocked = HashSet(settings.blockedShortChannelIds)
-        blocked.addAll(
+        val permanentlyBlocked = runCatching { recommendationDao.getBlockedChannelIds() }
+            .getOrDefault(emptyList())
+            .map { it.trim() }
+            .filter { it.isNotBlank() }
+            .toHashSet()
+
+        val derivedBlocked = HashSet(settings.blockedShortChannelIds)
+        derivedBlocked.addAll(
             dislikes.filter { (channelId, count) -> count >= 2 && channelId !in liked }.keys
         )
-        // A Like wins over an older block, including one derived by an older build.
-        blocked.removeAll(liked)
+        // A Like wins over an older derived block, including one derived by an older build.
+        derivedBlocked.removeAll(liked)
+
+        // Permanent Room blocks ("Not Interested" / "Block Channel") always win over likes.
+        val blocked = derivedBlocked + permanentlyBlocked
 
         return ChannelFeedback(
             likedChannelIds = liked - blocked,
@@ -298,12 +392,15 @@ class ShortsRecommendationEngine(
         settings: UserSettings,
         feedback: ChannelFeedback,
         seenIds: Set<String>,
-        visitorData: String?
+        visitorData: String?,
+        channelWeightEntities: List<ChannelWeightEntity> = emptyList()
     ): List<ShortItem> {
         val subscriptions = runCatching { subscriptionDao.getAllOnce() }
 
             .getOrDefault(emptyList())
             .filter { it.channelId.isNotBlank() }
+
+        val channelWeights = channelWeightEntities.associate { it.channelId to it.weight }
 
         val manualSeeds = settings.manualSeedChannels.mapNotNull { entry ->
             val parts = entry.split("|")
@@ -321,8 +418,9 @@ class ShortsRecommendationEngine(
 
         val blocked = feedback.blockedChannelIds
         val subscribedChannels = subscriptions
-            .take(MAX_SUBSCRIBED_CHANNELS)
             .filterNot { it.channelId in blocked }
+            .sortedByDescending { channelWeights[it.channelId] ?: DEFAULT_WEIGHT }
+            .take(MAX_SUBSCRIBED_CHANNELS)
             .map { sub ->
                 ChannelCandidate(
                     id = sub.channelId,
@@ -354,6 +452,26 @@ class ShortsRecommendationEngine(
             }
         }
 
+        val highWeightChannels = ArrayList<ChannelCandidate>()
+        for (cw in channelWeightEntities
+            .asSequence()
+            .filter { it.weight >= HIGH_WEIGHT_CHANNEL_THRESHOLD && it.channelId.startsWith("UC") }
+            .sortedByDescending { it.weight }
+            .take(MAX_HIGH_WEIGHT_CHANNELS)
+        ) {
+            if (cw.channelId in directIds || cw.channelId in blocked) continue
+            val name = cw.channelName.ifBlank { cw.channelId }
+            if (isPlaceholderCreator(name)) continue
+            highWeightChannels.add(
+                ChannelCandidate(
+                    id = cw.channelId,
+                    name = name,
+                    liked = cw.channelId in feedback.likedChannelIds
+                )
+            )
+            directIds.add(cw.channelId)
+        }
+
         val likedSeeds = subscribedChannels.filter { it.liked } + likedChannels
         refreshOneHopChannels(likedSeeds, directIds, blocked)
 
@@ -378,6 +496,7 @@ class ShortsRecommendationEngine(
 
         val channels = ArrayList<ChannelCandidate>()
         channels.addAll(likedSeeds)
+        channels.addAll(highWeightChannels)
         channels.addAll(subscribedChannels.filterNot { it.liked })
         channels.addAll(likedChannels.filterNot { it in likedSeeds })
         channels.addAll(oneHopChannelList)
@@ -419,39 +538,207 @@ class ShortsRecommendationEngine(
             .toList()
     }
 
+    private fun isAnchorSpam(
+        item: ShortItem,
+        blockedChannelIds: Set<String>,
+        recentCounts: Map<String, Int>,
+        subscribedIds: Set<String>
+    ): Boolean = isLikelySpam(
+        ShortCandidate(
+            videoId = item.id,
+            title = item.title,
+            channelId = item.channelId,
+            viewCount = parseShortViewCount(item.overlayViews),
+            durationSeconds = item.durationSeconds.takeIf { it > 0 }
+        ),
+        blockedChannelIds,
+        recentCounts,
+        item.channelId.isNotBlank() && item.channelId in subscribedIds
+    )
+
+    private suspend fun weaveSequenceWithCreatorShorts(
+        sequenceItems: List<ShortItem>,
+        anchorChannelId: String,
+        anchorChannelTitle: String,
+        anchorId: String,
+        seedTopic: String?,
+        settings: UserSettings,
+        blockedChannelIds: Set<String>,
+        subscribedIds: Set<String>,
+        recentCounts: Map<String, Int>
+    ): List<ShortItem> {
+        val woven = mutableListOf<ShortItem>()
+        val channelQueue = ArrayDeque<ShortItem>()
+        val creatorIds = LinkedHashSet<String>()
+        if (anchorChannelId.startsWith("UC")) creatorIds.add(anchorChannelId)
+        sequenceItems.forEach { item ->
+            if (item.channelId.startsWith("UC")) creatorIds.add(item.channelId)
+        }
+        for (creatorId in creatorIds.take(2)) {
+            val creatorName = sequenceItems.firstOrNull { it.channelId == creatorId }?.channelTitle
+                ?: anchorChannelTitle.takeIf { anchorChannelId == creatorId }
+                ?: creatorId
+            val page = runCatching {
+                shortsService.fetchChannelShortsPage(creatorId, creatorName, null)
+            }.getOrNull()
+            page?.items
+                ?.filter {
+                    isAllowed(it, settings, blockedChannelIds) &&
+                        !isAnchorSpam(it, blockedChannelIds, recentCounts, subscribedIds)
+                }
+                ?.take(3)
+                ?.let { channelQueue.addAll(it) }
+        }
+        sequenceItems.forEachIndexed { index, item ->
+            woven += item.copy(
+                seedTopic = seedTopic ?: item.seedTopic,
+                reelAnchorId = anchorId
+            )
+            if ((index + 1) % 4 == 0 && channelQueue.isNotEmpty()) {
+                val creatorItem = channelQueue.removeFirst()
+                woven += creatorItem.copy(
+                    seedTopic = seedTopic ?: creatorItem.seedTopic,
+                    reelAnchorId = anchorId
+                )
+            }
+        }
+        while (channelQueue.isNotEmpty()) {
+            val creatorItem = channelQueue.removeFirst()
+            woven += creatorItem.copy(
+                seedTopic = seedTopic ?: creatorItem.seedTopic,
+                reelAnchorId = anchorId
+            )
+        }
+        return woven
+    }
+
+    private suspend fun fetchPromotedSequenceItems(
+        settings: UserSettings,
+        feedback: ChannelFeedback,
+        visitorData: String?,
+        subscribedIds: Set<String>,
+        excludeTopic: String? = null
+    ): List<ShortItem> {
+        val normalizedExcluded = excludeTopic?.let { normalizeTopicKey(it) }
+        val skipped = ArrayList<PromotedAnchor>()
+        val recentCounts = candidatePool
+            .filter { it.channelId.isNotBlank() }
+            .groupingBy { it.channelId }
+            .eachCount()
+
+        try {
+            while (promotedAnchors.isNotEmpty()) {
+                val promoted = promotedAnchors.removeFirst()
+                if (promoted.videoId in rejectedAnchorIds) continue
+                if (promoted.channelId.isNotBlank() && promoted.channelId in feedback.blockedChannelIds) {
+                    continue
+                }
+                if (normalizedExcluded != null &&
+                    promoted.seedTopic != null &&
+                    normalizeTopicKey(promoted.seedTopic) == normalizedExcluded
+                ) {
+                    skipped.add(promoted)
+                    continue
+                }
+
+                chainedAnchorIds.add(promoted.videoId)
+                val storedContinuation = reelContinuations.remove(promoted.videoId)
+                val (sequence, nextContinuation) = runCatching {
+                    shortsService.fetchReelSequence(
+                        seedVideoId = promoted.videoId,
+                        continuation = storedContinuation,
+                        visitorData = visitorData,
+                        preferredAudioLanguage = settings.preferredAudioLanguage,
+                        sequenceParams = if (storedContinuation == null) promoted.sequenceParams else null
+                    )
+                }.getOrDefault(emptyList<ShortItem>() to null)
+
+                if (nextContinuation != null) {
+                    reelContinuations[promoted.videoId] = nextContinuation
+                }
+
+                val sequenceItems = sequence.filter {
+                    isAllowed(
+                        it, settings, feedback.blockedChannelIds,
+                        allowPlaceholderCreator = it.fromReelSequence
+                    ) && !isAnchorSpam(it, feedback.blockedChannelIds, recentCounts, subscribedIds)
+                }
+                if (sequenceItems.isEmpty()) continue
+
+                val woven = weaveSequenceWithCreatorShorts(
+                    sequenceItems = sequenceItems,
+                    anchorChannelId = promoted.channelId,
+                    anchorChannelTitle = promoted.channelId,
+                    anchorId = promoted.videoId,
+                    seedTopic = promoted.seedTopic,
+                    settings = settings,
+                    blockedChannelIds = feedback.blockedChannelIds,
+                    subscribedIds = subscribedIds,
+                    recentCounts = recentCounts
+                )
+                logFeed(
+                    "shorts promoted anchor=${promoted.videoId} topic='${promoted.seedTopic}' " +
+                        "sequence=${sequenceItems.size} woven=${woven.size}"
+                )
+                return woven
+            }
+            return emptyList()
+        } finally {
+            for (item in skipped.asReversed()) {
+                promotedAnchors.addFirst(item)
+            }
+        }
+    }
+
     /**
      * Seed-word anchor discovery, replacing "feed raw search results" with
      * YouTube's own recommendation graph:
-     *  1. Search with ONE seed query (Shorts filter, relevance order — never
-     *     upload-date, which is where the bot spam lives).
-     *  2. Spam-filter the hits and keep the top 3–5 by engagement as anchors.
-     *  3. Chain one not-yet-chained anchor through reel_watch_sequence; its
-     *     continuation is stored so a later gather pages deeper instead of
+     *  1. If a promoted anchor exists from a full-watch/rewatch signal, chain it first.
+     *  2. Otherwise select a weighted seed query (excluding any just-rejected topic).
+     *  3. Spam-filter the hits and keep the top 3–5 by engagement as anchors.
+     *  4. Chain one not-yet-chained, non-rejected anchor through reel_watch_sequence;
+     *     its continuation is stored so a later gather pages deeper instead of
      *     re-chaining the same anchor.
-     *  4. Interleave 2–3 items from the anchor/sequence creators' own /shorts
+     *  5. Interleave 2–3 items from the anchor/sequence creators' /shorts
      *     tabs (legit creators only: real UC ids, not blocked/placeholder).
      * Falls back to the surviving anchors themselves when no sequence can be
      * chained (e.g. Invidious-sourced results carry no sequenceParams), rather
      * than starving discovery entirely.
      */
+    /**
+     * Seed-word anchor discovery:
+     *  1. If a promoted anchor exists from a full-watch/rewatch signal, chain it first.
+     *  2. Otherwise select a weighted seed query (rotating through AI expanded niche phrases when available).
+     *  3. Channel-First Seeding: search top channels for the seed query, pulling creator Shorts as anchors
+     *     before falling back to raw Shorts search.
+     *  4. Chain one anchor through reel_watch_sequence.
+     *  5. Interleave creator Shorts with sequence items.
+     */
     private suspend fun discoverAnchorSequenceItems(
         settings: UserSettings,
         feedback: ChannelFeedback,
         visitorData: String?,
-        subscribedIds: Set<String>
+        subscribedIds: Set<String>,
+        excludeTopic: String? = null,
+        usePromotedFirst: Boolean = true
     ): List<ShortItem> {
-        val query = nextSeedQuery(settings) ?: return emptyList()
-        val searchResults = runCatching {
-            shortsService.searchShortsByQuery(
-                query = query,
+        if (usePromotedFirst && promotedAnchors.isNotEmpty()) {
+            val promotedItems = fetchPromotedSequenceItems(
+                settings = settings,
+                feedback = feedback,
                 visitorData = visitorData,
-                paramsOverride = InnerTubeShortsService.SHORTS_SEARCH_PARAMS,
-                preferredAudioLanguage = settings.preferredAudioLanguage
+                subscribedIds = subscribedIds,
+                excludeTopic = excludeTopic
             )
-        }.getOrNull()?.getOrNull().orEmpty()
-        if (searchResults.isEmpty()) {
-            logFeed("shorts anchors query='$query' no results")
-            return emptyList()
+            if (promotedItems.isNotEmpty()) return promotedItems
+        }
+
+        val topicToExclude = excludeTopic ?: lastRejectedSeedTopic
+        val query = nextSeedQuery(settings, excludeTopic = topicToExclude) ?: return emptyList()
+        if (topicToExclude != null && lastRejectedSeedTopic != null &&
+            normalizeTopicKey(topicToExclude) == normalizeTopicKey(lastRejectedSeedTopic!!)
+        ) {
+            lastRejectedSeedTopic = null
         }
 
         val recentCounts = candidatePool
@@ -459,26 +746,8 @@ class ShortsRecommendationEngine(
             .groupingBy { it.channelId }
             .eachCount()
 
-        fun spam(item: ShortItem): Boolean = isLikelySpam(
-            ShortCandidate(
-                videoId = item.id,
-                title = item.title,
-                channelId = item.channelId,
-                viewCount = parseShortViewCount(item.overlayViews),
-                durationSeconds = item.durationSeconds.takeIf { it > 0 }
-            ),
-            settings.blockedShortChannelIds,
-            recentCounts,
-            item.channelId.isNotBlank() && item.channelId in subscribedIds
-        )
-
-        // Anchor-specific gate: same rules as isAllowed except the placeholder-
-        // creator rejection. WEB search lockups carry no channel identity at
-        // all, so every hit arrives as "YouTube Creator" — but anchors are only
-        // chain seeds; real identities come from the sequence/channel items,
-        // which still go through the full isAllowed gate below.
         fun anchorAllowed(item: ShortItem): Boolean {
-            if (item.id.isBlank()) return false
+            if (item.id.isBlank() || item.id in rejectedAnchorIds) return false
             if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return false
             if (item.channelId.isNotBlank() && item.channelId in feedback.blockedChannelIds) return false
             if (!isValidShort(item)) return false
@@ -494,8 +763,92 @@ class ShortsRecommendationEngine(
             return true
         }
 
+        // 1. Channel-First Seeding: search top channels for query, pulling creator Shorts as anchors
+        val repo = searchRepository
+        if (repo != null) {
+            val channelPage = runCatching {
+                repo.searchFirstPage(query, SearchFilter.CHANNELS)
+            }.getOrNull()
+            val channels = channelPage?.items?.filterIsInstance<YouTubeSearchResult.Channel>().orEmpty().take(4)
+            if (channels.isNotEmpty()) {
+                val channelAnchors = mutableListOf<ShortItem>()
+                for (ch in channels) {
+                    if (ch.id in feedback.blockedChannelIds) continue
+                    val page = runCatching {
+                        shortsService.fetchChannelShortsPage(ch.id, ch.title, null)
+                    }.getOrNull()
+                    page?.items
+                        ?.filter { anchorAllowed(it) && !isAnchorSpam(it, feedback.blockedChannelIds, recentCounts, subscribedIds) }
+                        ?.take(2)
+                        ?.let { channelAnchors.addAll(it) }
+                }
+                val anchor = channelAnchors.firstOrNull {
+                    it.id !in chainedAnchorIds && it.id !in rejectedAnchorIds &&
+                        (it.reelSequenceParams != null || reelContinuations.containsKey(it.id))
+                } ?: channelAnchors.firstOrNull { it.id !in rejectedAnchorIds }
+
+                if (anchor != null) {
+                    chainedAnchorIds.add(anchor.id)
+                    val storedContinuation = reelContinuations.remove(anchor.id)
+                    val (sequence, nextContinuation) = runCatching {
+                        shortsService.fetchReelSequence(
+                            seedVideoId = anchor.id,
+                            continuation = storedContinuation,
+                            visitorData = visitorData,
+                            preferredAudioLanguage = settings.preferredAudioLanguage,
+                            sequenceParams = if (storedContinuation == null) anchor.reelSequenceParams else null
+                        )
+                    }.getOrDefault(emptyList<ShortItem>() to null)
+                    if (nextContinuation != null) {
+                        reelContinuations[anchor.id] = nextContinuation
+                    }
+                    val sequenceItems = sequence.filter {
+                        isAllowed(
+                            it, settings, feedback.blockedChannelIds,
+                            allowPlaceholderCreator = it.fromReelSequence
+                        ) && !isAnchorSpam(it, feedback.blockedChannelIds, recentCounts, subscribedIds)
+                    }
+                    if (sequenceItems.isNotEmpty()) {
+                        val woven = weaveSequenceWithCreatorShorts(
+                            sequenceItems = sequenceItems,
+                            anchorChannelId = anchor.channelId,
+                            anchorChannelTitle = anchor.channelTitle,
+                            anchorId = anchor.id,
+                            seedTopic = query,
+                            settings = settings,
+                            blockedChannelIds = feedback.blockedChannelIds,
+                            subscribedIds = subscribedIds,
+                            recentCounts = recentCounts
+                        )
+                        logFeed(
+                            "shorts channel-first seeding query='$query' channel=${anchor.channelId} " +
+                                "anchor=${anchor.id} sequence=${sequenceItems.size}"
+                        )
+                        return woven
+                    }
+                }
+            }
+        }
+
+        // 2. Direct Shorts Search Fallback
+        val searchResults = runCatching {
+            shortsService.searchShortsByQuery(
+                query = query,
+                visitorData = visitorData,
+                paramsOverride = InnerTubeShortsService.SHORTS_SEARCH_PARAMS,
+                preferredAudioLanguage = settings.preferredAudioLanguage
+            )
+        }.getOrNull()?.getOrNull().orEmpty()
+        if (searchResults.isEmpty()) {
+            logFeed("shorts anchors query='$query' no results")
+            return emptyList()
+        }
+
         val anchors = searchResults
-            .filter { anchorAllowed(it) && !spam(it) }
+            .filter {
+                anchorAllowed(it) &&
+                    !isAnchorSpam(it, feedback.blockedChannelIds, recentCounts, subscribedIds)
+            }
             .distinctBy { it.id }
             .sortedByDescending { parseShortViewCount(it.overlayViews) ?: 0L }
             .take(5)
@@ -507,11 +860,12 @@ class ShortsRecommendationEngine(
         fun chainable(item: ShortItem): Boolean =
             item.reelSequenceParams != null || reelContinuations.containsKey(item.id)
 
-        val anchor = anchors.firstOrNull { it.id !in chainedAnchorIds && chainable(it) }
-            ?: anchors.firstOrNull { chainable(it) }
+        val anchor = anchors.firstOrNull {
+            it.id !in chainedAnchorIds && it.id !in rejectedAnchorIds && chainable(it)
+        } ?: anchors.firstOrNull { it.id !in rejectedAnchorIds && chainable(it) }
         if (anchor == null) {
             logFeed("shorts anchors query='$query' unchainable, using survivors=${anchors.size}")
-            return anchors
+            return anchors.map { it.copy(seedTopic = query) }
         }
         chainedAnchorIds.add(anchor.id)
 
@@ -533,40 +887,24 @@ class ShortsRecommendationEngine(
             isAllowed(
                 it, settings, feedback.blockedChannelIds,
                 allowPlaceholderCreator = it.fromReelSequence
-            ) && !spam(it)
+            ) && !isAnchorSpam(it, feedback.blockedChannelIds, recentCounts, subscribedIds)
         }
         if (sequenceItems.isEmpty()) {
             logFeed("shorts anchors query='$query' anchor=${anchor.id} empty sequence, using survivors")
-            return anchors
+            return anchors.map { it.copy(seedTopic = query) }
         }
 
-        // Interleave a few items from the anchor/sequence creators' /shorts tabs.
-        val woven = mutableListOf<ShortItem>()
-        val channelQueue = ArrayDeque<ShortItem>()
-        val creatorIds = LinkedHashSet<String>()
-        if (anchor.channelId.startsWith("UC")) creatorIds.add(anchor.channelId)
-        sequenceItems.forEach { item ->
-            if (item.channelId.startsWith("UC")) creatorIds.add(item.channelId)
-        }
-        for (creatorId in creatorIds.take(2)) {
-            val creatorName = sequenceItems.firstOrNull { it.channelId == creatorId }?.channelTitle
-                ?: anchor.channelTitle.takeIf { anchor.channelId == creatorId }
-                ?: creatorId
-            val page = runCatching {
-                shortsService.fetchChannelShortsPage(creatorId, creatorName, null)
-            }.getOrNull()
-            page?.items
-                ?.filter { isAllowed(it, settings, feedback.blockedChannelIds) && !spam(it) }
-                ?.take(3)
-                ?.let { channelQueue.addAll(it) }
-        }
-        sequenceItems.forEachIndexed { index, item ->
-            woven += item
-            if ((index + 1) % 4 == 0 && channelQueue.isNotEmpty()) {
-                woven += channelQueue.removeFirst()
-            }
-        }
-        woven.addAll(channelQueue)
+        val woven = weaveSequenceWithCreatorShorts(
+            sequenceItems = sequenceItems,
+            anchorChannelId = anchor.channelId,
+            anchorChannelTitle = anchor.channelTitle,
+            anchorId = anchor.id,
+            seedTopic = query,
+            settings = settings,
+            blockedChannelIds = feedback.blockedChannelIds,
+            subscribedIds = subscribedIds,
+            recentCounts = recentCounts
+        )
 
         logFeed(
             "shorts anchors query='$query' anchor=${anchor.id} sequence=${sequenceItems.size} " +
@@ -577,11 +915,14 @@ class ShortsRecommendationEngine(
 
     /**
      * Next seed query (selected categories' seedQuery + custom category seeds),
-     * consumed round-robin across gathers so each gather chains a different
-     * seed word instead of re-searching the same one. The queue rebuilds when
-     * the selected categories/custom seeds change.
+     * preserving deterministic round-robin when all weights are equal and switching to
+     * weighted selection as implicit Full Watch / Instant Swipe-Away signals diverge.
+     * Also rotates through AI expanded niche phrases when available for broad seed words.
      */
-    private fun nextSeedQuery(settings: UserSettings): String? {
+    private suspend fun nextSeedQuery(
+        settings: UserSettings,
+        excludeTopic: String? = null
+    ): String? {
         val queries = ArrayList<String>()
         for (id in settings.selectedCategoryIds) {
             ShortsCategory.fromId(id)?.seedQuery?.takeIf { it.isNotBlank() }?.let { queries += it }
@@ -611,9 +952,68 @@ class ShortsRecommendationEngine(
             seedQueryQueue.addAll(queries)
             seedQuerySignature = signature
         }
-        val query = seedQueryQueue.removeFirstOrNull() ?: return null
-        seedQueryQueue.addLast(query)
-        return query
+
+        val normalizedExcluded = excludeTopic?.let { normalizeTopicKey(it) }
+        val filteredQueries = if (normalizedExcluded != null) {
+            queries.filterNot { normalizeTopicKey(it) == normalizedExcluded }.ifEmpty { queries }
+        } else {
+            queries
+        }
+
+        val topicWeights = runCatching { recommendationDao.getAllSeedTopicWeights() }
+            .getOrDefault(emptyList())
+            .associate { normalizeTopicKey(it.topic) to it.weight }
+        val candidateWeights = filteredQueries.map { topicWeights[normalizeTopicKey(it)] ?: DEFAULT_WEIGHT }
+
+        val selectedBaseQuery = if (candidateWeights.distinct().size <= 1) {
+            if (normalizedExcluded == null || filteredQueries.size == queries.size) {
+                val query = seedQueryQueue.removeFirstOrNull() ?: return null
+                seedQueryQueue.addLast(query)
+                query
+            } else {
+                val candidate = seedQueryQueue.firstOrNull { normalizeTopicKey(it) != normalizedExcluded }
+                if (candidate != null) {
+                    seedQueryQueue.remove(candidate)
+                    seedQueryQueue.addLast(candidate)
+                    candidate
+                } else {
+                    filteredQueries.firstOrNull() ?: return null
+                }
+            }
+        } else {
+            val effectiveWeights = candidateWeights.map { w -> (w * w).coerceAtLeast(0.01) }
+            val total = effectiveWeights.sum()
+            var target = random.nextDouble() * total
+            var picked: String? = null
+            for (i in filteredQueries.indices) {
+                target -= effectiveWeights[i]
+                if (target <= 0.0) {
+                    picked = filteredQueries[i]
+                    break
+                }
+            }
+            picked ?: filteredQueries.lastOrNull() ?: return null
+        }
+
+        // If AI expanded niche phrases exist for selectedBaseQuery, rotate through them
+        val topicKey = normalizeTopicKey(selectedBaseQuery)
+        val cachedExpansion = runCatching { recommendationDao.getSeedExpansion(topicKey) }.getOrNull()
+        val phrases = if (cachedExpansion != null && cachedExpansion.expandedPhrasesJson.isNotBlank()) {
+            runCatching {
+                val arr = JSONArray(cachedExpansion.expandedPhrasesJson)
+                (0 until arr.length()).map { arr.getString(it) }.filter { it.isNotBlank() }
+            }.getOrDefault(emptyList())
+        } else emptyList()
+
+        if (phrases.isNotEmpty()) {
+            val idx = seedExpansionRotation[topicKey] ?: 0
+            val selectedPhrase = phrases[idx % phrases.size]
+            seedExpansionRotation[topicKey] = (idx + 1) % phrases.size
+            logFeed("shorts AI seed rotation for '$selectedBaseQuery': phrase='$selectedPhrase'")
+            return selectedPhrase
+        }
+
+        return selectedBaseQuery
     }
 
     private suspend fun fetchChannelItemsUntilUnseen(
@@ -911,13 +1311,15 @@ class ShortsRecommendationEngine(
     }
 
     /**
-     * Round-robin across creators so one channel cannot swallow the page. Liked channels get two
-     * slots per round, which is the "display more shorts" behavior requested for likes.
+     * Round-robin across creators so one channel cannot swallow the page. Liked channels and
+     * high-affinity channels get two slots per round, while weighted channels sort ahead within
+     * their tier.
      */
     private fun orderRoundRobin(
         items: List<ShortItem>,
         lastChannelId: String?,
-        likedChannelIds: Set<String>
+        likedChannelIds: Set<String>,
+        channelWeights: Map<String, Double> = emptyMap()
     ): List<ShortItem> {
         if (items.size < 2) return items
         val groups = LinkedHashMap<String, MutableList<ShortItem>>()
@@ -926,22 +1328,28 @@ class ShortsRecommendationEngine(
             groups.getOrPut(key) { ArrayList() }.add(item)
         }
 
-        val keys = (groups.keys.filter { it in likedChannelIds } +
-            groups.keys.filterNot { it in likedChannelIds }).toMutableList()
+        val likedKeys = groups.keys
+            .filter { it in likedChannelIds }
+            .sortedByDescending { channelWeights[it] ?: DEFAULT_WEIGHT }
+        val otherKeys = groups.keys
+            .filterNot { it in likedChannelIds }
+            .sortedByDescending { channelWeights[it] ?: DEFAULT_WEIGHT }
+        val keys = (likedKeys + otherKeys).toMutableList()
         if (lastChannelId != null && keys.contains(lastChannelId)) {
             keys.remove(lastChannelId)
             keys.add(lastChannelId)
         }
 
         val ordered = ArrayList<ShortItem>(items.size)
-        // A per-channel cursor is required: liked channels take two slots per round, and a
-        // shared round index would add the same item twice instead of advancing.
+        // A per-channel cursor is required: liked/high-weight channels take two slots per round,
+        // and a shared round index would add the same item twice instead of advancing.
         val positions = HashMap<String, Int>()
         while (ordered.size < items.size) {
             var added = false
             for (key in keys) {
                 val group = groups.getValue(key)
-                val perRound = if (key in likedChannelIds) 2 else 1
+                val weight = channelWeights[key] ?: DEFAULT_WEIGHT
+                val perRound = if (key in likedChannelIds || weight >= DOUBLE_SLOT_WEIGHT_THRESHOLD) 2 else 1
                 repeat(perRound) {
                     val position = positions[key] ?: 0
                     if (position < group.size) {
@@ -1071,16 +1479,285 @@ class ShortsRecommendationEngine(
                 resolved
             }
             if (changed) logFeed("shorts identity backfilled=$videoId channel=$channelId")
+            for (i in 0 until promotedAnchors.size) {
+                val anchor = promotedAnchors[i]
+                if (anchor.videoId == videoId && anchor.channelId.isBlank()) {
+                    promotedAnchors[i] = anchor.copy(channelId = channelId)
+                }
+            }
         }
     }
 
-    /** Views are recorded only to honor the repeat cooldown; they carry no ranking signal. */
+    private fun extractTopicFromTitle(title: String): String? {
+        if (title.isBlank()) return null
+        val hashtag = title.split(Regex("\\s+"))
+            .firstOrNull { it.startsWith("#") && it.length > 2 }
+            ?.removePrefix("#")
+            ?.lowercase()
+        return hashtag
+    }
+
+    /**
+     * Evaluates implicit watch signals and updates Room weights + anchor state:
+     *  - Full Watch / Rewatch (>= 85% watched or looped): increments channelId & seedTopic weights,
+     *    and promotes videoId to be the next anchor passed into reel_watch_sequence.
+     *  - Instant Swipe-Away (< 2.5s watched on a rendered frame): decrements seedTopic weight,
+     *    discards remaining queued items from that reel_watch_sequence chain, and marks the anchor
+     *    rejected so the feed switches to a different anchor immediately.
+     */
     suspend fun recordWatch(
         short: ShortItem,
         completionPercent: Double,
-        watchedMs: Long
-    ) = withContext(Dispatchers.IO) {
-        recordSeenInternal(short, completionPercent)
+        watchedMs: Long,
+        looped: Boolean = false,
+        renderedFrame: Boolean = true
+    ): WatchSignalOutcome = withContext(Dispatchers.IO) {
+        val now = System.currentTimeMillis()
+        val effectiveCompletion = if (looped) maxOf(completionPercent, 100.0) else completionPercent
+        recordSeenInternal(short, effectiveCompletion)
+
+        if (short.id.isBlank()) return@withContext WatchSignalOutcome.Neutral
+
+        val seedTopic = short.seedTopic?.trim()?.takeIf { it.isNotBlank() }
+            ?: extractTopicFromTitle(short.title)
+
+        if (looped || completionPercent >= WATCH_COMPLETE_PERCENT) {
+            val channelDelta = if (looped) REWATCH_CHANNEL_DELTA else FULL_WATCH_CHANNEL_DELTA
+            val topicDelta = if (looped) REWATCH_TOPIC_DELTA else FULL_WATCH_TOPIC_DELTA
+
+            if (short.channelId.isNotBlank()) {
+                val existingChannel = recommendationDao.getChannelWeight(short.channelId)
+                val newWeight = ((existingChannel?.weight ?: DEFAULT_WEIGHT) + channelDelta)
+                    .coerceIn(MIN_CHANNEL_WEIGHT, MAX_CHANNEL_WEIGHT)
+                val cleanTitle = short.channelTitle.trim().removePrefix("@")
+                val storedName = cleanTitle.takeIf { it.isNotBlank() && !isPlaceholderCreator(it) }
+                    ?: existingChannel?.channelName
+                    ?: ""
+                recommendationDao.upsertChannelWeight(
+                    ChannelWeightEntity(
+                        channelId = short.channelId,
+                        channelName = storedName,
+                        weight = newWeight,
+                        fullWatchCount = (existingChannel?.fullWatchCount ?: 0) + 1,
+                        lastUpdated = now
+                    )
+                )
+            }
+
+            if (seedTopic != null) {
+                val topicKey = normalizeTopicKey(seedTopic)
+                val existingTopic = recommendationDao.getSeedTopicWeight(topicKey)
+                val newWeight = ((existingTopic?.weight ?: DEFAULT_WEIGHT) + topicDelta)
+                    .coerceIn(MIN_TOPIC_WEIGHT, MAX_TOPIC_WEIGHT)
+                recommendationDao.upsertSeedTopicWeight(
+                    SeedTopicWeightEntity(
+                        topic = topicKey,
+                        weight = newWeight,
+                        fullWatchCount = (existingTopic?.fullWatchCount ?: 0) + 1,
+                        quickSwipeCount = existingTopic?.quickSwipeCount ?: 0,
+                        lastUpdated = now
+                    )
+                )
+            }
+
+            poolMutex.withLock {
+                promotedAnchors.removeAll { it.videoId == short.id }
+                promotedAnchors.addFirst(
+                    PromotedAnchor(
+                        videoId = short.id,
+                        sequenceParams = short.reelSequenceParams,
+                        seedTopic = seedTopic,
+                        channelId = short.channelId
+                    )
+                )
+                while (promotedAnchors.size > MAX_PROMOTED_ANCHORS) {
+                    promotedAnchors.removeLast()
+                }
+                chainedAnchorIds.remove(short.id)
+                rejectedAnchorIds.remove(short.id)
+                if (seedTopic != null && lastRejectedSeedTopic != null &&
+                    normalizeTopicKey(seedTopic) == normalizeTopicKey(lastRejectedSeedTopic!!)
+                ) {
+                    lastRejectedSeedTopic = null
+                }
+            }
+
+            logFeed(
+                "shorts signal=FULL_WATCH video=${short.id} channel=${short.channelId} " +
+                    "topic=$seedTopic looped=$looped pct=${"%.1f".format(effectiveCompletion)}"
+            )
+            return@withContext WatchSignalOutcome.FullWatch(
+                videoId = short.id,
+                channelId = short.channelId,
+                seedTopic = seedTopic,
+                looped = looped
+            )
+        }
+
+        if (renderedFrame && watchedMs in 0 until INSTANT_SWIPE_AWAY_MS) {
+            if (seedTopic != null) {
+                val topicKey = normalizeTopicKey(seedTopic)
+                val existingTopic = recommendationDao.getSeedTopicWeight(topicKey)
+                val newWeight = ((existingTopic?.weight ?: DEFAULT_WEIGHT) - INSTANT_SWIPE_TOPIC_PENALTY)
+                    .coerceAtLeast(MIN_TOPIC_WEIGHT)
+                recommendationDao.upsertSeedTopicWeight(
+                    SeedTopicWeightEntity(
+                        topic = topicKey,
+                        weight = newWeight,
+                        fullWatchCount = existingTopic?.fullWatchCount ?: 0,
+                        quickSwipeCount = (existingTopic?.quickSwipeCount ?: 0) + 1,
+                        lastUpdated = now
+                    )
+                )
+            }
+
+            val badAnchorId = short.reelAnchorId?.trim()?.takeIf { it.isNotBlank() }
+            poolMutex.withLock {
+                if (badAnchorId != null) {
+                    candidatePool.removeAll { it.reelAnchorId == badAnchorId }
+                    reelContinuations.remove(badAnchorId)
+                    rejectedAnchorIds.add(badAnchorId)
+                    promotedAnchors.removeAll { it.videoId == badAnchorId }
+                }
+                promotedAnchors.removeAll { it.videoId == short.id }
+                reelContinuations.remove(short.id)
+                rejectedAnchorIds.add(short.id)
+                if (seedTopic != null) {
+                    lastRejectedSeedTopic = normalizeTopicKey(seedTopic)
+                }
+            }
+
+            logFeed(
+                "shorts signal=INSTANT_SWIPE_AWAY video=${short.id} anchor=$badAnchorId " +
+                    "topic=$seedTopic watchedMs=$watchedMs"
+            )
+            return@withContext WatchSignalOutcome.InstantSwipeAway(
+                videoId = short.id,
+                seedTopic = seedTopic,
+                discardedAnchorId = badAnchorId
+            )
+        }
+
+        WatchSignalOutcome.Neutral
+    }
+
+    /** Permanently blocks a channel in Room and drops all queued items from that creator. */
+    suspend fun blockChannel(channelId: String, channelTitle: String) = withContext(Dispatchers.IO) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return@withContext
+        val cleanTitle = channelTitle.trim().removePrefix("@")
+            .takeIf { it.isNotBlank() && !isPlaceholderCreator(it) }
+            ?: cleanId
+
+        recommendationDao.insertBlockedChannel(
+            BlockedShortChannelEntity(
+                channelId = cleanId,
+                channelName = cleanTitle,
+                blockedAt = System.currentTimeMillis()
+            )
+        )
+        poolMutex.withLock {
+            candidatePool.removeAll { it.channelId == cleanId }
+            oneHopChannels.remove(cleanId)
+            oneHopSignature = null
+            promotedAnchors.removeAll { it.channelId == cleanId }
+            channelContinuations.remove(cleanId)
+        }
+        logFeed("shorts signal=BLOCK_CHANNEL channel=$cleanId ($cleanTitle)")
+    }
+
+    /** Removes a channel from the permanent Room blocklist so its Shorts can reappear. */
+    suspend fun unblockChannel(channelId: String) = withContext(Dispatchers.IO) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return@withContext
+        recommendationDao.deleteBlockedChannel(cleanId)
+        poolMutex.withLock {
+            exhaustedChannels.remove(cleanId)
+            oneHopSignature = null
+        }
+    }
+
+    /** Fetches reel_watch_sequence items for the most recently promoted Full-Watch anchor. */
+    suspend fun fetchPromotedAnchorShorts(
+        existingIds: Set<String>,
+        settings: UserSettings,
+        visitorData: String?,
+        count: Int = 8
+    ): List<ShortItem> = withContext(Dispatchers.IO) {
+        if (count <= 0) return@withContext emptyList()
+        poolMutex.withLock {
+            if (promotedAnchors.isEmpty()) return@withContext emptyList()
+            val feedback = readChannelFeedback(settings)
+            val subscribedIds = runCatching { subscriptionDao.getAllOnce() }
+                .getOrDefault(emptyList())
+                .mapNotNull { it.channelId.takeIf { id -> id.isNotBlank() } }
+                .toHashSet()
+            val items = fetchPromotedSequenceItems(
+                settings = settings,
+                feedback = feedback,
+                visitorData = visitorData,
+                subscribedIds = subscribedIds
+            )
+            items.asSequence()
+                .filter { it.id !in existingIds }
+                .filter {
+                    isAllowed(
+                        it, settings, feedback.blockedChannelIds,
+                        allowPlaceholderCreator = it.fromReelSequence
+                    )
+                }
+                .distinctBy { it.id }
+                .take(count)
+                .toList()
+        }
+    }
+
+    /**
+     * Immediately pivots away from a rejected anchor/topic after an Instant Swipe-Away
+     * so the next swipes follow a fresh reel_watch_sequence chain.
+     */
+    suspend fun fetchDifferentAnchorShorts(
+        existingIds: Set<String>,
+        excludeAnchorId: String?,
+        excludeTopic: String?,
+        settings: UserSettings,
+        visitorData: String?,
+        count: Int = 10
+    ): List<ShortItem> = withContext(Dispatchers.IO) {
+        if (count <= 0) return@withContext emptyList()
+        poolMutex.withLock {
+            val cleanAnchor = excludeAnchorId?.trim()?.takeIf { it.isNotBlank() }
+            if (cleanAnchor != null) {
+                candidatePool.removeAll { it.reelAnchorId == cleanAnchor }
+                reelContinuations.remove(cleanAnchor)
+                rejectedAnchorIds.add(cleanAnchor)
+                promotedAnchors.removeAll { it.videoId == cleanAnchor }
+            }
+            val feedback = readChannelFeedback(settings)
+            val subscribedIds = runCatching { subscriptionDao.getAllOnce() }
+                .getOrDefault(emptyList())
+                .mapNotNull { it.channelId.takeIf { id -> id.isNotBlank() } }
+                .toHashSet()
+            val items = discoverAnchorSequenceItems(
+                settings = settings,
+                feedback = feedback,
+                visitorData = visitorData,
+                subscribedIds = subscribedIds,
+                excludeTopic = excludeTopic,
+                usePromotedFirst = true
+            )
+            items.asSequence()
+                .filter { it.id !in existingIds }
+                .filter {
+                    isAllowed(
+                        it, settings, feedback.blockedChannelIds,
+                        allowPlaceholderCreator = it.fromReelSequence
+                    )
+                }
+                .distinctBy { it.id }
+                .take(count)
+                .toList()
+        }
     }
 
     private suspend fun recordSeenInternal(short: ShortItem, completionPercent: Double = 0.0) {
@@ -1106,6 +1783,13 @@ class ShortsRecommendationEngine(
             exhaustedChannels.clear()
             oneHopChannels.clear()
             oneHopSignature = null
+            promotedAnchors.clear()
+            rejectedAnchorIds.clear()
+            reelContinuations.clear()
+            chainedAnchorIds.clear()
+            seedQueryQueue.clear()
+            seedQuerySignature = null
+            lastRejectedSeedTopic = null
         }
     }
 }

@@ -26,6 +26,7 @@ import androidx.media3.muxer.MediaMuxerCompat
 import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
+import io.tehred5pade.frontporch.data.search.SongArtworkResolver
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.service.DownloadForegroundService
 import io.tehred5pade.frontporch.ui.downloads.DownloadQuality
@@ -1068,10 +1069,13 @@ class VideoDownloadManager(
                 cancellation,
                 resume = resume
             ) { p, speed ->
-                updateProgress(video, quality.label, 0.08f + p * 0.85f, "Audio ${(p * 100).toInt()}% · ${formatSpeed(speed)}")
+                updateProgress(video, quality.label, 0.08f + p * 0.80f, "Audio ${(p * 100).toInt()}% · ${formatSpeed(speed)}")
             }
             cancellation.ensureActive()
             validateMediaFile(rawAudioFile, audioOnly = true)
+            updateProgress(video, quality.label, 0.92f, "Downloading artwork from Apple...")
+            val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
+            cancellation.ensureActive()
             val saved = saveToChosenFolder(rawAudioFile, sanitizeFileName(displayTitle), "m4a", "audio/mp4")
             dao.upsert(
                 DownloadedVideoEntity(
@@ -1079,7 +1083,7 @@ class VideoDownloadManager(
                     title = displayTitle,
                     channelName = displayChannel,
                     localVideoPath = saved.uri,
-                    localThumbnailPath = null,
+                    localThumbnailPath = thumbFile?.absolutePath,
                     fileSizeBytes = saved.sizeBytes,
                     durationSeconds = video.durationSeconds,
                     isShort = video.isShort
@@ -1220,10 +1224,13 @@ class VideoDownloadManager(
             downloadHlsSegments(targetAudioUrl, rawAudioStream, cancellation, resume = resume) { p ->
                 updateProgress(video, quality.label, 0.05f + p * 0.85f, "Downloading audio ${(p * 100).toInt()}%")
             }
-            updateProgress(video, quality.label, 0.93f, "Finalizing M4A...")
+            updateProgress(video, quality.label, 0.90f, "Finalizing M4A...")
             remuxTracksToMp4(videoRaw = null, audioRaw = rawAudioStream, outMp4 = tempMuxed, cancellation = cancellation)
             cancellation.ensureActive()
             validateMediaFile(tempMuxed, audioOnly = true)
+            updateProgress(video, quality.label, 0.94f, "Downloading artwork from Apple...")
+            val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
+            cancellation.ensureActive()
             val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "m4a", "audio/mp4")
             dao.upsert(
                 DownloadedVideoEntity(
@@ -1231,7 +1238,7 @@ class VideoDownloadManager(
                     title = displayTitle,
                     channelName = displayChannel,
                     localVideoPath = saved.uri,
-                    localThumbnailPath = null,
+                    localThumbnailPath = thumbFile?.absolutePath,
                     fileSizeBytes = saved.sizeBytes,
                     durationSeconds = video.durationSeconds,
                     isShort = video.isShort
@@ -1281,6 +1288,42 @@ class VideoDownloadManager(
                 isShort = video.isShort
             )
         )
+    }
+
+    private suspend fun downloadAudioThumbnail(
+        video: FeedVideoItem,
+        displayTitle: String,
+        displayChannel: String
+    ): File? {
+        return runCatching {
+            var artworkUrl = SongArtworkResolver.fetchAppleMusicArtwork(
+                okHttpClient,
+                displayTitle,
+                displayChannel,
+                sizePx = 800
+            )
+            if (artworkUrl.isNullOrBlank() && video.thumbnailUrl.isNotBlank()) {
+                artworkUrl = video.thumbnailUrl
+            }
+            if (artworkUrl.isNullOrBlank()) return@runCatching null
+
+            val req = Request.Builder()
+                .url(artworkUrl)
+                .header("User-Agent", "FrontPorch/1.0 (https://github.com/)")
+                .build()
+            val dir = context.getExternalFilesDir(Environment.DIRECTORY_PICTURES) ?: context.cacheDir
+            val thumbFile = File(dir, "${video.videoId}_apple_thumb.jpg")
+            okHttpClient.newCall(req).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bytes = resp.body?.bytes()
+                    if (bytes != null && bytes.isNotEmpty()) {
+                        thumbFile.writeBytes(bytes)
+                        return@runCatching thumbFile
+                    }
+                }
+            }
+            null
+        }.getOrNull()
     }
 
     @SuppressLint("SetJavaScriptEnabled")

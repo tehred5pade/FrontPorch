@@ -14,8 +14,11 @@ import io.tehred5pade.frontporch.data.db.PodcastSubscriptionEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionDao
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.local.AffinityScoreEntity
+import io.tehred5pade.frontporch.data.local.BlockedShortChannelEntity
 import io.tehred5pade.frontporch.data.local.ChannelAffinityEntity
+import io.tehred5pade.frontporch.data.local.ChannelWeightEntity
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
+import io.tehred5pade.frontporch.data.local.SeedTopicWeightEntity
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.local.TagAffinityEntity
@@ -255,6 +258,49 @@ object FrontPorchBackupManager {
             )
         }
         algoObj.put("seen_shorts", seenArray)
+
+        val channelWeights = recommendationDao.getAllChannelWeights()
+        val cwArray = JSONArray()
+        channelWeights.forEach { cw ->
+            cwArray.put(
+                JSONObject().apply {
+                    put("channelId", cw.channelId)
+                    put("channelName", cw.channelName)
+                    put("weight", cw.weight)
+                    put("fullWatchCount", cw.fullWatchCount)
+                    put("lastUpdated", cw.lastUpdated)
+                }
+            )
+        }
+        algoObj.put("shorts_channel_weights", cwArray)
+
+        val topicWeights = recommendationDao.getAllSeedTopicWeights()
+        val twArray = JSONArray()
+        topicWeights.forEach { tw ->
+            twArray.put(
+                JSONObject().apply {
+                    put("topic", tw.topic)
+                    put("weight", tw.weight)
+                    put("fullWatchCount", tw.fullWatchCount)
+                    put("quickSwipeCount", tw.quickSwipeCount)
+                    put("lastUpdated", tw.lastUpdated)
+                }
+            )
+        }
+        algoObj.put("shorts_seed_topic_weights", twArray)
+
+        val blockedChannels = recommendationDao.getBlockedChannels()
+        val bcArray = JSONArray()
+        blockedChannels.forEach { bc ->
+            bcArray.put(
+                JSONObject().apply {
+                    put("channelId", bc.channelId)
+                    put("channelName", bc.channelName)
+                    put("blockedAt", bc.blockedAt)
+                }
+            )
+        }
+        algoObj.put("blocked_short_channels", bcArray)
 
         root.put("shorts_algorithm", algoObj)
 
@@ -554,6 +600,61 @@ object FrontPorchBackupManager {
                                 timestamp = obj.optLong("timestamp", System.currentTimeMillis()),
                                 completionPercent = obj.optDouble("completionPercent", 0.0),
                                 implicitApplied = obj.optBoolean("implicitApplied", false)
+                            )
+                        )
+                        algoCount++
+                    }
+                }
+
+                val cwArr = algoObj.optJSONArray("shorts_channel_weights")
+                if (cwArr != null) {
+                    for (i in 0 until cwArr.length()) {
+                        val obj = cwArr.optJSONObject(i) ?: continue
+                        val channelId = obj.optString("channelId")
+                        if (channelId.isBlank()) continue
+                        recommendationDao.upsertChannelWeight(
+                            ChannelWeightEntity(
+                                channelId = channelId,
+                                channelName = obj.optString("channelName"),
+                                weight = obj.optDouble("weight", 1.0),
+                                fullWatchCount = obj.optInt("fullWatchCount", 0),
+                                lastUpdated = obj.optLong("lastUpdated", System.currentTimeMillis())
+                            )
+                        )
+                        algoCount++
+                    }
+                }
+
+                val twArr = algoObj.optJSONArray("shorts_seed_topic_weights")
+                if (twArr != null) {
+                    for (i in 0 until twArr.length()) {
+                        val obj = twArr.optJSONObject(i) ?: continue
+                        val topic = obj.optString("topic")
+                        if (topic.isBlank()) continue
+                        recommendationDao.upsertSeedTopicWeight(
+                            SeedTopicWeightEntity(
+                                topic = topic,
+                                weight = obj.optDouble("weight", 1.0),
+                                fullWatchCount = obj.optInt("fullWatchCount", 0),
+                                quickSwipeCount = obj.optInt("quickSwipeCount", 0),
+                                lastUpdated = obj.optLong("lastUpdated", System.currentTimeMillis())
+                            )
+                        )
+                        algoCount++
+                    }
+                }
+
+                val bcArr = algoObj.optJSONArray("blocked_short_channels")
+                if (bcArr != null) {
+                    for (i in 0 until bcArr.length()) {
+                        val obj = bcArr.optJSONObject(i) ?: continue
+                        val channelId = obj.optString("channelId")
+                        if (channelId.isBlank()) continue
+                        recommendationDao.insertBlockedChannel(
+                            BlockedShortChannelEntity(
+                                channelId = channelId,
+                                channelName = obj.optString("channelName"),
+                                blockedAt = obj.optLong("blockedAt", System.currentTimeMillis())
                             )
                         )
                         algoCount++

@@ -8,7 +8,11 @@ import androidx.compose.runtime.setValue
 data class QueueVideoItem(
     val videoId: String,
     val title: String,
-    val channelName: String
+    val channelName: String,
+    /** Downloaded file for this entry when one is available; carried into
+     *  [io.tehred5pade.frontporch.ActiveVideoMeta] on advance so playlist
+     *  playback stays offline instead of falling back to streaming. */
+    val localVideoPath: String? = null
 )
 
 class PlaybackQueueController {

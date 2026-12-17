@@ -168,10 +168,14 @@ fun SettingsScreen(
     onMobileQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onWifiMusicQualityChanged: (MusicQuality) -> Unit = {},
     onMobileMusicQualityChanged: (MusicQuality) -> Unit = {},
+    onWifiMusicDownloadQualityChanged: (MusicQuality) -> Unit = {},
+    onMobileMusicDownloadQualityChanged: (MusicQuality) -> Unit = {},
     onWifiDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     allowHighResContent: Boolean = true,
     onAllowHighResContentChanged: (Boolean) -> Unit = {},
+    autoDeleteUnavailableDownloads: Boolean = true,
+    onAutoDeleteUnavailableDownloadsChanged: (Boolean) -> Unit = {},
     onPlayerGesturesChanged: (Boolean) -> Unit = {},
     onSpeedOverlayChanged: (Boolean) -> Unit = {},
     onPreferredAudioLanguageChanged: (String) -> Unit = {},
@@ -272,13 +276,25 @@ fun SettingsScreen(
             )
         }
 
-        // 2.5. Music Streaming Quality (audio only, separate Wi-Fi / mobile choices)
+        // 2.4. Auto-Delete Missing Video Downloads
+        item {
+            AutoDeleteDownloadsSettingsCard(
+                autoDeleteEnabled = userSettings.autoDeleteUnavailableDownloads,
+                onAutoDeleteChanged = onAutoDeleteUnavailableDownloadsChanged
+            )
+        }
+
+        // 2.5. Music Stream & Download Quality
         item {
             MusicQualityCard(
-                wifiQuality = userSettings.wifiMusicQuality,
-                mobileQuality = userSettings.mobileMusicQuality,
-                onWifiQualitySelected = onWifiMusicQualityChanged,
-                onMobileQualitySelected = onMobileMusicQualityChanged
+                wifiStreamQuality = userSettings.wifiMusicQuality,
+                mobileStreamQuality = userSettings.mobileMusicQuality,
+                wifiDownloadQuality = userSettings.wifiMusicDownloadQuality,
+                mobileDownloadQuality = userSettings.mobileMusicDownloadQuality,
+                onWifiStreamQualitySelected = onWifiMusicQualityChanged,
+                onMobileStreamQualitySelected = onMobileMusicQualityChanged,
+                onWifiDownloadQualitySelected = onWifiMusicDownloadQualityChanged,
+                onMobileDownloadQualitySelected = onMobileMusicDownloadQualityChanged
             )
         }
 
@@ -914,13 +930,19 @@ private fun MusicQualitySelector(
 
 @Composable
 fun MusicQualityCard(
-    wifiQuality: MusicQuality,
-    mobileQuality: MusicQuality,
-    onWifiQualitySelected: (MusicQuality) -> Unit,
-    onMobileQualitySelected: (MusicQuality) -> Unit
+    wifiStreamQuality: MusicQuality,
+    mobileStreamQuality: MusicQuality,
+    wifiDownloadQuality: MusicQuality,
+    mobileDownloadQuality: MusicQuality,
+    onWifiStreamQualitySelected: (MusicQuality) -> Unit,
+    onMobileStreamQualitySelected: (MusicQuality) -> Unit,
+    onWifiDownloadQualitySelected: (MusicQuality) -> Unit,
+    onMobileDownloadQualitySelected: (MusicQuality) -> Unit
 ) {
-    var wifiExpanded by remember { mutableStateOf(false) }
-    var mobileExpanded by remember { mutableStateOf(false) }
+    var wifiStreamExpanded by remember { mutableStateOf(false) }
+    var wifiDownloadExpanded by remember { mutableStateOf(false) }
+    var mobileStreamExpanded by remember { mutableStateOf(false) }
+    var mobileDownloadExpanded by remember { mutableStateOf(false) }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -932,11 +954,11 @@ fun MusicQualityCard(
             modifier = Modifier.padding(16.dp)
         ) {
             SettingsText(
-                text = "Music Streaming Quality",
+                text = "Music Stream & Download Quality",
                 style = MaterialTheme.typography.titleMedium
             )
             SettingsText(
-                text = "Audio quality for YouTube Music. Wi-Fi and mobile data can use different settings; podcasts and video are unaffected.",
+                text = "Audio quality for YouTube Music. Configure streaming and downloading preferences separately for Wi-Fi and mobile data; podcasts and video are unaffected.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -944,6 +966,7 @@ fun MusicQualityCard(
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxWidth()
             ) {
+                // Column 1: Wi-Fi
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
@@ -954,14 +977,24 @@ fun MusicQualityCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     MusicQualitySelector(
-                        title = "Audio",
-                        selected = wifiQuality,
-                        expanded = wifiExpanded,
-                        onExpand = { wifiExpanded = true },
-                        onDismiss = { wifiExpanded = false },
-                        onSelected = onWifiQualitySelected
+                        title = "Stream",
+                        selected = wifiStreamQuality,
+                        expanded = wifiStreamExpanded,
+                        onExpand = { wifiStreamExpanded = true },
+                        onDismiss = { wifiStreamExpanded = false },
+                        onSelected = onWifiStreamQualitySelected
+                    )
+                    MusicQualitySelector(
+                        title = "Download",
+                        selected = wifiDownloadQuality,
+                        expanded = wifiDownloadExpanded,
+                        onExpand = { wifiDownloadExpanded = true },
+                        onDismiss = { wifiDownloadExpanded = false },
+                        onSelected = onWifiDownloadQualitySelected
                     )
                 }
+
+                // Column 2: Mobile Data
                 Column(
                     verticalArrangement = Arrangement.spacedBy(10.dp),
                     modifier = Modifier.weight(1f)
@@ -972,12 +1005,20 @@ fun MusicQualityCard(
                         color = MaterialTheme.colorScheme.primary
                     )
                     MusicQualitySelector(
-                        title = "Audio",
-                        selected = mobileQuality,
-                        expanded = mobileExpanded,
-                        onExpand = { mobileExpanded = true },
-                        onDismiss = { mobileExpanded = false },
-                        onSelected = onMobileQualitySelected
+                        title = "Stream",
+                        selected = mobileStreamQuality,
+                        expanded = mobileStreamExpanded,
+                        onExpand = { mobileStreamExpanded = true },
+                        onDismiss = { mobileStreamExpanded = false },
+                        onSelected = onMobileStreamQualitySelected
+                    )
+                    MusicQualitySelector(
+                        title = "Download",
+                        selected = mobileDownloadQuality,
+                        expanded = mobileDownloadExpanded,
+                        onExpand = { mobileDownloadExpanded = true },
+                        onDismiss = { mobileDownloadExpanded = false },
+                        onSelected = onMobileDownloadQualitySelected
                     )
                 }
             }
@@ -2289,10 +2330,11 @@ fun TabBarSettingsCard(
             val configurableTabs = listOf(
                 AppTab.SUBSCRIPTIONS to "Subscriptions",
                 AppTab.TRENDING to "Trending",
-                AppTab.MUSIC to "Music",
-                AppTab.DOWNLOADS to "Downloads",
+                AppTab.DOWNLOADS to "Video Downloads",
                 AppTab.SHORTS to "Shorts",
                 AppTab.SEARCH to "Search",
+                AppTab.MUSIC to "Music",
+                AppTab.MUSIC_DOWNLOADS to "Music Downloads",
                 AppTab.PODCASTS to "Podcasts"
             )
 
@@ -2518,7 +2560,14 @@ private fun AudioLanguageSettingsCard(
                     InlineMenu(expanded = menuExpanded, onDismiss = { menuExpanded = false }) {
                         AudioLanguageOptions.forEach { option ->
                             DropdownMenuItem(
-                                text = { SettingsText(option.label, style = MaterialTheme.typography.bodyMedium) },
+                                text = {
+                                    SettingsText(
+                                        text = option.label,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        modifier = Modifier.padding(start = 4.dp, end = 8.dp)
+                                    )
+                                },
+                                contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                                 onClick = {
                                     onLanguageSelected(option.code)
                                     menuExpanded = false
@@ -2534,6 +2583,45 @@ private fun AudioLanguageSettingsCard(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun AutoDeleteDownloadsSettingsCard(
+    autoDeleteEnabled: Boolean,
+    onAutoDeleteChanged: (Boolean) -> Unit
+) {
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(16.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+        )
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                SettingsText(
+                    text = "Auto-Delete Missing Video Downloads",
+                    style = MaterialTheme.typography.titleMedium
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                SettingsText(
+                    text = "Automatically remove entries when downloaded video files are missing from storage, continuing seamlessly onto the next video during Play All.",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = autoDeleteEnabled,
+                onCheckedChange = onAutoDeleteChanged
+            )
         }
     }
 }
