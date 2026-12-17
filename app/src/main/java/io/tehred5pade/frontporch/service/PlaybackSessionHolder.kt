@@ -30,6 +30,9 @@ object PlaybackSessionHolder {
     })();
     """
 
+    /** Drives which controls the playback notification shows. */
+    enum class PlaybackKind { VIDEO, MUSIC, PODCAST }
+
     data class NowPlayingMeta(
         val videoId: String,
         val title: String,
@@ -38,7 +41,10 @@ object PlaybackSessionHolder {
         val positionMs: Long = 0L,
         val durationMs: Long = 0L,
         val hasPrevious: Boolean = false,
-        val hasNext: Boolean = false
+        val hasNext: Boolean = false,
+        val kind: PlaybackKind = PlaybackKind.VIDEO,
+        val isLiked: Boolean = false,
+        val isDisliked: Boolean = false
     )
 
     private val _nowPlaying = MutableStateFlow<NowPlayingMeta?>(null)
@@ -92,7 +98,8 @@ object PlaybackSessionHolder {
             channelName = channelName,
             isPlaying = true,
             hasPrevious = hasPrevious,
-            hasNext = hasNext
+            hasNext = hasNext,
+            kind = PlaybackKind.VIDEO
         )
         startForegroundService(context)
     }
@@ -102,7 +109,8 @@ object PlaybackSessionHolder {
         exoPlayer: ExoPlayer,
         videoId: String,
         title: String,
-        channelName: String
+        channelName: String,
+        kind: PlaybackKind = PlaybackKind.VIDEO
     ) {
         releaseWebViewOnly()
         if (activeExoPlayer !== exoPlayer) {
@@ -113,7 +121,8 @@ object PlaybackSessionHolder {
             videoId = videoId,
             title = title,
             channelName = channelName,
-            isPlaying = true
+            isPlaying = true,
+            kind = kind
         )
         FrontPorchMediaService.instance?.attachPlayer(exoPlayer, title, channelName)
         startForegroundService(context)
@@ -137,13 +146,30 @@ object PlaybackSessionHolder {
      * Updates the notification/lock-screen metadata in place, used when the next track starts
      * while the UI is in the background and no recomposition happens.
      */
-    fun updateNowPlaying(videoId: String, title: String, channelName: String) {
+    fun updateNowPlaying(
+        videoId: String,
+        title: String,
+        channelName: String,
+        kind: PlaybackKind,
+        isLiked: Boolean = false,
+        isDisliked: Boolean = false
+    ) {
         _nowPlaying.value = NowPlayingMeta(
             videoId = videoId,
             title = title,
             channelName = channelName,
-            isPlaying = true
+            isPlaying = true,
+            kind = kind,
+            isLiked = isLiked,
+            isDisliked = isDisliked
         )
+    }
+
+    /** Reflects the current track's like/dislike state in the notification (music). */
+    fun updateFeedbackState(isLiked: Boolean, isDisliked: Boolean) {
+        val current = _nowPlaying.value ?: return
+        if (current.isLiked == isLiked && current.isDisliked == isDisliked) return
+        _nowPlaying.value = current.copy(isLiked = isLiked, isDisliked = isDisliked)
     }
 
     fun togglePlayPause() {
@@ -243,7 +269,13 @@ object PlaybackSessionHolder {
 
     private fun startForegroundService(context: Context) {
         val intent = Intent(context.applicationContext, BackgroundPlaybackService::class.java)
-        ContextCompat.startForegroundService(context.applicationContext, intent)
+        // A rejected start (e.g. background-start restrictions on a background
+        // auto-advance) must not crash playback; the notification is best-effort.
+        runCatching {
+            ContextCompat.startForegroundService(context.applicationContext, intent)
+        }.onFailure {
+            android.util.Log.w("PlaybackSessionHolder", "Failed to start playback service", it)
+        }
     }
 
     fun playViaMediaController(context: Context, mediaItem: androidx.media3.common.MediaItem, resumeMs: Long) {

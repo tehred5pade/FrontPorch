@@ -6,6 +6,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -311,103 +312,135 @@ fun VideoPlayerControlsOverlay(
                     }
                 }
 
-                val centerButton = 58.dp
-                val sideButton = 44.dp
-                val gap = 18.dp
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
-                    verticalAlignment = Alignment.CenterVertically,
+                // Play/Pause is always dead-center: side buttons live in equal-weight
+                // sections on either side, so asymmetric rows (first/last track)
+                // don't shift it. All sizes scale down proportionally when the
+                // full row would overflow the available width.
+                BoxWithConstraints(
                     modifier = Modifier
                         .align(Alignment.Center)
                         .fillMaxWidth()
-                        .height(centerButton)
                 ) {
-                    if (hasPreviousVideo) {
+                    val sideCount = (if (hasPreviousVideo) 1 else 0) + 2 +
+                        (if (hasNextVideo) 1 else 0)
+                    val desiredWidthDp = 58f + sideCount * 44f + sideCount * 18f
+                    val scale = if (maxWidth.value < desiredWidthDp) {
+                        (maxWidth.value / desiredWidthDp).coerceAtLeast(0.55f)
+                    } else {
+                        1f
+                    }
+                    val centerButton = (58f * scale).dp
+                    val sideButton = (44f * scale).dp
+                    val gap = (18f * scale).dp
+                    val centerIcon = (34f * scale).dp.coerceAtLeast(20.dp)
+                    val skipIcon = (28f * scale).dp.coerceAtLeast(18.dp)
+                    val seekIcon = (26f * scale).dp.coerceAtLeast(18.dp)
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(gap),
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(centerButton)
+                    ) {
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(gap, Alignment.End),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            if (hasPreviousVideo) {
+                                IconButton(
+                                    onClick = onPreviousVideo,
+                                    modifier = Modifier
+                                        .size(sideButton)
+                                        .focusProperties { up = qualityFocusRequester }
+                                        .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.SkipPrevious,
+                                        contentDescription = "Previous video",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(skipIcon)
+                                    )
+                                }
+                            }
+
+                            IconButton(
+                                onClick = onReplay10,
+                                modifier = Modifier
+                                    .size(sideButton)
+                                    .focusProperties { up = qualityFocusRequester }
+                                    .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Replay10,
+                                    contentDescription = "Rewind 10 seconds",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(seekIcon)
+                                )
+                            }
+                        }
+
                         IconButton(
-                            onClick = onPreviousVideo,
+                            onClick = onTogglePlayPause,
                             modifier = Modifier
-                                .size(sideButton)
+                                .size(centerButton)
+                                .focusRequester(playPauseFocusRequester)
                                 .focusProperties { up = qualityFocusRequester }
                                 .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.SkipPrevious,
-                                contentDescription = "Previous video",
+                                imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                                contentDescription = if (isPlaying) "Pause" else "Play",
                                 tint = Color.White,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(centerIcon)
                             )
                         }
-                    }
 
-                    IconButton(
-                        onClick = onReplay10,
-                        modifier = Modifier
-                            .size(sideButton)
-                            .focusProperties { up = qualityFocusRequester }
-                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Replay10,
-                            contentDescription = "Rewind 10 seconds",
-                            tint = Color.White,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onTogglePlayPause,
-                        modifier = Modifier
-                            .size(centerButton)
-                            .focusRequester(playPauseFocusRequester)
-                            .focusProperties { up = qualityFocusRequester }
-                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
-                    ) {
-                        Icon(
-                            imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                            contentDescription = if (isPlaying) "Pause" else "Play",
-                            tint = Color.White,
-                            modifier = Modifier.size(34.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = onForward10,
-                        modifier = Modifier
-                            .size(sideButton)
-                            .then(if (!hasNextVideo) Modifier.focusRequester(lastRightButtonFocusRequester) else Modifier)
-                            .focusProperties {
-                                up = qualityFocusRequester
-                                if (!hasNextVideo) right = captionFocusRequester
-                            }
-                            .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Forward10,
-                            contentDescription = "Forward 10 seconds",
-                            tint = Color.White,
-                            modifier = Modifier.size(26.dp)
-                        )
-                    }
-
-                    if (hasNextVideo) {
-                        IconButton(
-                            onClick = onNextVideo,
-                            modifier = Modifier
-                                .size(sideButton)
-                                .focusRequester(lastRightButtonFocusRequester)
-                                .focusProperties {
-                                    up = qualityFocusRequester
-                                    right = captionFocusRequester
-                                }
-                                .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(gap, Alignment.Start),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.SkipNext,
-                                contentDescription = "Next video",
-                                tint = Color.White,
-                                modifier = Modifier.size(28.dp)
-                            )
+                            IconButton(
+                                onClick = onForward10,
+                                modifier = Modifier
+                                    .size(sideButton)
+                                    .then(if (!hasNextVideo) Modifier.focusRequester(lastRightButtonFocusRequester) else Modifier)
+                                    .focusProperties {
+                                        up = qualityFocusRequester
+                                        if (!hasNextVideo) right = captionFocusRequester
+                                    }
+                                    .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Forward10,
+                                    contentDescription = "Forward 10 seconds",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(seekIcon)
+                                )
+                            }
+
+                            if (hasNextVideo) {
+                                IconButton(
+                                    onClick = onNextVideo,
+                                    modifier = Modifier
+                                        .size(sideButton)
+                                        .focusRequester(lastRightButtonFocusRequester)
+                                        .focusProperties {
+                                            up = qualityFocusRequester
+                                            right = captionFocusRequester
+                                        }
+                                        .then(if (isTv) Modifier.tvFocusHighlight(shape = CircleShape) else Modifier)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.SkipNext,
+                                        contentDescription = "Next video",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(skipIcon)
+                                    )
+                                }
+                            }
                         }
                     }
                 }

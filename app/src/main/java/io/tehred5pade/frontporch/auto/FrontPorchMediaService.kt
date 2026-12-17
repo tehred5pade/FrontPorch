@@ -1,5 +1,6 @@
 package io.tehred5pade.frontporch.auto
 
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
@@ -15,6 +16,7 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.ResolvingDataSource
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.session.DefaultMediaNotificationProvider
 import androidx.media3.session.LibraryResult
 import androidx.media3.session.MediaLibraryService
 import androidx.media3.session.MediaLibraryService.MediaLibrarySession
@@ -112,10 +114,9 @@ class FrontPorchMediaService : MediaLibraryService() {
 
     override fun onCreate() {
         super.onCreate()
-        android.util.Log.e("FP_NOTIF", "Service onCreate() FIRED")
         setListener(object : Listener {
             override fun onForegroundServiceStartNotAllowedException() {
-                android.util.Log.e("FP_NOTIF", "BLOCKED: ForegroundServiceStartNotAllowedException")
+                Log.w(TAG, "Media3 notification could not start the service in the foreground")
             }
         })
         instance = this
@@ -146,8 +147,22 @@ class FrontPorchMediaService : MediaLibraryService() {
         mediaLibrarySession
 
     override fun onUpdateNotification(session: MediaSession, startInForegroundRequired: Boolean) {
-        android.util.Log.e("FP_NOTIF", "onUpdateNotification called! foreground=$startInForegroundRequired")
+        // Phone playback is owned by BackgroundPlaybackService, which also drives
+        // the WebView player (no Media3 player exists for it). Posting Media3's
+        // default notification as well produced a second, duplicate media
+        // notification — and the phone players' items carry no MediaMetadata, so
+        // that copy showed blank. Car-initiated playback leaves nowPlaying null
+        // and keeps the Media3 notification below.
+        if (PlaybackSessionHolder.nowPlaying.value != null) {
+            cancelMedia3Notification()
+            return
+        }
         super.onUpdateNotification(session, startInForegroundRequired)
+    }
+
+    private fun cancelMedia3Notification() {
+        getSystemService(NotificationManager::class.java)
+            ?.cancel(DefaultMediaNotificationProvider.DEFAULT_NOTIFICATION_ID)
     }
 
     override fun onDestroy() {
@@ -163,6 +178,10 @@ class FrontPorchMediaService : MediaLibraryService() {
     fun attachPlayer(exoPlayer: ExoPlayer, title: String, artist: String) {
         player = exoPlayer
         mediaLibrarySession?.player = exoPlayer
+        // Swapping the session player fires onUpdateNotification, which now
+        // suppresses/cancels the Media3 copy while phone playback is active.
+        // Cancel eagerly too, in case no player event follows the swap.
+        if (PlaybackSessionHolder.nowPlaying.value != null) cancelMedia3Notification()
     }
 
     // ------------------------------------------------------------------------------------
@@ -210,37 +229,55 @@ class FrontPorchMediaService : MediaLibraryService() {
         return uri
     }
 
+    private fun extractVideoId(text: String): String? {
+        val trimmed = text.trim()
+        if (trimmed.matches(VIDEO_ID_REGEX)) return trimmed
+        if (trimmed.contains("v=")) {
+            val candidate = trimmed.substringAfter("v=").substringBefore("&").substringBefore("?")
+            if (candidate.matches(VIDEO_ID_REGEX)) return candidate
+        }
+        if (trimmed.contains("youtu.be/")) {
+            val candidate = trimmed.substringAfter("youtu.be/").substringBefore("&").substringBefore("?")
+            if (candidate.matches(VIDEO_ID_REGEX)) return candidate
+        }
+        val regexMatch = VIDEO_ID_REGEX.find(trimmed)?.value
+        if (regexMatch != null && regexMatch.length == 11) return regexMatch
+        return null
+    }
+
     private suspend fun resolveMediaIdInternal(mediaId: String): Uri? {
-        val rawKind = mediaId.substringBefore(':', "")
-        val value = mediaId.substringAfter(':', "")
+        val cleanMediaId = mediaId.trim()
+        val rawKind = cleanMediaId.substringBefore(':', "")
+        val value = cleanMediaId.substringAfter(':', "")
 
         val kind = when (rawKind) {
-            KIND_MUSIC, KIND_SUBSCRIPTION, KIND_PODCAST, "sub" -> rawKind
+            KIND_MUSIC, KIND_SUBSCRIPTION, KIND_PODCAST, "sub", "subscription" -> rawKind
             else -> {
-                // Some controllers hand over a bare YouTube video id as the media id.
-                val bareId = mediaId.takeIf { it.matches(VIDEO_ID_REGEX) } ?: return null
-                return resolveVideoAudio(bareId)
+                val bareId = extractVideoId(cleanMediaId)
+                if (bareId != null) return resolveVideoAudio(bareId) else null
             }
         }
         if (value.isBlank()) return null
 
         if (kind == KIND_PODCAST) {
-            return resolvePodcastAudio(value)
+            val podcastUri = resolvePodcastAudio(value)
+            if (podcastUri != null) return podcastUri
+            val videoId = extractVideoId(value)
+            if (videoId != null) return resolveVideoAudio(videoId)
+            return null
         }
 
-        val videoId = if (value.matches(VIDEO_ID_REGEX)) {
-            value
-        } else if (kind == KIND_MUSIC) {
-            // Older saved tracks stored a search query instead of a video id.
-            runCatching {
-                searchRepository.searchFirstPage(value).items
-                    .filterIsInstance<YouTubeSearchResult.Video>()
-                    .firstOrNull()
-                    ?.id
-            }.getOrNull()
-        } else {
-            value
-        } ?: return null
+        val videoId = extractVideoId(value)
+            ?: if (kind == KIND_MUSIC) {
+                runCatching {
+                    val page = searchRepository.searchFirstPage(value)
+                    val items = page.items
+                    items.filterIsInstance<YouTubeSearchResult.Video>().firstOrNull()?.id
+                        ?: items.filterIsInstance<YouTubeSearchResult.Short>().firstOrNull()?.id
+                }.getOrNull()
+            } else {
+                null
+            } ?: return null
 
         return resolveVideoAudio(videoId)
     }
@@ -321,36 +358,7 @@ class FrontPorchMediaService : MediaLibraryService() {
     // Media item helpers
     // ------------------------------------------------------------------------------------
 
-    /**
-     * Subscription items are videos, not songs. A MediaBrowser session has no surface to render
-     * video, so resolving them here is what produced audio-only playback. Hand the video to the
-     * Car App video screen instead.
-     */
-    private fun routeVideoToCar(item: MediaItem): Boolean {
-        val kind = item.mediaId.substringBefore(':', "")
-        if (kind == KIND_PODCAST) return false
-        val rawValue = item.mediaId.substringAfter(':', item.mediaId)
-        val videoId = rawValue.takeIf { it.matches(VIDEO_ID_REGEX) } ?: return false
-        val extras = item.mediaMetadata.extras
-        val localPath = extras?.getString(EXTRA_LOCAL_PATH)
-        val mediaUrl = extras?.getString(EXTRA_MEDIA_URL)
-        val description = item.mediaMetadata.description?.toString()
-        FrontPorchCarAppService.requestVideoPlayback(
-            applicationContext,
-            CarVideoInfo(
-                videoId = videoId,
-                title = item.mediaMetadata.title?.toString().orEmpty().ifBlank { videoId },
-                channelName = item.mediaMetadata.artist?.toString().orEmpty(),
-                startAtMs = 0L,
-                isPodcast = false,
-                localVideoPath = localPath,
-                mediaUrl = mediaUrl,
-                description = description
-            )
-        )
-        player?.stop()
-        return true
-    }
+
 
     private fun placeholderUri(mediaId: String): Uri = Uri.Builder()
         .scheme(RESOLVE_SCHEME)
@@ -522,14 +530,6 @@ class FrontPorchMediaService : MediaLibraryService() {
         ): ListenableFuture<MediaItemsWithStartPosition> {
             val future = SettableFuture.create<MediaItemsWithStartPosition>()
             serviceScope.launch {
-                // When a YouTube video is tapped on Android Auto, hand it to the head-unit
-                // video surface and play nothing in the media player.
-                val target = mediaItems.getOrNull(startIndex) ?: mediaItems.firstOrNull()
-                if (target != null && routeVideoToCar(target)) {
-                    prefs.edit().remove(KEY_LAST_MEDIA_ID).apply()
-                    future.set(MediaItemsWithStartPosition(emptyList(), C.INDEX_UNSET, C.TIME_UNSET))
-                    return@launch
-                }
                 val resolved = withContext(Dispatchers.IO) {
                     runCatching { buildPlaybackQueue(mediaItems, startIndex, startPositionMs) }
                         .getOrElse { error ->
@@ -904,9 +904,12 @@ class FrontPorchMediaService : MediaLibraryService() {
                 )
                 .build()
 
-        private fun buildMusicItem(track: RadioTrack): MediaItem =
-            MediaItem.Builder()
-                .setMediaId("$KIND_MUSIC:${track.videoId ?: track.searchQuery}")
+        private fun buildMusicItem(track: RadioTrack): MediaItem {
+            val videoId = track.videoId?.takeIf { it.isNotBlank() }
+                ?: track.resolvedVideoId.takeIf { it.isNotBlank() }
+            val mediaIdValue = videoId ?: track.searchQuery.ifBlank { track.title }
+            return MediaItem.Builder()
+                .setMediaId("$KIND_MUSIC:$mediaIdValue")
                 .setMediaMetadata(
                     MediaMetadata.Builder()
                         .setTitle(track.title)
@@ -925,6 +928,7 @@ class FrontPorchMediaService : MediaLibraryService() {
                         .build()
                 )
                 .build()
+        }
 
         private fun buildPodcastItem(episode: PodcastEpisodeEntity): MediaItem =
             MediaItem.Builder()

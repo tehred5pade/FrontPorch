@@ -245,6 +245,41 @@ class MainActivity : ComponentActivity() {
     private lateinit var settingsRepository: UserSettingsRepository
     private val pendingYouTubeLink = mutableStateOf<YouTubeLink?>(null)
 
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            val isCarActive = io.tehred5pade.frontporch.auto.FrontPorchCarAppService.hasActiveSession() ||
+                (getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR ||
+                io.tehred5pade.frontporch.auto.FrontPorchMediaService.instance != null
+            if (isCarActive) {
+                // Consume phone physical volume button down events when Android Auto is active.
+                // The vehicle's volume controls handle the volume.
+                return true
+            }
+        }
+        return super.onKeyDown(keyCode, event)
+    }
+
+    override fun onKeyUp(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_UP ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_DOWN ||
+            keyCode == android.view.KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            val isCarActive = io.tehred5pade.frontporch.auto.FrontPorchCarAppService.hasActiveSession() ||
+                (getSystemService(Context.UI_MODE_SERVICE) as? android.app.UiModeManager)?.currentModeType == android.content.res.Configuration.UI_MODE_TYPE_CAR ||
+                io.tehred5pade.frontporch.auto.FrontPorchMediaService.instance != null
+            if (isCarActive) {
+                // Consume phone physical volume button up events when Android Auto is active.
+                return true
+            }
+        }
+        return super.onKeyUp(keyCode, event)
+    }
+
     private fun consumeYouTubeLink(intent: Intent?): YouTubeLink? {
         val link = YouTubeLinkParser.parse(intent?.data?.toString())
         // Clear the URI so a configuration change or activity restart does not replay it.
@@ -382,18 +417,6 @@ class MainActivity : ComponentActivity() {
             // updates if the device type changes during app usage
             val isTvByConfig = remember(applicationContext) {
                 applicationContext.isTvDevice()
-            }
-
-            // Android Auto projects this Activity onto the head unit. The classic bottom/right
-            // rail is hard to reach there, so car sessions get a docked top tab bar instead.
-            var isAndroidAuto by remember { mutableStateOf(false) }
-            DisposableEffect(Unit) {
-                val connection = CarConnection(applicationContext)
-                val observer = Observer<Int> { type ->
-                    isAndroidAuto = type == CarConnection.CONNECTION_TYPE_PROJECTION
-                }
-                connection.type.observeForever(observer)
-                onDispose { connection.type.removeObserver(observer) }
             }
 
             val tabs = remember(userSettings.enabledTabs, isTvByConfig) {
@@ -745,7 +768,8 @@ class MainActivity : ComponentActivity() {
                             isPodcast = video.isPodcast,
                             localVideoPath = video.localVideoPath,
                             mediaUrl = video.mediaUrl,
-                            description = video.description
+                            description = video.description,
+                            isCarInitiated = false
                         )
                     }
                 )
@@ -866,9 +890,29 @@ class MainActivity : ComponentActivity() {
                                         PlaybackSessionHolder.updateNowPlaying(
                                             videoId = videoId,
                                             title = title,
-                                            channelName = artist
+                                            channelName = artist,
+                                            kind = PlaybackSessionHolder.PlaybackKind.MUSIC,
+                                            isLiked = SongFeedback.isLiked(
+                                                userSettings.likedSongIds,
+                                                title,
+                                                artist,
+                                                videoId
+                                            ),
+                                            isDisliked = SongFeedback.isDisliked(
+                                                effectiveDislikedSongKeys(),
+                                                title,
+                                                artist,
+                                                videoId
+                                            )
                                         )
                                     }
+                                }
+                            }
+                        } else {
+                            // If stream resolution failed in background, auto-skip to next playable track
+                            withContext(Dispatchers.Main) {
+                                if (activeVideo?.videoId == videoId) {
+                                    skipMusicTrackRef(1)
                                 }
                             }
                         }
@@ -877,9 +921,13 @@ class MainActivity : ComponentActivity() {
             }
 
             suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
-                // Most local catalog entries carry their video id only in the thumbnail URL.
-                // Use resolvedVideoId so the seed (and any suggested track with a known id) can
-                // start without a network search; AI-generated tracks fall through to search.
+                // Fetch high-resolution 800x800 album cover artwork from Apple Music
+                val appleArtwork = io.tehred5pade.frontporch.data.search.SongArtworkResolver.fetchAppleMusicArtwork(
+                    okHttpClient = app.apiHttpClient,
+                    title = track.title,
+                    artist = track.artist
+                )
+
                 val knownId = track.resolvedVideoId.takeIf { it.isNotBlank() }
                 if (knownId != null) {
                     return ActiveVideoMeta(
@@ -887,7 +935,7 @@ class MainActivity : ComponentActivity() {
                         title = track.title,
                         channelName = track.artist,
                         isPodcast = true,
-                        artworkUrl = track.thumbnailUrl,
+                        artworkUrl = appleArtwork ?: track.thumbnailUrl,
                         mediaUrl = null
                     )
                 }
@@ -918,7 +966,7 @@ class MainActivity : ComponentActivity() {
                             title = track.title,
                             channelName = track.artist,
                             isPodcast = true,
-                            artworkUrl = video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
+                            artworkUrl = appleArtwork ?: video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
                             mediaUrl = null
                         )
                     }
@@ -1038,17 +1086,16 @@ class MainActivity : ComponentActivity() {
             }
             prefetchNextMusicTrackRef = { prefetchNextMusicTrack() }
 
-            // Ensure the next track is resolved into the queue (from pending suggestions) and prefetched.
+            // Ensure the next track is resolved into the queue (from pending tracks/suggestions) and prefetched.
             fun ensureNextTrackReady() {
-                if (!musicQueueState.isAiRadio) return
                 val currentIndex = when {
                     musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
                     else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: 0
                 }
                 val hasNextResolved = currentIndex + 1 in musicQueueState.queue.indices
 
-                // Refill Gemini suggestions in background when pending is getting low.
-                if (!musicQueueState.resolvingNext && musicQueueState.pending.size <= 2) {
+                // Refill Gemini suggestions in background when pending is getting low for AI radio.
+                if (musicQueueState.isAiRadio && !musicQueueState.resolvingNext && musicQueueState.pending.size <= 2) {
                     musicQueueState.resolvingNext = true
                     scope.launch(Dispatchers.IO) {
                         try {
@@ -1056,11 +1103,12 @@ class MainActivity : ComponentActivity() {
                         } finally {
                             withContext(Dispatchers.Main) {
                                 musicQueueState.resolvingNext = false
-                                ensureNextTrackReady() // may resolve a pending track now that we have suggestions
                                 val pending = musicQueueState.pendingSkipDelta
-                                if (pending != null && !musicQueueState.resolvingTrack) {
+                                if (pending != null) {
                                     musicQueueState.pendingSkipDelta = null
                                     skipMusicTrackRef(pending)
+                                } else {
+                                    ensureNextTrackReady()
                                 }
                             }
                         }
@@ -1072,7 +1120,7 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
-                // Resolve exactly one pending suggestion into the queue so Next is instant.
+                // Resolve exactly one pending track into the queue so Next is instant.
                 if (musicQueueState.resolvingTrack || musicQueueState.pending.isEmpty()) return
                 musicQueueState.resolvingTrack = true
                 scope.launch(Dispatchers.IO) {
@@ -1102,7 +1150,6 @@ class MainActivity : ComponentActivity() {
             }
 
             fun maybePrefetchAiRadio() {
-                if (!musicQueueState.isAiRadio) return
                 ensureNextTrackReady()
             }
             maybePrefetchAiRadioRef = { maybePrefetchAiRadio() }
@@ -1649,6 +1696,39 @@ class MainActivity : ComponentActivity() {
                     if (PlaybackSessionHolder.onDislikeCurrent === dislikeCurrent) {
                         PlaybackSessionHolder.onDislikeCurrent = null
                     }
+                }
+            }
+
+            // Keep the notification's like/dislike buttons in sync with the current
+            // track's feedback state (music). Background auto-advance while the
+            // activity is stopped cannot recompose, so the state can lag until the
+            // UI returns — the toggles themselves always act on the live track.
+            LaunchedEffect(
+                activeVideo?.videoId,
+                userSettings.likedSongIds,
+                userSettings.dislikedSongIds,
+                sessionDislikedSongKeys
+            ) {
+                val current = activeVideo ?: PlaybackSessionHolder.nowPlaying.value?.let { meta ->
+                    ActiveVideoMeta(videoId = meta.videoId, title = meta.title, channelName = meta.channelName)
+                }
+                if (current == null) {
+                    PlaybackSessionHolder.updateFeedbackState(isLiked = false, isDisliked = false)
+                } else {
+                    PlaybackSessionHolder.updateFeedbackState(
+                        isLiked = SongFeedback.isLiked(
+                            userSettings.likedSongIds,
+                            current.title,
+                            current.channelName,
+                            current.videoId
+                        ),
+                        isDisliked = SongFeedback.isDisliked(
+                            effectiveDislikedSongKeys(),
+                            current.title,
+                            current.channelName,
+                            current.videoId
+                        )
+                    )
                 }
             }
 
@@ -2486,8 +2566,8 @@ class MainActivity : ComponentActivity() {
                             .shadow(
                                 elevation = 6.dp,
                                 shape = barShape,
-                                ambientColor = Color.Black.copy(alpha = 0.25f),
-                                spotColor = Color.Black.copy(alpha = 0.25f)
+                                ambientColor = Color.Black,
+                                spotColor = Color.Black
                             )
                             .clip(barShape)
                             .hazeEffect(state = hazeState, style = sharedGlassStyle)
@@ -2561,97 +2641,9 @@ class MainActivity : ComponentActivity() {
                 // Search now lives in its own centered tab, Channels is opened from
                 // Settings, and Downloads has its own sort control. No top pill is needed.
 
-                // 3. Frosted tab bar. Android Auto gets a docked top bar; a playing video
-                // replaces it with a close button overlaid on the player.
+                // 3. Frosted tab bar. Phone tab bar remains at the bottom (or side in landscape).
                 if (!isWatchRoute) {
-                    if (isAndroidAuto) {
-                        val isVideoPlaying =
-                            ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) &&
-                                !isPlayerMinimized
-                        if (isVideoPlaying) {
-                            IconButton(
-                                onClick = { stopPlayback() },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .zIndex(8f)
-                                    .padding(top = 8.dp, end = 12.dp)
-                                    .background(
-                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-                                        CircleShape
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Close,
-                                    contentDescription = "Close video",
-                                    tint = scheme.onSurface
-                                )
-                            }
-                        } else {
-                            // Search lives in its own top-right button on Android Auto so it
-                            // never collides with the speed overlay at the lower right.
-                            val autoTabs = tabs.filter { it != AppTab.SEARCH }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopCenter)
-                                    .fillMaxWidth()
-                                    .zIndex(3f)
-                                    .frostedGlass(
-                                        hazeState = if (isTvByConfig) null else hazeState,
-                                        glassStyle = if (isTvByConfig) null else sharedGlassStyle,
-                                        shape = androidx.compose.ui.graphics.RectangleShape,
-                                        elevation = 10.dp
-                                    )
-                            ) {
-                                NavigationBar(
-                                    containerColor = Color.Transparent,
-                                    contentColor = scheme.onSurface,
-                                    tonalElevation = 0.dp,
-                                    windowInsets = androidx.compose.foundation.layout.WindowInsets(0, 0, 0, 0),
-                                    modifier = Modifier
-                                        .height(56.dp)
-                                        .padding(end = 56.dp)
-                                ) {
-                                    autoTabs.forEach { tab ->
-                                        val pageIndex = tabs.indexOf(tab)
-                                        val isSelected = pagerState.currentPage == pageIndex
-                                        NavigationBarItem(
-                                            selected = isSelected,
-                                            onClick = { selectTab(pageIndex, fromTabBar = true) },
-                                            icon = {
-                                                Icon(
-                                                    imageVector = tab.icon,
-                                                    contentDescription = tab.label
-                                                )
-                                            },
-                                            alwaysShowLabel = false,
-                                            colors = NavigationBarItemDefaults.colors(
-                                                selectedIconColor = scheme.primary,
-                                                indicatorColor = scheme.primaryContainer,
-                                                unselectedIconColor = scheme.onSurface
-                                            )
-                                        )
-                                    }
-                                }
-                            }
-                            IconButton(
-                                onClick = { selectTabByAppTab(AppTab.SEARCH) },
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .zIndex(4f)
-                                    .padding(top = 8.dp, end = 12.dp)
-                                    .background(
-                                        MaterialTheme.colorScheme.surface.copy(alpha = 0.8f),
-                                        CircleShape
-                                    )
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.Search,
-                                    contentDescription = "Search",
-                                    tint = scheme.onSurface
-                                )
-                            }
-                        }
-                    } else if (isLandscape) {
+                    if (isLandscape) {
                         val hideTabBar = ((activeVideo != null && !activeVideo!!.isPodcast) || hasOfflineFullscreenPlayer) && !isPlayerMinimized
                         val tabBarAlpha = if (hideTabBar) 0f else 1f
                         val tabBarAlignment = if (isTvByConfig) Alignment.CenterStart else Alignment.CenterEnd
@@ -2898,14 +2890,10 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onPreviousTrack = { skipMusicTrack(-1) },
                                     onNextTrack = { skipMusicTrack(1) },
-                                    hasPreviousTrack = musicQueueState.queue.any { it.videoId == video.videoId } &&
-                                        musicQueueState.index > 0,
-                                    hasNextTrack = musicQueueState.queue.any { it.videoId == video.videoId } &&
-                                        (
-                                            (musicQueueState.index + 1) in musicQueueState.queue.indices ||
-                                                musicQueueState.pending.isNotEmpty() ||
-                                                musicQueueState.isAiRadio
-                                            ),
+                                    hasPreviousTrack = musicQueueState.index > 0,
+                                    hasNextTrack = (musicQueueState.index + 1) in musicQueueState.queue.indices ||
+                                        musicQueueState.pending.isNotEmpty() ||
+                                        musicQueueState.isAiRadio,
                                     onPlaybackEnded = {
                                         val idx = when {
                                             musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index

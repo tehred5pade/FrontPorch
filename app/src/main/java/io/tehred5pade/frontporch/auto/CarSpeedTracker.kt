@@ -8,6 +8,7 @@ import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
 import android.os.Looper
+import android.util.Log
 import androidx.car.app.CarContext
 import androidx.car.app.hardware.CarHardwareManager
 import androidx.car.app.hardware.common.CarValue
@@ -72,6 +73,10 @@ class CarSpeedTracker(private val context: Context) {
                         onSpeedUpdated()
                     }
                 }
+            }.onFailure { error ->
+                // No car sensor on this host (common for phone-projection hosts
+                // without vehicle data) — GPS fallback below still applies.
+                Log.w("CarSpeedTracker", "Car speed sensor unavailable", error)
             }
         }
 
@@ -94,6 +99,8 @@ class CarSpeedTracker(private val context: Context) {
                     locationListener,
                     Looper.getMainLooper()
                 )
+            }.onFailure { error ->
+                Log.w("CarSpeedTracker", "GPS location updates unavailable", error)
             }
         }
     }

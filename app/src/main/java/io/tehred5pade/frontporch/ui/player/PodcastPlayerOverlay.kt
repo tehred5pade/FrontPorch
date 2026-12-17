@@ -25,6 +25,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
@@ -113,6 +114,105 @@ data class YtmAudioResult(
     val userAgent: String
 )
 
+/**
+ * One Innertube player attempt for music audio: POSTs [payload] with [userAgent]
+ * (plus optional visitor/cookie session headers) and picks the best audio
+ * adaptiveFormat for the language/quality preferences. Returns null when the
+ * client answers LOGIN_REQUIRED / bot-gated or carries no plain audio URL --
+ * ciphered-only responses have no usable `url` and are skipped by the parser.
+ */
+private fun queryMusicAudioClient(
+    okHttpClient: OkHttpClient,
+    videoId: String,
+    userAgent: String,
+    payload: String,
+    preferredAudioLanguage: String,
+    musicQuality: MusicQuality,
+    visitorData: String? = null,
+    cookieHeader: String? = null
+): YtmAudioResult? = runCatching {
+    val request = Request.Builder()
+        .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .header("User-Agent", userAgent)
+        .header("Content-Type", "application/json")
+        .apply {
+            if (!visitorData.isNullOrBlank()) header("X-Goog-Visitor-Id", visitorData)
+            if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
+        }
+        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+        .build()
+
+    okHttpClient.newCall(request).execute().use { response ->
+        if (!response.isSuccessful) return@use null
+        val json = JSONObject(response.body?.string().orEmpty())
+        val formats = json.optJSONObject("streamingData")
+            ?.optJSONArray("adaptiveFormats") ?: return@use null
+
+        data class Candidate(val url: String, val mime: String, val bitrate: Int, val score: Int)
+
+        val candidates = mutableListOf<Candidate>()
+        for (i in 0 until formats.length()) {
+            val item = formats.optJSONObject(i) ?: continue
+            val mimeType = item.optString("mimeType")
+            val url = item.optString("url")
+            val bitrate = item.optInt("bitrate", 0)
+            if (!mimeType.startsWith("audio/") || url.isBlank()) continue
+            val audioTrack = item.optJSONObject("audioTrack")
+            val score = AudioLanguageMatcher.score(
+                preferred = preferredAudioLanguage,
+                trackId = audioTrack?.optString("id"),
+                trackName = audioTrack?.optString("displayName"),
+                locale = null,
+                isOriginalType = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false),
+                isDefault = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false)
+            )
+            candidates += Candidate(
+                url = url,
+                mime = if (mimeType.contains("webm")) MimeTypes.AUDIO_WEBM else MimeTypes.AUDIO_MP4,
+                bitrate = bitrate,
+                score = score
+            )
+        }
+
+        val bestScore = candidates.maxOfOrNull { it.score } ?: return@use null
+        val best = selectMusicQualityCandidate(
+            candidates = candidates.filter { it.score == bestScore },
+            quality = musicQuality,
+            bitrate = { it.bitrate }
+        ) ?: return@use null
+        YtmAudioResult(best.url, best.mime, userAgent)
+    }
+}.getOrNull()
+
+private fun musicPlayerPayload(
+    videoId: String,
+    hl: String,
+    clientName: String,
+    clientVersion: String,
+    clientFieldsJson: String,
+    visitorData: String? = null
+): String {
+    val visitorField = if (!visitorData.isNullOrBlank()) """"visitorData":"$visitorData",""" else ""
+    val fields = if (clientFieldsJson.isNotBlank()) "$clientFieldsJson," else ""
+    return """
+        {
+          "context": {
+            "client": {
+              $visitorField
+              $fields
+              "clientName": "$clientName",
+              "clientVersion": "$clientVersion",
+              "hl": "$hl",
+              "gl": "US"
+            }
+          },
+          "videoId": "$videoId",
+          "contentCheckOk": true,
+          "racyCheckOk": true
+        }
+    """.trimIndent()
+}
+
 suspend fun fetchFastYtmAudioUrl(
     okHttpClient: OkHttpClient,
     videoId: String,
@@ -120,82 +220,138 @@ suspend fun fetchFastYtmAudioUrl(
     musicQuality: MusicQuality = MusicQuality.HIGH,
     context: android.content.Context? = null
 ): YtmAudioResult? = withContext(Dispatchers.IO) {
-    val primaryResult = runCatching {
-        val ytmUa = "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip"
-        val payload = """
-            {
-              "context": {
-                "client": {
-                  "clientName": "ANDROID_MUSIC",
-                  "clientVersion": "7.29.52",
-                  "androidSdkVersion": 34,
-                  "hl": "en",
-                  "gl": "US"
-                }
-              },
-              "videoId": "$videoId"
-            }
-        """.trimIndent()
+    val hl = if (preferredAudioLanguage.isNotBlank() &&
+        !preferredAudioLanguage.equals("auto", ignoreCase = true)
+    ) preferredAudioLanguage.lowercase() else "en"
 
-        val request = Request.Builder()
-            .url("https://music.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .header("User-Agent", ytmUa)
-            .header("Content-Type", "application/json")
-            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+    // Client versions come from ResilientStreamResolver so the yt-dlp auto-patch
+    // (which scrapes fresh versions after a total failure) applies here too.
+    val resilient = io.tehred5pade.frontporch.extractor.ResilientStreamResolver(okHttpClient, context)
 
-        okHttpClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@use null
-            val json = JSONObject(response.body?.string().orEmpty())
-            val formats = json.optJSONObject("streamingData")
-                ?.optJSONArray("adaptiveFormats") ?: return@use null
+    // 1) Plain ANDROID client, no visitorData. The old ANDROID_MUSIC primary
+    //    (7.29.52) now answers LOGIN_REQUIRED ("Please sign in") for every video,
+    //    while a bare ANDROID player request still returns plain audio URLs.
+    val androidVersion = resilient.androidClientVersion
+    val androidUa = "com.google.android.youtube/$androidVersion (Linux; U; Android 11) gzip"
+    queryMusicAudioClient(
+        okHttpClient = okHttpClient,
+        videoId = videoId,
+        userAgent = androidUa,
+        payload = musicPlayerPayload(
+            videoId = videoId,
+            hl = hl,
+            clientName = "ANDROID",
+            clientVersion = androidVersion,
+            clientFieldsJson = """"androidSdkVersion":30,"osName":"Android","osVersion":"11""""
+        ),
+        preferredAudioLanguage = preferredAudioLanguage,
+        musicQuality = musicQuality
+    )?.let { return@withContext it }
 
-            data class Candidate(val url: String, val mime: String, val bitrate: Int, val score: Int)
-
-            val candidates = mutableListOf<Candidate>()
-            for (i in 0 until formats.length()) {
-                val item = formats.optJSONObject(i) ?: continue
-                val mimeType = item.optString("mimeType")
-                val url = item.optString("url")
-                val bitrate = item.optInt("bitrate", 0)
-                if (!mimeType.startsWith("audio/") || url.isBlank()) continue
-                val audioTrack = item.optJSONObject("audioTrack")
-                val score = AudioLanguageMatcher.score(
-                    preferred = preferredAudioLanguage,
-                    trackId = audioTrack?.optString("id"),
-                    trackName = audioTrack?.optString("displayName"),
-                    locale = null,
-                    isOriginalType = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false),
-                    isDefault = audioTrack == null || audioTrack.optBoolean("audioIsDefault", false)
+    // 2) Browser-session clients: the same sw.js_data visitor+cookie session the
+    //    Shorts resolver uses (a bare visitor_id token alone gets bot-gated).
+    //    Short, hard deadlines like Shorts so a dead session endpoint cannot
+    //    stall track startup.
+    val sessionClient = okHttpClient.newBuilder()
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .callTimeout(7, TimeUnit.SECONDS)
+        .build()
+    val (sessionVisitor, sessionCookie) =
+        io.tehred5pade.frontporch.fetchPlayerSession(sessionClient)
+    if (!sessionVisitor.isNullOrBlank()) {
+        val vrVersion = resilient.vrClientVersion
+        val iosVersion = resilient.iosClientVersion
+        val sessionAttempts = listOf(
+            Pair(
+                "com.google.android.youtube/$androidVersion (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
+                musicPlayerPayload(
+                    videoId, hl, "ANDROID", androidVersion,
+                    """"androidSdkVersion":35""", sessionVisitor
                 )
-                candidates += Candidate(
-                    url = url,
-                    mime = if (mimeType.contains("webm")) MimeTypes.AUDIO_WEBM else MimeTypes.AUDIO_MP4,
-                    bitrate = bitrate,
-                    score = score
+            ),
+            Pair(
+                "com.google.android.apps.youtube.vr.oculus/$vrVersion (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
+                musicPlayerPayload(
+                    videoId, hl, "ANDROID_VR", vrVersion,
+                    """"deviceMake":"Oculus","deviceModel":"Quest 3","osName":"Android","osVersion":"12L"""",
+                    sessionVisitor
                 )
-            }
-
-            val bestScore = candidates.maxOfOrNull { it.score } ?: return@use null
-            val best = selectMusicQualityCandidate(
-                candidates = candidates.filter { it.score == bestScore },
-                quality = musicQuality,
-                bitrate = { it.bitrate }
-            ) ?: return@use null
-            YtmAudioResult(best.url, best.mime, ytmUa)
+            ),
+            Pair(
+                "com.google.ios.youtube/$iosVersion (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                musicPlayerPayload(
+                    videoId, hl, "IOS", iosVersion,
+                    """"deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82"""",
+                    sessionVisitor
+                )
+            )
+        )
+        for ((ua, payload) in sessionAttempts) {
+            queryMusicAudioClient(
+                okHttpClient = okHttpClient,
+                videoId = videoId,
+                userAgent = ua,
+                payload = payload,
+                preferredAudioLanguage = preferredAudioLanguage,
+                musicQuality = musicQuality,
+                visitorData = sessionVisitor,
+                cookieHeader = sessionCookie
+            )?.let { return@withContext it }
         }
-    }.getOrNull()
+    }
 
-    if (primaryResult != null) return@withContext primaryResult
+    // 3) Legacy ANDROID_MUSIC. Kept last among the direct clients: it is
+    //    LOGIN_REQUIRED in current testing, but harmless if some region/IP
+    //    still accepts it.
+    val ytmUa = "com.google.android.apps.youtube.music/7.29.52 (Linux; U; Android 14) gzip"
+    queryMusicAudioClient(
+        okHttpClient = okHttpClient,
+        videoId = videoId,
+        userAgent = ytmUa,
+        payload = musicPlayerPayload(
+            videoId = videoId,
+            hl = hl,
+            clientName = "ANDROID_MUSIC",
+            clientVersion = "7.29.52",
+            clientFieldsJson = """"androidSdkVersion":34"""
+        ),
+        preferredAudioLanguage = preferredAudioLanguage,
+        musicQuality = musicQuality
+    )?.let { return@withContext it }
 
-    // 5-Tier Resilient Auto-Fallback Resolver with Self-Healing Auto-Patch
-    val resilientStreams = io.tehred5pade.frontporch.extractor.ResilientStreamResolver(okHttpClient, context)
-        .resolveWithAutoPatch(videoId, audioOnly = true)
+    // 4) 5-Tier Resilient Auto-Fallback Resolver with Self-Healing Auto-Patch
+    val resilientStreams = resilient.resolveWithAutoPatch(videoId, audioOnly = true)
 
     val audioUrl = resilientStreams?.audioUrl
     if (!audioUrl.isNullOrBlank()) {
         val mime = if (audioUrl.contains("webm")) MimeTypes.AUDIO_WEBM else MimeTypes.AUDIO_MP4
         return@withContext YtmAudioResult(audioUrl, mime, resilientStreams.userAgent)
+    }
+
+    // 5) Same public safety net the video player uses (Invidious/Piped race,
+    //    NewPipe already covered by the resilient tiers above). Bounded by
+    //    StreamAutoResolver's own 15s deadline.
+    val fallback = io.tehred5pade.frontporch.player.StreamAutoResolver(context, okHttpClient)
+        .resolve(videoId, startTier = 3, preferredAudioLanguage = preferredAudioLanguage)
+    if (fallback is io.tehred5pade.frontporch.player.ResolveResult.Success) {
+        return@withContext when (val source = fallback.source) {
+            is io.tehred5pade.frontporch.player.ResolvedPlaybackSource.AdaptivePair -> {
+                val mime = if (source.audioUrl.contains("webm", ignoreCase = true) ||
+                    source.audioUrl.contains("mime=audio%2Fwebm", ignoreCase = true)
+                ) MimeTypes.AUDIO_WEBM else MimeTypes.AUDIO_MP4
+                YtmAudioResult(source.audioUrl, mime, "Mozilla/5.0")
+            }
+            is io.tehred5pade.frontporch.player.ResolvedPlaybackSource.SingleStream -> {
+                val mime = if (source.isHls || source.url.contains("m3u8", ignoreCase = true)) {
+                    MimeTypes.APPLICATION_M3U8
+                } else if (source.url.contains("webm", ignoreCase = true)) {
+                    MimeTypes.AUDIO_WEBM
+                } else {
+                    MimeTypes.AUDIO_MP4
+                }
+                YtmAudioResult(source.url, mime, "Mozilla/5.0")
+            }
+        }
     }
 
     null
@@ -522,6 +678,7 @@ fun PodcastPlayerOverlay(
     LaunchedEffect(videoId) {
         forceFreshResolution = false
         retriedThisTrack = false
+        consecutiveErrors = 0
         // Progress state is shared across tracks; clear the previous song's values. The
         // progress loop repopulates them from the player within one tick.
         positionMs = 0L
@@ -545,7 +702,6 @@ fun PodcastPlayerOverlay(
                     if (playbackState == Player.STATE_ENDED) {
                         p.pause()
                         p.playWhenReady = false
-                        PlaybackSessionHolder.updatePlayState(false)
                         onPlaybackEndedRef.value.invoke()
                     }
                 }
@@ -566,13 +722,14 @@ fun PodcastPlayerOverlay(
                         retriedThisTrack = true
                         forceFreshResolution = true
                         resolveNonce++
+                        if (!PlaybackSessionHolder.isAppForeground) {
+                            onPlaybackEndedRef.value.invoke()
+                        }
                         return
                     }
 
                     consecutiveErrors++
-                    // Only a track that actually played resets this counter. Previously every
-                    // track change reset it, so a bad stream looped through the whole station.
-                    if (consecutiveErrors <= 2 && hasNextTrackState.value) {
+                    if (consecutiveErrors <= 5 && hasNextTrackState.value) {
                         onPlaybackEndedRef.value.invoke()
                     }
                 }
@@ -758,7 +915,12 @@ fun PodcastPlayerOverlay(
             exoPlayer = exoPlayer,
             videoId = videoId,
             title = title,
-            channelName = channelName
+            channelName = channelName,
+            kind = if (isMusicTrack) {
+                PlaybackSessionHolder.PlaybackKind.MUSIC
+            } else {
+                PlaybackSessionHolder.PlaybackKind.PODCAST
+            }
         )
     }
 
@@ -859,35 +1021,31 @@ fun PodcastPlayerOverlay(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(bottom = with(density) { bottomBarHeightPx.toDp() })
+                .padding(bottom = with(density) { bottomBarHeightPx.toDp() }),
+            contentAlignment = Alignment.BottomCenter
         ) {
-            Box(
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-            ) {
-                MiniPodcastBar(
-                    title = title,
-                    channelName = channelName,
-                    artworkUrl = artworkUrl,
-                    isPlaying = isPlaying,
-                    positionMs = positionMs,
-                    durationMs = durationMs,
-                    hazeState = hazeState,
-                    glassStyle = glassStyle,
-                    isMusicTrack = isMusicTrack,
-                    isLiked = isLiked,
-                    isDisliked = isDisliked,
-                    onLikeChanged = onLikeChanged,
-                    onDislikeChanged = onDislikeChanged,
-                    onPreviousTrack = onPreviousTrack,
-                    onNextTrack = onNextTrack,
-                    onClick = { settleCollapse(0f) },
-                    onPlayPauseClick = {
-                        if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
-                    },
-                    onStopPlayback = onClosePlayer
-                )
-            }
+            MiniPodcastBar(
+                title = title,
+                channelName = channelName,
+                artworkUrl = artworkUrl,
+                isPlaying = isPlaying,
+                positionMs = positionMs,
+                durationMs = durationMs,
+                hazeState = hazeState,
+                glassStyle = glassStyle,
+                isMusicTrack = isMusicTrack,
+                isLiked = isLiked,
+                isDisliked = isDisliked,
+                onLikeChanged = onLikeChanged,
+                onDislikeChanged = onDislikeChanged,
+                onPreviousTrack = onPreviousTrack,
+                onNextTrack = onNextTrack,
+                onClick = { settleCollapse(0f) },
+                onPlayPauseClick = {
+                    if (exoPlayer.isPlaying) exoPlayer.pause() else exoPlayer.play()
+                },
+                onStopPlayback = onClosePlayer
+            )
         }
         return
     }
@@ -906,7 +1064,9 @@ fun PodcastPlayerOverlay(
                 modifier = Modifier
                     .fillMaxWidth(0.5f)
                     .fillMaxHeight()
-                    .navigationBarsPadding()
+                    // No navigationBarsPadding here: ExpandedPodcastContent
+                    // already applies it, so it was being counted twice and
+                    // shrinking the panel's content in landscape.
                     .padding(8.dp)
                     .padding(bottom = with(density) { bottomBarHeightPx.toDp() })
                     .frostedGlass(
@@ -1145,15 +1305,23 @@ fun ExpandedPodcastContent(
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        Box(
+        // Square artwork sized from the actual constraints. The old
+        // fillMaxWidth + aspectRatio chain forced a full-width square even
+        // when the landscape panel's remaining height was far smaller,
+        // overflowing the slot and pushing the controls off-screen.
+        BoxWithConstraints(
             modifier = Modifier
-                .fillMaxWidth()
                 .weight(1f, fill = false)
-                .aspectRatio(1f)
-                .sizeIn(maxWidth = 320.dp, maxHeight = 320.dp)
-                .clip(RoundedCornerShape(16.dp))
-                .shadow(8.dp)
+                .fillMaxWidth(),
+            contentAlignment = Alignment.Center
         ) {
+            val artworkSide = minOf(maxWidth, maxHeight, 320.dp)
+            Box(
+                modifier = Modifier
+                    .size(artworkSide)
+                    .clip(RoundedCornerShape(16.dp))
+                    .shadow(8.dp)
+            ) {
             if (showLyrics && isMusicTrack) {
                 Surface(
                     modifier = Modifier.fillMaxSize(),
@@ -1214,6 +1382,7 @@ fun ExpandedPodcastContent(
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                 }
+            }
             }
         }
 
@@ -1388,15 +1557,15 @@ fun MiniPodcastBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(miniBarHeight)
-            .shadow(
-                elevation = 10.dp,
+            // Shared frosted-glass recipe (same as the tab bar): a solid-black
+            // shadow here read as a black band above/behind the bar on the
+            // music tab's dark canvas.
+            .frostedGlass(
+                hazeState = hazeState,
+                glassStyle = glassStyle,
                 shape = morphedDockShape,
-                ambientColor = Color.Black.copy(alpha = 0.45f),
-                spotColor = Color.Black.copy(alpha = 0.45f)
+                elevation = 10.dp
             )
-            .clip(morphedDockShape)
-            .hazeEffect(state = hazeState, style = glassStyle)
-            .background(scheme.surfaceContainer.copy(alpha = 0.62f))
             .clickable(onClick = onClick)
     ) {
         Row(
@@ -1408,10 +1577,11 @@ fun MiniPodcastBar(
             PodcastArtwork(
                 artworkUrl = artworkUrl,
                 contentDescription = title,
+                isMusicTrack = isMusicTrack,
                 modifier = Modifier
                     .size(miniArtworkSize)
                     .clip(RoundedCornerShape(10.dp))
-                    .background(Color.Black)
+                    .background(scheme.primaryContainer)
             )
 
             Spacer(modifier = Modifier.width(10.dp))
@@ -1533,18 +1703,24 @@ fun MiniPodcastBar(
 fun PodcastArtwork(
     artworkUrl: String?,
     contentDescription: String,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    isMusicTrack: Boolean = false
 ) {
+    val scheme = MaterialTheme.colorScheme
+    val fallbackIcon = if (isMusicTrack) Icons.Default.MusicNote else Icons.Default.Podcasts
+    val containerColor = scheme.primaryContainer
+    val iconTint = scheme.onPrimaryContainer
+
     if (artworkUrl.isNullOrBlank()) {
         Box(
-            modifier = modifier.background(MaterialTheme.colorScheme.primaryContainer),
+            modifier = modifier.background(containerColor),
             contentAlignment = Alignment.Center
         ) {
             Icon(
-                imageVector = Icons.Default.Podcasts,
+                imageVector = fallbackIcon,
                 contentDescription = contentDescription,
-                tint = MaterialTheme.colorScheme.onPrimaryContainer,
-                modifier = Modifier.size(48.dp)
+                tint = iconTint,
+                modifier = Modifier.fillMaxSize(0.5f)
             )
         }
     } else {
@@ -1552,7 +1728,9 @@ fun PodcastArtwork(
             model = artworkUrl,
             contentDescription = contentDescription,
             contentScale = ContentScale.Crop,
-            modifier = modifier
+            placeholder = ColorPainter(containerColor),
+            error = ColorPainter(containerColor),
+            modifier = modifier.background(containerColor)
         )
     }
 }

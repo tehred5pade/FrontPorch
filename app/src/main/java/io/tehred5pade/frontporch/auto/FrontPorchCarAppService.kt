@@ -291,10 +291,10 @@ class FrontPorchCarVideoScreen(
 
         // The phone may have published a video before the head unit handed us a surface.
         val pending = CarVideoBridge.current.value
-        if (loadedVideo == null && pending != null) {
+        if (loadedVideo == null && pending != null && pending.isCarInitiated) {
             scope.launch { play(pending) }
         } else if (loadedVideo == null) {
-            resumeCandidate = CarVideoBridge.lastKnown(appContext)
+            resumeCandidate = pending ?: CarVideoBridge.lastKnown(appContext)
             updateStatus()
             requestInvalidate()
         }
@@ -330,12 +330,14 @@ class FrontPorchCarVideoScreen(
     // ------------------------------------------------------------------------------------
 
     override fun onGetTemplate(): Template {
-        val isVideoPlaying = loadedVideo != null && !loadedVideo!!.isPodcast
-        val builder = NavigationTemplate.Builder()
-        if (!isVideoPlaying) {
-            builder.setActionStrip(buildActionStrip())
-        }
-        return builder.build()
+        // NavigationTemplate.Builder.build() throws ("Action strip for this
+        // template must be set") when neither an action strip nor a map action
+        // strip is present — omitting the strip while playing killed the
+        // session the moment playback started. Always set the strip;
+        // buildActionStrip already adapts its contents to the playing state.
+        return NavigationTemplate.Builder()
+            .setActionStrip(buildActionStrip())
+            .build()
     }
 
     private fun buildActionStrip(): ActionStrip {
@@ -377,7 +379,7 @@ class FrontPorchCarVideoScreen(
                 strip.addAction(
                     Action.Builder()
                         .setTitle("Resume")
-                        .setOnClickListener { scope.launch { play(resume) } }
+                        .setOnClickListener { scope.launch { play(resume.copy(isCarInitiated = true)) } }
                         .build()
                 )
                 strip.addAction(
@@ -409,8 +411,11 @@ class FrontPorchCarVideoScreen(
             return
         }
         resumeCandidate = info
-        if (virtualDisplay != null && presentation != null) {
+        if (info.isCarInitiated && virtualDisplay != null) {
             play(info)
+        } else {
+            updateStatus()
+            requestInvalidate()
         }
     }
 
@@ -418,8 +423,7 @@ class FrontPorchCarVideoScreen(
         if (info.videoId.isBlank() && info.localVideoPath.isNullOrBlank() && info.mediaUrl.isNullOrBlank()) {
             return@withLock
         }
-        if (info.videoId == loadedVideo?.videoId && player != null) return@withLock
-        if (virtualDisplay == null || presentation == null) return@withLock
+        if (info.videoId == loadedVideo?.videoId && player != null && player?.isPlaying == true) return@withLock
 
         withTimeoutOrNull(3_000L) { settingsReady.await() }
         CarVideoBridge.onPausePhonePlayback?.invoke()
@@ -741,6 +745,7 @@ private class CarVideoPresentation(
                 cornerRadius = dp(10f).toFloat()
                 setColor(0xCC000000.toInt())
             }
+            text = "0 mph"
             visibility = View.VISIBLE
         }
         root.addView(
@@ -787,8 +792,9 @@ private class CarVideoPresentation(
     }
 
     fun setSpeedOverlay(text: String?) {
-        speedView.text = text
-        speedView.visibility = if (text.isNullOrBlank()) View.GONE else View.VISIBLE
+        val displayText = if (text.isNullOrBlank()) "0 mph" else text
+        speedView.text = displayText
+        speedView.visibility = View.VISIBLE
     }
 
     fun setStatus(text: String?) {
@@ -846,7 +852,8 @@ class FrontPorchCarSubscriptionsScreen(
                                 isPodcast = false,
                                 localVideoPath = null,
                                 mediaUrl = null,
-                                description = ""
+                                description = "",
+                                isCarInitiated = true
                             )
                             onPlayVideo(info)
                             carContext.getCarService(ScreenManager::class.java).pop()

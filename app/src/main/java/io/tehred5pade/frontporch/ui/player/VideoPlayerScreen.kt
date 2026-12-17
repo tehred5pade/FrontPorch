@@ -1353,6 +1353,7 @@ fun VideoPlayerScreen(
         // Buttons and the scrubber must sit above the gesture layer; taps on the video
         // surface itself fall through to the gesture layer so they can reveal these.
         foregroundContent = {
+            Box(modifier = Modifier.fillMaxSize()) {
             if (showExpandedControls) {
                 VideoPlayerControlsOverlay(
                     visible = showControls && controlsVisible,
@@ -1414,6 +1415,17 @@ fun VideoPlayerScreen(
                     },
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+
+            // Speed / speed-limit pill (car sensor or GPS + OSM limit). Self-gates
+            // on location permission and on having a real speed sample.
+            SpeedLimitOverlay(
+                visible = showControls && controlsVisible,
+                okHttpClient = okHttpClient,
+                modifier = Modifier
+                    .align(Alignment.BottomStart)
+                    .padding(start = 12.dp, bottom = 54.dp)
+            )
             }
             }
         )
