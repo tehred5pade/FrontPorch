@@ -11,6 +11,8 @@ import android.content.res.Configuration
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.Paint
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -39,7 +41,9 @@ import io.tehred5pade.frontporch.FrontPorchApp
 import io.tehred5pade.frontporch.data.prefs.SongFeedback
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.ui.theme.AppBackgroundTheme
+import io.tehred5pade.frontporch.ui.theme.AppHighlightColor
 import io.tehred5pade.frontporch.ui.theme.ThemePreferences
+import kotlin.math.roundToInt
 import okhttp3.Request
 
 class BackgroundPlaybackService : Service() {
@@ -61,10 +65,20 @@ class BackgroundPlaybackService : Service() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+
+    // Read fresh on every notification build so a highlight-color change in
+    // Settings repaints the progress bar without waiting for a track change.
+    private val themePrefs by lazy { ThemePreferences(applicationContext) }
     private lateinit var mediaSession: MediaSessionCompat
 
     private var cachedArtworkVideoId: String? = null
     private var cachedArtworkBitmap: Bitmap? = null
+
+    // Derived from cachedArtworkBitmap for the frosted notification backdrop;
+    // keyed by video + light/dark because the scrim baked into it depends on both.
+    private var cachedBlurVideoId: String? = null
+    private var cachedBlurNight: Boolean? = null
+    private var cachedBlurBitmap: Bitmap? = null
 
     /** True once startForeground has succeeded; later updates go through notify(). */
     private var foregroundStarted = false
@@ -85,7 +99,14 @@ class BackgroundPlaybackService : Service() {
         val artwork: Bitmap?,
         val kind: PlaybackSessionHolder.PlaybackKind,
         val isLiked: Boolean,
-        val isDisliked: Boolean
+        val isDisliked: Boolean,
+        // Quantized to whole seconds so the progress bar reposts the notification
+        // at most once per second instead of on every 200ms progress tick.
+        val positionSec: Int,
+        val durationSec: Int,
+        // Included so changing the highlight color in Settings repaints the bar
+        // immediately, even while paused (positionSec alone wouldn't change).
+        val highlight: AppHighlightColor
     )
 
     private var lastPosted: PostedSnapshot? = null
@@ -94,8 +115,23 @@ class BackgroundPlaybackService : Service() {
         PostedSnapshot(
             meta.videoId, meta.title, meta.channelName, meta.isPlaying,
             meta.hasPrevious, meta.hasNext, artwork,
-            meta.kind, meta.isLiked, meta.isDisliked
+            meta.kind, meta.isLiked, meta.isDisliked,
+            (meta.positionMs / 1_000L).toInt(),
+            (meta.durationMs / 1_000L).toInt(),
+            themePrefs.getHighlightColor()
         )
+
+    private fun formatPlaybackTime(ms: Long): String {
+        val totalSec = ms.coerceAtLeast(0L) / 1_000L
+        val hours = totalSec / 3_600L
+        val minutes = (totalSec % 3_600L) / 60L
+        val seconds = totalSec % 60L
+        return if (hours > 0) {
+            "%d:%02d:%02d".format(java.util.Locale.US, hours, minutes, seconds)
+        } else {
+            "%d:%02d".format(java.util.Locale.US, minutes, seconds)
+        }
+    }
 
     private lateinit var audioManager: AudioManager
     private var audioFocusRequest: AudioFocusRequest? = null
@@ -219,7 +255,7 @@ class BackgroundPlaybackService : Service() {
                 }
 
                 override fun onStop() {
-                    PlaybackSessionHolder.stopAndReleaseAll()
+                    PlaybackSessionHolder.stopFromExternal()
                     releasePlaybackWakeLock()
                     stopForegroundAndSelf()
                 }
@@ -295,7 +331,7 @@ class BackgroundPlaybackService : Service() {
             ACTION_LIKE -> toggleFeedback(like = true)
             ACTION_DISLIKE -> toggleFeedback(like = false)
             ACTION_STOP -> {
-                PlaybackSessionHolder.stopAndReleaseAll()
+                PlaybackSessionHolder.stopFromExternal()
                 releasePlaybackWakeLock()
                 stopForegroundAndSelf()
                 return START_NOT_STICKY
@@ -481,6 +517,16 @@ class BackgroundPlaybackService : Service() {
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
 
+        // Collapsed-notification progress line (the expanded big-content view has
+        // its own bar below). Indeterminate while the duration is still unknown.
+        val durationSec = (meta.durationMs / 1_000L).toInt()
+        val positionSec = (meta.positionMs / 1_000L).toInt()
+        if (durationSec > 0) {
+            builder.setProgress(durationSec, positionSec.coerceIn(0, durationSec), false)
+        } else {
+            builder.setProgress(100, 0, true)
+        }
+
         // Show in the shade immediately instead of being deferred by the system
         // (the default for targetSdk 31+ foreground services).
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -544,12 +590,44 @@ class BackgroundPlaybackService : Service() {
         views.setTextColor(R.id.expanded_title, titleColor)
         views.setTextColor(R.id.expanded_subtitle, subtitleColor)
 
+        // Playback progress row. RemoteViews has no seek gesture for a ProgressBar,
+        // so this is display-only; the rewind/fast-forward buttons do the seeking.
+        val durationSec = (meta.durationMs / 1_000L).toInt()
+        views.setViewVisibility(R.id.expanded_progress_row, View.VISIBLE)
+        views.setTextViewText(R.id.expanded_elapsed, formatPlaybackTime(meta.positionMs))
+        views.setTextColor(R.id.expanded_elapsed, subtitleColor)
+        views.setTextViewText(
+            R.id.expanded_remaining,
+            if (durationSec > 0) "-" + formatPlaybackTime(meta.durationMs - meta.positionMs) else "--:--"
+        )
+        views.setTextColor(R.id.expanded_remaining, subtitleColor)
+        // Drawn as a bitmap tinted with the user's selected highlight color:
+        // RemoteViews cannot retint a ProgressBar drawable on API < 31, and a
+        // bitmap also lets the buffered-ahead shade update on the same 1s
+        // reposts (bufferedMs is deliberately not in PostedSnapshot, so fast
+        // whole-song buffering can't repost the notification 5x/sec).
+        views.setImageViewBitmap(
+            R.id.expanded_progress,
+            progressBitmap(meta, themePrefs.getHighlightColor())
+        )
+
         val showArtwork = meta.kind != PlaybackSessionHolder.PlaybackKind.VIDEO && artwork != null
         if (showArtwork) {
             views.setViewVisibility(R.id.expanded_art, View.VISIBLE)
             views.setImageViewBitmap(R.id.expanded_art, artwork)
         } else {
             views.setViewVisibility(R.id.expanded_art, View.GONE)
+        }
+
+        // Frosted backdrop: blurred artwork + readability scrim behind the whole
+        // expanded view (the notification equivalent of the in-app Haze tab bar;
+        // Android offers no live backdrop blur for notification windows).
+        val bgBitmap = blurredBackground(meta, artwork, night)
+        if (bgBitmap != null) {
+            views.setViewVisibility(R.id.expanded_bg, View.VISIBLE)
+            views.setImageViewBitmap(R.id.expanded_bg, bgBitmap)
+        } else {
+            views.setViewVisibility(R.id.expanded_bg, View.GONE)
         }
 
         val isMusic = meta.kind == PlaybackSessionHolder.PlaybackKind.MUSIC
@@ -595,6 +673,118 @@ class BackgroundPlaybackService : Service() {
     }
 
     /**
+     * Blurred, scrimmed copy of the track artwork for the frosted notification
+     * backdrop. Downscaling to a tiny bitmap and scaling back up with filtering
+     * gives a smooth blur cheaply; the white/black scrim (by shade light/dark)
+     * keeps the dark-on-light / light-on-dark text readable over any artwork.
+     * Kept at 240px wide: it's a background blur, and RemoteViews bitmaps are
+     * parceled to SystemUI, so smaller is safer.
+     */
+    private fun blurredBackground(
+        meta: PlaybackSessionHolder.NowPlayingMeta,
+        artwork: Bitmap?,
+        night: Boolean
+    ): Bitmap? {
+        if (artwork == null || meta.videoId.isBlank()) return null
+        cachedBlurBitmap?.let {
+            if (cachedBlurVideoId == meta.videoId && cachedBlurNight == night) return it
+        }
+        val targetW = 240
+        val targetH = (targetW.toFloat() * artwork.height / artwork.width)
+            .roundToInt().coerceAtLeast(1)
+        val smallW = 36
+        val smallH = (smallW.toFloat() * artwork.height / artwork.width)
+            .roundToInt().coerceAtLeast(1)
+        val small = Bitmap.createScaledBitmap(artwork, smallW, smallH, true)
+        val blurred = Bitmap.createScaledBitmap(small, targetW, targetH, true)
+        val mutable = if (blurred.isMutable) blurred
+            else blurred.copy(Bitmap.Config.ARGB_8888, true)
+        Canvas(mutable).drawRect(
+            0f, 0f, targetW.toFloat(), targetH.toFloat(),
+            Paint().apply {
+                color = if (night) {
+                    android.graphics.Color.argb(150, 0, 0, 0)
+                } else {
+                    android.graphics.Color.argb(175, 255, 255, 255)
+                }
+            }
+        )
+        cachedBlurVideoId = meta.videoId
+        cachedBlurNight = night
+        cachedBlurBitmap = mutable
+        return mutable
+    }
+
+    private fun accentColorArgb(highlight: AppHighlightColor): Int {
+        val c = highlight.color
+        return android.graphics.Color.rgb(
+            (c.red * 255f).roundToInt(),
+            (c.green * 255f).roundToInt(),
+            (c.blue * 255f).roundToInt()
+        )
+    }
+
+    private fun lightenColor(argb: Int, amount: Float): Int {
+        fun lift(channel: Int) = channel + ((255 - channel) * amount).roundToInt()
+        return android.graphics.Color.rgb(
+            lift(android.graphics.Color.red(argb)),
+            lift(android.graphics.Color.green(argb)),
+            lift(android.graphics.Color.blue(argb))
+        )
+    }
+
+    /**
+     * The expanded notification's progress bar as a bitmap: grey track, lighter
+     * tint up to the buffered position, solid user accent up to the playhead.
+     * Unknown duration draws a static centered segment (a real indeterminate
+     * animation isn't possible in RemoteViews, and duration normally lands
+     * within the first second or two).
+     */
+    private fun progressBitmap(
+        meta: PlaybackSessionHolder.NowPlayingMeta,
+        highlight: AppHighlightColor
+    ): Bitmap {
+        val width = 720
+        val height = 12
+        val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        val radius = height / 2f
+        val accentArgb = accentColorArgb(highlight)
+        val trackPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = android.graphics.Color.argb(77, 128, 128, 128)
+        }
+        canvas.drawRoundRect(0f, 0f, width.toFloat(), height.toFloat(), radius, radius, trackPaint)
+
+        val bufferedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = lightenColor(accentArgb, 0.55f)
+        }
+        val durationMs = meta.durationMs
+        if (durationMs > 0L) {
+            val bufferedFrac = (meta.bufferedMs.toFloat() / durationMs).coerceIn(0f, 1f)
+            val playedFrac = (meta.positionMs.toFloat() / durationMs).coerceIn(0f, 1f)
+            if (bufferedFrac > playedFrac) {
+                canvas.drawRoundRect(
+                    0f, 0f, width * bufferedFrac, height.toFloat(),
+                    radius, radius, bufferedPaint
+                )
+            }
+            if (playedFrac > 0f) {
+                val playedPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accentArgb }
+                canvas.drawRoundRect(
+                    0f, 0f, width * playedFrac, height.toFloat(),
+                    radius, radius, playedPaint
+                )
+            }
+        } else {
+            canvas.drawRoundRect(
+                width * 0.38f, 0f, width * 0.62f, height.toFloat(),
+                radius, radius, bufferedPaint
+            )
+        }
+        return bitmap
+    }
+
+    /**
      * Like/dislike tints mirroring the in-app player exactly (PodcastPlayerOverlay):
      * liked = hardcoded green, disliked = colorScheme.error, idle =
      * colorScheme.onSurfaceVariant. The app's colorSchemeFor() does not override
@@ -605,7 +795,7 @@ class BackgroundPlaybackService : Service() {
     private fun feedbackColors(): Triple<Int, Int, Int> {
         val systemDark = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
-        val theme = ThemePreferences(applicationContext)
+        val theme = themePrefs
             .getBackgroundTheme()
             .resolved(systemDark)
         val unselected = when (theme) {

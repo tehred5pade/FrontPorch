@@ -500,11 +500,13 @@ fun MusicScreen(
                     .padding(top = topContentPadding)
             )
 
+            // Bottom clearance lives in contentPadding, NOT in the LazyColumn's
+            // own modifier padding: modifier padding shrinks the viewport itself,
+            // clipping cards above the bottom edge and exposing a dark strip
+            // (hidden by the tab bar in portrait, visible in landscape).
             LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = bottomContentPadding + 56.dp),
-                contentPadding = PaddingValues(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding, top = 10.dp, bottom = 16.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding, top = 10.dp, bottom = bottomContentPadding + 56.dp + 16.dp),
                 verticalArrangement = Arrangement.spacedBy(16.dp)
             ) {
                 if (showDownloadedMusicView) {
@@ -835,10 +837,22 @@ fun MusicScreen(
         }
 
         if (currentPlayableTracks.isNotEmpty()) {
-            Surface(
+            // Centered within the content paddings, not the full screen: in
+            // landscape the right half is taken by the expanded player panel,
+            // and a full-width-centered pill would slide underneath it.
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
-                    .padding(bottom = bottomContentPadding + 12.dp)
+                    .fillMaxWidth()
+                    .padding(
+                        start = startContentPadding,
+                        end = endContentPadding,
+                        bottom = bottomContentPadding + 12.dp
+                    ),
+                contentAlignment = Alignment.BottomCenter
+            ) {
+            Surface(
+                modifier = Modifier
                     .zIndex(5f)
                     .frostedGlass(
                         hazeState = hazeState,
@@ -896,6 +910,7 @@ fun MusicScreen(
                         }
                     }
                 }
+            }
             }
         }
 
@@ -1081,11 +1096,11 @@ fun GenreDetailScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
+            // Same as the main list: bottom clearance in contentPadding so the
+            // viewport extends to the screen edge instead of clipping cards.
             LazyColumn(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(bottom = bottomContentPadding),
-                contentPadding = PaddingValues(16.dp),
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + bottomContentPadding),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 itemsIndexed(genreSongs, key = { index, _ -> index }) { index, song ->

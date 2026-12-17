@@ -538,7 +538,8 @@ fun VideoPlayerScreen(
                     positionMs = watchedPositionMs,
                     durationMs = videoDurationMs,
                     hasPrevious = hasPreviousVideo,
-                    hasNext = hasNextVideo
+                    hasNext = hasNextVideo,
+                    bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 )
 
                 if (!snapshot.canSave && exoPlayer.playbackState == Player.STATE_READY) {

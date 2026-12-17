@@ -3,6 +3,7 @@ package io.tehred5pade.frontporch.service
 import android.content.Context
 import android.content.Intent
 import androidx.core.content.ContextCompat
+import androidx.media3.common.Player
 import androidx.media3.exoplayer.ExoPlayer
 import io.tehred5pade.frontporch.auto.FrontPorchMediaService
 import io.tehred5pade.frontporch.ui.player.BackgroundWebView
@@ -40,6 +41,8 @@ object PlaybackSessionHolder {
         val isPlaying: Boolean,
         val positionMs: Long = 0L,
         val durationMs: Long = 0L,
+        /** How much of the track is buffered; drives the lighter buffered shade on the notification bar. */
+        val bufferedMs: Long = 0L,
         val hasPrevious: Boolean = false,
         val hasNext: Boolean = false,
         val kind: PlaybackKind = PlaybackKind.VIDEO,
@@ -70,6 +73,10 @@ object PlaybackSessionHolder {
     var onLikeCurrent: (() -> Unit)? = null
     var onDislikeCurrent: (() -> Unit)? = null
     var onRequestAudioFocus: (() -> Unit)? = null
+    // Registered by MainActivity so an external stop (notification swipe / media
+    // session stop) also clears the in-app player UI instead of leaving a zombie
+    // mini-player holding a stopped player.
+    var onStoppedExternally: (() -> Unit)? = null
 
     /**
      * Registered by the in-app video player for the online ExoPlayer path, which is not
@@ -89,7 +96,7 @@ object PlaybackSessionHolder {
         if (activeWebView !== webView) {
             releaseWebViewOnly()
         }
-        releaseExoPlayerOnly()
+        stopExoPlayerOnly()
         activeWebView = webView
         activeWebViewLease = webView.leaseId
         _nowPlaying.value = NowPlayingMeta(
@@ -114,7 +121,7 @@ object PlaybackSessionHolder {
     ) {
         releaseWebViewOnly()
         if (activeExoPlayer !== exoPlayer) {
-            releaseExoPlayerOnly()
+            stopExoPlayerOnly()
         }
         activeExoPlayer = exoPlayer
         _nowPlaying.value = NowPlayingMeta(
@@ -132,11 +139,18 @@ object PlaybackSessionHolder {
         _nowPlaying.value = _nowPlaying.value?.copy(isPlaying = isPlaying)
     }
 
-    fun updateProgress(positionMs: Long, durationMs: Long, hasPrevious: Boolean, hasNext: Boolean) {
+    fun updateProgress(
+        positionMs: Long,
+        durationMs: Long,
+        hasPrevious: Boolean,
+        hasNext: Boolean,
+        bufferedMs: Long = 0L
+    ) {
         val current = _nowPlaying.value ?: return
         _nowPlaying.value = current.copy(
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
+            bufferedMs = bufferedMs.coerceAtLeast(0L),
             hasPrevious = hasPrevious,
             hasNext = hasNext
         )
@@ -183,7 +197,18 @@ object PlaybackSessionHolder {
             onRequestAudioFocus?.invoke()
         }
         activeExoPlayer?.let { player ->
-            if (play) player.play() else player.pause()
+            runCatching {
+                if (play) {
+                    // play() alone is a no-op in STATE_IDLE (after an error or a stop):
+                    // the current item must be prepared again before it can play.
+                    if (player.playbackState == Player.STATE_IDLE && player.mediaItemCount > 0) {
+                        player.prepare()
+                    }
+                    player.play()
+                } else {
+                    player.pause()
+                }
+            }
         }
         activeWebView?.let { wv ->
             if (play) {
@@ -247,7 +272,18 @@ object PlaybackSessionHolder {
     fun stopAndReleaseAll() {
         _nowPlaying.value = null
         releaseWebViewOnly()
-        releaseExoPlayerOnly()
+        stopExoPlayerOnly()
+    }
+
+    /**
+     * Stops playback because of an external command (notification dismissed, media
+     * session stop). Also notifies MainActivity so the player overlay is torn down;
+     * otherwise it stays composed holding a stopped player whose play button does
+     * nothing, which read as "music is broken until force-close".
+     */
+    fun stopFromExternal() {
+        stopAndReleaseAll()
+        onStoppedExternally?.invoke()
     }
 
     private fun releaseWebViewOnly() {
@@ -261,10 +297,20 @@ object PlaybackSessionHolder {
         WebViewPool.recycle(wv, lease)
     }
 
-    private fun releaseExoPlayerOnly() {
+    /**
+     * Stops (but does NOT release) the held ExoPlayer. The holder is not the owner:
+     * the player belongs to PodcastPlayerOverlay / DownloadsScreen / the car media
+     * service, each of which releases it when it is disposed. Releasing it here
+     * while the owner still references and reuses the same instance left a dead
+     * player behind — every later play attempt silently no-opped until the
+     * process was force-closed and a fresh player was built.
+     */
+    private fun stopExoPlayerOnly() {
         val player = activeExoPlayer ?: return
         activeExoPlayer = null
-        runCatching { player.release() }
+        runCatching { player.stop() }
+        runCatching { player.clearMediaItems() }
+        FrontPorchMediaService.instance?.detachSharedPlayer(player)
     }
 
     private fun startForegroundService(context: Context) {

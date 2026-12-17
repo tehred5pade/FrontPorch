@@ -1264,7 +1264,11 @@ fun OfflineVideoPlayer(
                 )
             }
             exoPlayer.removeListener(listener)
-            PlaybackSessionHolder.stopAndReleaseAll()
+            // Only stop the holder session if it still points at this player; a
+            // player attached after this one must not be stopped by our disposal.
+            if (PlaybackSessionHolder.activeExoPlayer === exoPlayer) {
+                PlaybackSessionHolder.stopAndReleaseAll()
+            }
             exoPlayer.release()
         }
     }
@@ -1357,7 +1361,8 @@ fun OfflineVideoPlayer(
                 positionMs = posMs,
                 durationMs = durMs,
                 hasPrevious = currentIndex > 0,
-                hasNext = currentIndex < playlist.lastIndex
+                hasNext = currentIndex < playlist.lastIndex,
+                bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
             )
         }
     }
