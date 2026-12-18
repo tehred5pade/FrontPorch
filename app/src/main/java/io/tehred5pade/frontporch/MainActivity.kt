@@ -987,16 +987,72 @@ class MainActivity : ComponentActivity() {
             }
 
             // Fetches AI suggestions and stores them as unresolved pending tracks.
+            suspend fun generateFallbackRadioTracks(
+                disliked: Set<String>,
+                existingTitles: MutableSet<String>,
+                targetCount: Int = 15
+            ): List<RadioTrack> {
+                val candidates = mutableListOf<RadioTrack>()
+
+                val tasteSignals = mutableListOf<String>()
+                userSettings.likedSongIds.forEach { tasteSignals.add(it) }
+                userSettings.lastPlayedSongIds.forEach { tasteSignals.add(it) }
+                musicQueueState.queue.forEach { meta ->
+                    if (meta.channelName.isNotBlank()) tasteSignals.add("${meta.title} ${meta.channelName}")
+                }
+                if (tasteSignals.isEmpty()) {
+                    tasteSignals.addAll(listOf("top hits official audio", "popular music", "rock official audio", "pop music"))
+                }
+
+                val seedsToTry = tasteSignals.shuffled().take(4)
+                for (seed in seedsToTry) {
+                    if (candidates.size >= targetCount) break
+                    val page = runCatching { searchRepo.searchFirstPage("$seed official audio") }.getOrNull() ?: continue
+                    for (item in page.items) {
+                        if (candidates.size >= targetCount) break
+                        if (item !is YouTubeSearchResult.Video) continue
+                        val normKey = SongFeedback.normalize("${item.title} ${item.channelName}")
+                        if (SongFeedback.isDisliked(disliked, item.title, item.channelName, item.id)) continue
+                        if (!existingTitles.add(normKey)) continue
+                        candidates.add(
+                            RadioTrack(
+                                title = item.title,
+                                artist = item.channelName,
+                                reason = "AI Radio Station",
+                                searchQuery = "${item.title} ${item.channelName}",
+                                thumbnailUrl = item.thumbnailUrl,
+                                videoId = item.id
+                            )
+                        )
+                    }
+                }
+
+                if (candidates.isEmpty() && musicQueueState.queue.isNotEmpty()) {
+                    val nonDisliked = musicQueueState.queue.filterNot {
+                        SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId)
+                    }
+                    for (meta in nonDisliked.shuffled()) {
+                        if (candidates.size >= targetCount) break
+                        candidates.add(
+                            RadioTrack(
+                                title = meta.title,
+                                artist = meta.channelName,
+                                reason = "AI Radio Station",
+                                searchQuery = "${meta.title} ${meta.channelName}",
+                                thumbnailUrl = meta.artworkUrl,
+                                videoId = meta.videoId
+                            )
+                        )
+                    }
+                }
+
+                return candidates
+            }
+
+            // Fetches AI suggestions and stores them as unresolved pending tracks.
             // Actual YouTube search/stream resolution happens on-demand for the next track only.
             suspend fun refillAiRadioQueue(targetCount: Int = 20): Int {
                 val apiKey = userSettings.geminiApiKey.orEmpty().trim()
-                if (apiKey.isBlank()) {
-                    withContext(Dispatchers.Main) {
-                        Toast.makeText(context, "Add a Gemini API key in Settings for AI radio", Toast.LENGTH_SHORT).show()
-                    }
-                    return 0
-                }
-
                 val disliked = effectiveDislikedSongKeys()
 
                 val existingTitles = (
@@ -1008,34 +1064,41 @@ class MainActivity : ComponentActivity() {
                     musicQueueState.queue.map { "${it.title} ${it.channelName}".trim() } +
                     musicQueueState.pending.map { "${it.title} ${it.artist}".trim() }).toSet()
 
-                val result = GeminiRadioService.generateRadioStation(
-                    okHttpClient = app.apiHttpClient,
-                    apiKey = apiKey,
-                    likedSongs = userSettings.likedSongIds,
-                    // Video-id keys are for matching only; keep the prompt readable.
-                    dislikedSongs = SongFeedback.promptText(disliked),
-                    recentSongs = recent,
-                    count = targetCount
-                )
+                if (apiKey.isNotBlank()) {
+                    val result = GeminiRadioService.generateRadioStation(
+                        okHttpClient = app.apiHttpClient,
+                        apiKey = apiKey,
+                        likedSongs = userSettings.likedSongIds,
+                        // Video-id keys are for matching only; keep the prompt readable.
+                        dislikedSongs = SongFeedback.promptText(disliked),
+                        recentSongs = recent,
+                        count = targetCount
+                    )
 
-                val fresh = result.getOrNull().orEmpty()
-                    .filterNot { t ->
-                        SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) ||
-                            !existingTitles.add(SongFeedback.normalize("${t.title} ${t.artist}"))
+                    val fresh = result.getOrNull().orEmpty()
+                        .filterNot { t ->
+                            SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) ||
+                                !existingTitles.add(SongFeedback.normalize("${t.title} ${t.artist}"))
+                        }
+
+                    if (result.isSuccess && fresh.isNotEmpty()) {
+                        settingsRepository.incrementGeminiApiUsage()
+                        withContext(Dispatchers.Main) {
+                            musicQueueState.pending = musicQueueState.pending + fresh
+                        }
+                        return fresh.size
                     }
+                }
 
-                if (result.isSuccess && fresh.isNotEmpty()) {
-                    settingsRepository.incrementGeminiApiUsage()
+                // Fallback for AI Radio when Gemini is missing, fails, or returns no new tracks:
+                val fallback = generateFallbackRadioTracks(disliked, existingTitles, targetCount)
+                if (fallback.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
-                        musicQueueState.pending = musicQueueState.pending + fresh
+                        musicQueueState.pending = musicQueueState.pending + fallback
                     }
-                    return fresh.size
+                    return fallback.size
                 }
 
-                if (result.isFailure) {
-                    val msg = result.exceptionOrNull()?.message ?: "AI radio failed"
-                    withContext(Dispatchers.Main) { Toast.makeText(context, msg, Toast.LENGTH_LONG).show() }
-                }
                 return 0
             }
 
@@ -1110,7 +1173,7 @@ class MainActivity : ComponentActivity() {
                 val hasNextResolved = currentIndex + 1 in musicQueueState.queue.indices
 
                 // Refill Gemini suggestions in background when pending is getting low for AI radio.
-                if (musicQueueState.isAiRadio && !musicQueueState.resolvingNext && musicQueueState.pending.size <= 2) {
+                if (musicQueueState.isAiRadio && !musicQueueState.resolvingNext && musicQueueState.pending.size <= 3) {
                     musicQueueState.resolvingNext = true
                     scope.launch(Dispatchers.IO) {
                         try {
@@ -1171,8 +1234,25 @@ class MainActivity : ComponentActivity() {
 
             fun skipMusicTrack(delta: Int) {
                 if (musicQueueState.queue.isEmpty() && musicQueueState.pending.isEmpty() && !musicQueueState.resolvingTrack && !musicQueueState.resolvingNext) {
-                    Toast.makeText(context, "No tracks in queue", Toast.LENGTH_SHORT).show()
-                    return
+                    if (musicQueueState.isAiRadio) {
+                        musicQueueState.resolvingNext = true
+                        scope.launch(Dispatchers.IO) {
+                            try {
+                                refillAiRadioQueue(targetCount = 20)
+                            } finally {
+                                withContext(Dispatchers.Main) {
+                                    musicQueueState.resolvingNext = false
+                                    val p = musicQueueState.pendingSkipDelta ?: delta
+                                    musicQueueState.pendingSkipDelta = null
+                                    skipMusicTrackRef(p)
+                                }
+                            }
+                        }
+                        return
+                    } else {
+                        Toast.makeText(context, "No tracks in queue", Toast.LENGTH_SHORT).show()
+                        return
+                    }
                 }
 
                 // Drop any tracks that were disliked after they entered the queue (for example
@@ -1215,9 +1295,15 @@ class MainActivity : ComponentActivity() {
                     return
                 }
 
-                // Before first track: nothing to do.
+                // Before first track: in AI radio, loop to start of queue
                 if (target < 0) {
-                    Toast.makeText(context, "Start of queue", Toast.LENGTH_SHORT).show()
+                    if (musicQueueState.isAiRadio && musicQueueState.queue.isNotEmpty()) {
+                        musicQueueState.index = 0
+                        val meta = musicQueueState.queue[0]
+                        openMusicSong(meta.videoId, meta.title, meta.channelName, meta.artworkUrl)
+                    } else {
+                        Toast.makeText(context, "Start of queue", Toast.LENGTH_SHORT).show()
+                    }
                     return
                 }
 
@@ -1253,12 +1339,12 @@ class MainActivity : ComponentActivity() {
                                     return@withContext
                                 }
                             }
-                            if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext && !musicQueueState.isAiRadio) {
-                                musicQueueState.pendingSkipDelta = null
-                                Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
+                            if (musicQueueState.isAiRadio) {
+                                musicQueueState.pendingSkipDelta = delta
+                                ensureNextTrackReady()
                             } else if (musicQueueState.pending.isEmpty() && !musicQueueState.resolvingNext) {
                                 musicQueueState.pendingSkipDelta = null
-                                Toast.makeText(context, "No more radio tracks found", Toast.LENGTH_SHORT).show()
+                                Toast.makeText(context, "End of queue", Toast.LENGTH_SHORT).show()
                             } else {
                                 // Suggestions may still be loading; retry when ready.
                                 musicQueueState.pendingSkipDelta = delta
@@ -1290,16 +1376,25 @@ class MainActivity : ComponentActivity() {
                     }
                     withContext(Dispatchers.Main) {
                         if (added <= 0 && musicQueueState.pending.isEmpty() && currentIndex + 1 !in musicQueueState.queue.indices) {
-                            musicQueueState.pendingSkipDelta = null
-                            Toast.makeText(context, "No more radio tracks found", Toast.LENGTH_SHORT).show()
-                        } else {
-                            val pending = musicQueueState.pendingSkipDelta
-                            if (pending != null) {
-                                musicQueueState.pendingSkipDelta = null
-                                skipMusicTrackRef(pending)
-                            } else {
-                                ensureNextTrackReady()
+                            val disliked = effectiveDislikedSongKeys()
+                            val recyclable = musicQueueState.queue.filterNot {
+                                SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId)
                             }
+                            if (recyclable.isNotEmpty()) {
+                                val pick = recyclable.shuffled().firstOrNull() ?: recyclable.first()
+                                val pIndex = musicQueueState.queue.indexOfFirst { it.videoId == pick.videoId }.coerceAtLeast(0)
+                                musicQueueState.index = pIndex
+                                openMusicSong(pick.videoId, pick.title, pick.channelName, pick.artworkUrl)
+                                musicQueueState.pendingSkipDelta = null
+                                return@withContext
+                            }
+                        }
+                        val pending = musicQueueState.pendingSkipDelta
+                        if (pending != null) {
+                            musicQueueState.pendingSkipDelta = null
+                            skipMusicTrackRef(pending)
+                        } else {
+                            ensureNextTrackReady()
                         }
                     }
                 }
