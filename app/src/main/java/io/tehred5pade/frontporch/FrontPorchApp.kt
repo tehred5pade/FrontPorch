@@ -50,7 +50,13 @@ data class ResolvedShortStream(
     val userAgent: String = "",
     val cookieHeader: String? = null,
     /** False when no track in the preferred language was available (only original/default audio). */
-    val hasPreferredAudio: Boolean = false
+    val hasPreferredAudio: Boolean = false,
+    /**
+     * False when the chosen audio carried no language label at all (single
+     * unlabeled original). Callers with a specific language selected should
+     * then also require the title to read as that language before playing.
+     */
+    val audioLanguageKnown: Boolean = true
 )
 
 class FrontPorchApp : Application(), SingletonImageLoader.Factory {
@@ -296,10 +302,30 @@ suspend fun fetchVisitorData(okHttpClient: OkHttpClient): String? = withContext(
  */
 private fun hasMatchingAudioTrack(root: JSONObject, preferredAudioLanguage: String): Boolean = true
 
+/**
+ * Dispatcher for Shorts stream resolution (player POSTs, playability probes,
+ * Invidious lookups). Deliberately separate from the shared API client's
+ * dispatcher (4 requests/host): at swipe time, feed gathering, audio-pivot and
+ * identity lookups could otherwise occupy every youtubei slot ahead of the
+ * resolve that gates first frame. Connection pool is still shared.
+ */
+val shortsResolveDispatcher: okhttp3.Dispatcher = okhttp3.Dispatcher().apply {
+    maxRequests = 32
+    maxRequestsPerHost = 16
+}
+
 @Volatile
 private var cachedPlayerVisitorData: String? = null
 @Volatile
 private var cachedPlayerCookie: String? = null
+
+// When the sw.js_data session fetch fails we used to retry it on EVERY Short
+// resolve, re-paying up to the 7s call timeout per Short for the whole
+// session. Remember the failure briefly instead: fall back to the static
+// token without touching the network until the cooldown passes.
+@Volatile
+private var playerSessionFailedAtMs: Long = 0L
+private const val PLAYER_SESSION_FAILURE_COOLDOWN_MS = 60_000L
 
 // Last-resort token if the sw.js_data fetch below fails. It was previously the
 // *initial* cached value, which meant the real session fetch never ran and every
@@ -320,7 +346,11 @@ internal fun cachedPlayerSession(): Pair<String?, String?> =
 
 internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
     cachedPlayerVisitorData?.let { return it to cachedPlayerCookie }
-    return runCatching {
+    val failedAt = playerSessionFailedAtMs
+    if (failedAt > 0L && System.currentTimeMillis() - failedAt < PLAYER_SESSION_FAILURE_COOLDOWN_MS) {
+        return FALLBACK_PLAYER_VISITOR to null
+    }
+    val result = runCatching {
         val request = okhttp3.Request.Builder()
             .url("https://www.youtube.com/sw.js_data")
             .header(
@@ -346,6 +376,51 @@ internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, Strin
             }
         }
     }.getOrDefault(FALLBACK_PLAYER_VISITOR to null)
+    if (cachedPlayerVisitorData == null) {
+        playerSessionFailedAtMs = System.currentTimeMillis()
+    } else {
+        playerSessionFailedAtMs = 0L
+    }
+    return result
+}
+
+/**
+ * Checks an HLS master playlist's audio renditions for the preferred language.
+ * Returns (hasPreferred, languageKnown): when the manifest cannot be read or
+ * has no labeled renditions, hasPreferred is true (do not hide on an infra
+ * miss — the same "unlabeled original" rule the adaptive path uses) and
+ * languageKnown is false so callers can fall back to the title-language check.
+ * Returns false for hasPreferred only when labeled renditions exist and none match.
+ */
+private fun hlsAudioLanguageInfo(
+    manifestUrl: String,
+    client: OkHttpClient,
+    userAgent: String,
+    preferredAudioLanguage: String
+): Pair<Boolean, Boolean> {
+    val bounded = client.newBuilder()
+        .callTimeout(3, java.util.concurrent.TimeUnit.SECONDS)
+        .build()
+    val body = runCatching {
+        bounded.newCall(
+            okhttp3.Request.Builder()
+                .url(manifestUrl)
+                .header("User-Agent", userAgent)
+                .get()
+                .build()
+        ).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.string() else null
+        }
+    }.getOrNull() ?: return true to false
+    val audioLanguages = Regex("""LANGUAGE="([^"]+)"""").findAll(body)
+        .map { it.groupValues.getOrNull(1).orEmpty() }
+        .filter { it.isNotBlank() }
+        .toList()
+    if (audioLanguages.isEmpty()) return true to false
+    val hasPreferred = audioLanguages.any { language ->
+        AudioLanguageMatcher.matches(preferredAudioLanguage, language, null)
+    }
+    return hasPreferred to true
 }
 
 suspend fun resolveShortStream(
@@ -363,8 +438,11 @@ suspend fun resolveShortStream(
     }
 
     // Shorts must start quickly. A dead/bot-gated client should fail in a couple of seconds
-    // instead of holding the shared API client's 20s call timeout.
+    // instead of holding the shared API client's 20s call timeout. Resolution also runs
+    // on its own dispatcher (see shortsResolveDispatcher) so feed/browse/pivot traffic
+    // sharing the API client's 4-per-host budget cannot queue ahead of player requests.
     val playerClient = okHttpClient.newBuilder()
+        .dispatcher(shortsResolveDispatcher)
         .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
         .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
         .build()
@@ -595,7 +673,8 @@ suspend fun resolveShortStream(
                         // even when the creator's original audio was the
                         // preferred language. Labeled non-matching tracks (score
                         // 2 with metadata) still report false and are skipped.
-                        hasPreferredAudio = bestAudioScore >= 3 || bestAudioUnlabeled
+                        hasPreferredAudio = bestAudioScore >= 3 || bestAudioUnlabeled,
+                        audioLanguageKnown = !bestAudioUnlabeled
                     ))
                 }
             }
@@ -604,7 +683,17 @@ suspend fun resolveShortStream(
             //    extra manifest round-trip delays first frame when a direct URL is available.
             val hls = streamingData.optString("hlsManifestUrl")
             if (hls.isNotEmpty()) {
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = true))
+                // An HLS master playlist may carry only a non-preferred audio
+                // rendition. Claiming preferred unconditionally let such Shorts
+                // through the language gate with the wrong-language audio.
+                // ExoPlayer still picks the preferred rendition itself when one
+                // exists; this only decides whether the Short passes the gate.
+                val (hasPreferred, audioKnown) = if (!preferSpecificAudio) {
+                    true to true
+                } else {
+                    hlsAudioLanguageInfo(hls, playerClient, userAgent, preferredAudioLanguage)
+                }
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(hls), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = hasPreferred, audioLanguageKnown = audioKnown))
             }
 
             // A specific dub was requested and no adaptive pair was available: a muxed
@@ -615,7 +704,7 @@ suspend fun resolveShortStream(
                 // the Short); in auto mode they are the default audio. (The
                 // adaptive path above is where unlabeled originals pass: a dub,
                 // when one exists, is labeled and wins the scoring there.)
-                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = !preferSpecificAudio))
+                return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = !preferSpecificAudio, audioLanguageKnown = false))
             }
         }
 

@@ -117,19 +117,26 @@ object PlaybackSessionHolder {
         videoId: String,
         title: String,
         channelName: String,
-        kind: PlaybackKind = PlaybackKind.VIDEO
+        kind: PlaybackKind = PlaybackKind.VIDEO,
+        isLiked: Boolean = false,
+        isDisliked: Boolean = false
     ) {
         releaseWebViewOnly()
         if (activeExoPlayer !== exoPlayer) {
             stopExoPlayerOnly()
         }
         activeExoPlayer = exoPlayer
+        val existing = _nowPlaying.value
+        val finalLiked = if (existing?.videoId == videoId && (existing.isLiked || existing.isDisliked)) existing.isLiked else isLiked
+        val finalDisliked = if (existing?.videoId == videoId && (existing.isLiked || existing.isDisliked)) existing.isDisliked else isDisliked
         _nowPlaying.value = NowPlayingMeta(
             videoId = videoId,
             title = title,
             channelName = channelName,
             isPlaying = true,
-            kind = kind
+            kind = kind,
+            isLiked = finalLiked,
+            isDisliked = finalDisliked
         )
         FrontPorchMediaService.instance?.attachPlayer(exoPlayer, title, channelName)
         startForegroundService(context)

@@ -418,12 +418,15 @@ fun DraggableVideoPlayerOverlay(
                 }
             }
 
-        // 1. Comments layer - unmounted once docked so vertical feed scrolls and
-        //    horizontal tab swipes pass straight through above the mini-player.
+        // 1. Comments layer - unmounted once it has faded out (alpha hits 0 at
+        //    p = 0.4) so vertical feed scrolls, pull-to-refresh, and horizontal
+        //    tab swipes pass straight through above the mini-player instead of
+        //    being swallowed by the invisible comments list for the rest of
+        //    the collapse animation.
         //    It carries its own background (instead of a full-screen scrim) so the
         //    feed behind the player stays visible around it while the player is
         //    dragged down, rather than the whole screen going black.
-        if (!isLandscape && !isMinimized) {
+        if (!isLandscape && p <= 0.4f) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()

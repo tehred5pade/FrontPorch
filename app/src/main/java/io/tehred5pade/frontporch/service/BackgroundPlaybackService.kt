@@ -13,6 +13,9 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.PorterDuff
+import android.graphics.PorterDuffColorFilter
+import androidx.core.content.ContextCompat
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
@@ -502,10 +505,8 @@ class BackgroundPlaybackService : Service() {
             // which resolves to the adaptive-icon XML on API 26+: invalid as a
             // small icon, so the notification rendered blank or was dropped.
             .setSmallIcon(R.drawable.ic_stat_frontporch)
-            // No thumbnail for videos; artwork is for music/podcast rows only.
-            .setLargeIcon(
-                if (meta.kind == PlaybackSessionHolder.PlaybackKind.VIDEO) null else artwork
-            )
+            // No thumbnail on notifications.
+            .setLargeIcon(null as Bitmap?)
             .setContentTitle(meta.title.ifBlank { "Playing video" })
             .setContentText(meta.channelName)
             .setContentIntent(openAppIntent)
@@ -516,6 +517,18 @@ class BackgroundPlaybackService : Service() {
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+
+        if (meta.hasPrevious) {
+            builder.addAction(R.drawable.ic_media_previous, "Previous", servicePendingIntent(ACTION_PREV, 101))
+        }
+        builder.addAction(R.drawable.ic_media_rewind, "Rewind", servicePendingIntent(ACTION_REWIND_10, 102))
+        val playPauseIcon = if (meta.isPlaying) R.drawable.ic_media_pause else R.drawable.ic_media_play
+        val playPauseLabel = if (meta.isPlaying) "Pause" else "Play"
+        builder.addAction(playPauseIcon, playPauseLabel, servicePendingIntent(ACTION_TOGGLE_PLAY, 103))
+        builder.addAction(R.drawable.ic_media_forward, "Fast Forward", servicePendingIntent(ACTION_FORWARD_10, 104))
+        if (meta.hasNext) {
+            builder.addAction(R.drawable.ic_media_next, "Next", servicePendingIntent(ACTION_NEXT, 105))
+        }
 
         // Collapsed-notification progress line (the expanded big-content view has
         // its own bar below). Indeterminate while the duration is still unknown.
@@ -547,13 +560,16 @@ class BackgroundPlaybackService : Service() {
         // Expanded controls are a custom RemoteViews layout rather than platform
         // actions: Samsung/AOSP render at most 3 plain actions inline, but the
         // per-kind rows need up to 7 buttons (music like/dislike included).
-        builder.setCustomBigContentView(buildExpandedRemoteViews(meta, artwork))
+        val collapsedViews = buildExpandedRemoteViews(meta, artwork, isExpanded = false)
+        val expandedViews = buildExpandedRemoteViews(meta, artwork, isExpanded = true)
+        builder.setCustomContentView(collapsedViews)
+        builder.setCustomBigContentView(expandedViews)
 
         return builder.build()
     }
 
     /**
-     * Per-kind expanded controls:
+     * Per-kind controls:
      *  - VIDEO (single): rewind, play/pause, fast-forward; no artwork thumbnail.
      *  - VIDEO (playlist, i.e. a queue exists): previous, rewind, play/pause,
      *    fast-forward, next.
@@ -563,16 +579,15 @@ class BackgroundPlaybackService : Service() {
      */
     private fun buildExpandedRemoteViews(
         meta: PlaybackSessionHolder.NowPlayingMeta,
-        artwork: Bitmap?
+        artwork: Bitmap?,
+        isExpanded: Boolean = true
     ): RemoteViews {
-        // Samsung insets expanded custom content to the title column (after the
-        // header icon), so a centered row lands ~28dp right of screen center
-        // (measured on-device: Play slot center 818px vs screen 720px). The
-        // Samsung layout variant compensates with negative start padding.
-        val layoutRes = if (Build.MANUFACTURER.equals("samsung", ignoreCase = true)) {
-            R.layout.notification_media_expanded_samsung
-        } else {
-            R.layout.notification_media_expanded
+        val isSamsung = Build.MANUFACTURER.equals("samsung", ignoreCase = true)
+        val layoutRes = when {
+            isExpanded && isSamsung -> R.layout.notification_media_expanded_samsung
+            isExpanded -> R.layout.notification_media_expanded
+            isSamsung -> R.layout.notification_media_collapsed_samsung
+            else -> R.layout.notification_media_collapsed
         }
         val views = RemoteViews(packageName, layoutRes)
         val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
@@ -590,45 +605,26 @@ class BackgroundPlaybackService : Service() {
         views.setTextColor(R.id.expanded_title, titleColor)
         views.setTextColor(R.id.expanded_subtitle, subtitleColor)
 
-        // Playback progress row. RemoteViews has no seek gesture for a ProgressBar,
-        // so this is display-only; the rewind/fast-forward buttons do the seeking.
-        val durationSec = (meta.durationMs / 1_000L).toInt()
-        views.setViewVisibility(R.id.expanded_progress_row, View.VISIBLE)
-        views.setTextViewText(R.id.expanded_elapsed, formatPlaybackTime(meta.positionMs))
-        views.setTextColor(R.id.expanded_elapsed, subtitleColor)
-        views.setTextViewText(
-            R.id.expanded_remaining,
-            if (durationSec > 0) "-" + formatPlaybackTime(meta.durationMs - meta.positionMs) else "--:--"
-        )
-        views.setTextColor(R.id.expanded_remaining, subtitleColor)
-        // Drawn as a bitmap tinted with the user's selected highlight color:
-        // RemoteViews cannot retint a ProgressBar drawable on API < 31, and a
-        // bitmap also lets the buffered-ahead shade update on the same 1s
-        // reposts (bufferedMs is deliberately not in PostedSnapshot, so fast
-        // whole-song buffering can't repost the notification 5x/sec).
-        views.setImageViewBitmap(
-            R.id.expanded_progress,
-            progressBitmap(meta, themePrefs.getHighlightColor())
-        )
-
-        val showArtwork = meta.kind != PlaybackSessionHolder.PlaybackKind.VIDEO && artwork != null
-        if (showArtwork) {
-            views.setViewVisibility(R.id.expanded_art, View.VISIBLE)
-            views.setImageViewBitmap(R.id.expanded_art, artwork)
-        } else {
-            views.setViewVisibility(R.id.expanded_art, View.GONE)
+        // Playback progress row (present in expanded view only).
+        runCatching {
+            val durationSec = (meta.durationMs / 1_000L).toInt()
+            views.setViewVisibility(R.id.expanded_progress_row, View.VISIBLE)
+            views.setTextViewText(R.id.expanded_elapsed, formatPlaybackTime(meta.positionMs))
+            views.setTextColor(R.id.expanded_elapsed, subtitleColor)
+            views.setTextViewText(
+                R.id.expanded_remaining,
+                if (durationSec > 0) "-" + formatPlaybackTime(meta.durationMs - meta.positionMs) else "--:--"
+            )
+            views.setTextColor(R.id.expanded_remaining, subtitleColor)
+            views.setImageViewBitmap(
+                R.id.expanded_progress,
+                progressBitmap(meta, themePrefs.getHighlightColor())
+            )
         }
 
-        // Frosted backdrop: blurred artwork + readability scrim behind the whole
-        // expanded view (the notification equivalent of the in-app Haze tab bar;
-        // Android offers no live backdrop blur for notification windows).
-        val bgBitmap = blurredBackground(meta, artwork, night)
-        if (bgBitmap != null) {
-            views.setViewVisibility(R.id.expanded_bg, View.VISIBLE)
-            views.setImageViewBitmap(R.id.expanded_bg, bgBitmap)
-        } else {
-            views.setViewVisibility(R.id.expanded_bg, View.GONE)
-        }
+        // Thumbnails and artwork backgrounds are hidden for all notifications.
+        views.setViewVisibility(R.id.expanded_art, View.GONE)
+        views.setViewVisibility(R.id.expanded_bg, View.GONE)
 
         val isMusic = meta.kind == PlaybackSessionHolder.PlaybackKind.MUSIC
         views.setViewVisibility(R.id.btn_dislike, if (isMusic) View.VISIBLE else View.GONE)
@@ -648,19 +644,19 @@ class BackgroundPlaybackService : Service() {
         // Transport icons tinted for the current shade theme. Like/dislike use
         // the exact in-app tints (see feedbackColors) so the feedback state is
         // readable at a glance — the previous dim-vs-full alpha was not.
-        listOf(R.id.btn_prev, R.id.btn_rew, R.id.btn_ff, R.id.btn_next)
-            .forEach { views.setInt(it, "setColorFilter", iconTint) }
-        views.setInt(R.id.btn_playpause, "setColorFilter", iconTint)
-        views.setInt(
-            R.id.btn_like,
-            "setColorFilter",
-            if (meta.isLiked) likedColor else unselectedColor
+        views.setImageViewBitmap(R.id.btn_prev, createTintedBitmap(R.drawable.ic_media_previous, iconTint))
+        views.setImageViewBitmap(R.id.btn_rew, createTintedBitmap(R.drawable.ic_media_rewind, iconTint))
+        views.setImageViewBitmap(
+            R.id.btn_playpause,
+            createTintedBitmap(if (meta.isPlaying) R.drawable.ic_media_pause else R.drawable.ic_media_play, iconTint)
         )
-        views.setInt(
-            R.id.btn_dislike,
-            "setColorFilter",
-            if (meta.isDisliked) dislikedColor else unselectedColor
-        )
+        views.setImageViewBitmap(R.id.btn_ff, createTintedBitmap(R.drawable.ic_media_forward, iconTint))
+        views.setImageViewBitmap(R.id.btn_next, createTintedBitmap(R.drawable.ic_media_next, iconTint))
+
+        val likedTint = if (meta.isLiked) likedColor else unselectedColor
+        val dislikedTint = if (meta.isDisliked) dislikedColor else unselectedColor
+        views.setImageViewBitmap(R.id.btn_like, createTintedBitmap(R.drawable.ic_media_like, likedTint))
+        views.setImageViewBitmap(R.id.btn_dislike, createTintedBitmap(R.drawable.ic_media_dislike, dislikedTint))
 
         views.setOnClickPendingIntent(R.id.btn_dislike, servicePendingIntent(ACTION_DISLIKE, 8))
         views.setOnClickPendingIntent(R.id.btn_prev, servicePendingIntent(ACTION_PREV, 1))
@@ -670,6 +666,19 @@ class BackgroundPlaybackService : Service() {
         views.setOnClickPendingIntent(R.id.btn_next, servicePendingIntent(ACTION_NEXT, 4))
         views.setOnClickPendingIntent(R.id.btn_like, servicePendingIntent(ACTION_LIKE, 7))
         return views
+    }
+
+    private fun createTintedBitmap(drawableResId: Int, colorInt: Int): Bitmap {
+        val drawable = ContextCompat.getDrawable(this, drawableResId)?.mutate()
+            ?: return Bitmap.createBitmap(1, 1, Bitmap.Config.ARGB_8888)
+        drawable.colorFilter = PorterDuffColorFilter(colorInt, PorterDuff.Mode.SRC_IN)
+        val w = drawable.intrinsicWidth.coerceAtLeast(1)
+        val h = drawable.intrinsicHeight.coerceAtLeast(1)
+        val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        val canvas = Canvas(bitmap)
+        drawable.setBounds(0, 0, canvas.width, canvas.height)
+        drawable.draw(canvas)
+        return bitmap
     }
 
     /**

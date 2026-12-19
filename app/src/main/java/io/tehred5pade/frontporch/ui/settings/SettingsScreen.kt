@@ -150,6 +150,18 @@ private fun SettingsText(
     )
 }
 
+@Composable
+private fun SettingsSectionHeader(title: String) {
+    SettingsText(
+        text = title,
+        style = MaterialTheme.typography.titleLarge.copy(
+            fontWeight = FontWeight.Bold,
+            color = MaterialTheme.colorScheme.primary
+        ),
+        modifier = Modifier.padding(top = 12.dp, bottom = 0.dp)
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun SettingsScreen(
@@ -183,6 +195,7 @@ fun SettingsScreen(
     onGeminiApiKeyChanged: (String) -> Unit = {},
     onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
     onPodcastAutoDownloadChanged: (Boolean) -> Unit = {},
+    onAudioDownloadUriChanged: (String) -> Unit = {},
     onNavigateToChannels: () -> Unit = {},
     playlistStore: PlaylistStore,
     onImportUri: suspend (Uri) -> Result<ImportCounts> = { Result.success(ImportCounts(0, 0)) },
@@ -199,6 +212,7 @@ fun SettingsScreen(
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> }
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     val isTv = remember(context) { context.isTvDevice() }
 
@@ -207,6 +221,8 @@ fun SettingsScreen(
     }
 
     var showSponsorBlockSubMenu by remember { mutableStateOf(false) }
+    var showManageShortsDialog by remember { mutableStateOf(false) }
+    var showClearShortsConfirmation by remember { mutableStateOf(false) }
 
     val speedOverlayPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -256,7 +272,8 @@ fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(16.dp),
         modifier = Modifier.fillMaxSize()
     ) {
-        // Stream & Download Quality Section (2 columns: Wi-Fi vs Mobile)
+        // --- 1. Video Settings ---
+        item { SettingsSectionHeader("Video Settings") }
         item {
             QualitySettingsCard(
                 wifiQualityHeight = userSettings.wifiStreamMaxHeight,
@@ -275,8 +292,6 @@ fun SettingsScreen(
                 onAllowHighResContentChanged = onAllowHighResContentChanged
             )
         }
-
-        // 2.4. Auto-Delete Missing Video Downloads
         item {
             AutoDeleteDownloadsSettingsCard(
                 autoDeleteEnabled = userSettings.autoDeleteUnavailableDownloads,
@@ -284,7 +299,8 @@ fun SettingsScreen(
             )
         }
 
-        // 2.5. Music Stream & Download Quality
+        // --- 2. Music Settings ---
+        item { SettingsSectionHeader("Music Settings") }
         item {
             MusicQualityCard(
                 wifiStreamQuality = userSettings.wifiMusicQuality,
@@ -297,16 +313,12 @@ fun SettingsScreen(
                 onMobileDownloadQualitySelected = onMobileMusicDownloadQualityChanged
             )
         }
-
-        // 2.5. Tab Bar Sections (Enable / Disable tabs)
         item {
-            TabBarSettingsCard(
-                enabledTabs = userSettings.enabledTabs,
-                onEnabledTabsChanged = onEnabledTabsChanged
+            MusicFolderSelectionCard(
+                currentUri = userSettings.audioDownloadTreeUri,
+                onUriSelected = onAudioDownloadUriChanged
             )
         }
-
-        // 2.6. Gemini AI (AI Radio Station)
         item {
             GeminiSettingsCard(
                 apiKey = userSettings.geminiApiKey,
@@ -315,7 +327,151 @@ fun SettingsScreen(
             )
         }
 
-        // 2.7. Podcast Updates (Apple Podcasts)
+        // --- 3. YouTube Shorts settings ---
+        item { SettingsSectionHeader("YouTube Shorts settings") }
+        if (!isTv) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        SettingsText(
+                            text = "Shorts likes and dislike management",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        val feedbackCount = userSettings.likedShortIds.size + userSettings.dislikedShortIds.size
+                        SettingsText(
+                            text = "Manage or delete individual Shorts you've liked or disliked, or reset your learned Shorts recommendation profile ($feedbackCount item${if (feedbackCount == 1) "" else "s"}).",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedButton(
+                                onClick = { showManageShortsDialog = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                SettingsText(
+                                    text = "Manage Likes & Dislikes",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+
+                            OutlinedButton(
+                                onClick = { showClearShortsConfirmation = true },
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                SettingsText(
+                                    text = "Clear All Feedback",
+                                    modifier = Modifier.fillMaxWidth(),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
+                        SettingsText(
+                            text = "Seed Channels",
+                            style = MaterialTheme.typography.titleMedium
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        SettingsText(
+                            text = "Manually add a creator handle or URL to seed 1-hop recommendations.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+
+                        var seedInput by remember { mutableStateOf("") }
+                        var isAddingSeed by remember { mutableStateOf(false) }
+
+                        Row(
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            OutlinedTextField(
+                                value = seedInput,
+                                onValueChange = { seedInput = it },
+                                placeholder = { Text("@handle or URL") },
+                                singleLine = true,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Button(
+                                onClick = {
+                                    val input = seedInput.trim()
+                                    if (input.isNotBlank()) {
+                                        isAddingSeed = true
+                                        onAddManualSeedChannel(input) { _ ->
+                                            isAddingSeed = false
+                                            seedInput = ""
+                                        }
+                                    }
+                                },
+                                enabled = seedInput.isNotBlank() && !isAddingSeed
+                            ) {
+                                Text(if (isAddingSeed) "Adding..." else "Add Seed")
+                            }
+                        }
+
+                        val seedChannels = userSettings.manualSeedChannels
+                        if (seedChannels.isNotEmpty()) {
+                            Spacer(modifier = Modifier.height(12.dp))
+                            SettingsText(
+                                text = "Active Seed Channels:",
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            seedChannels.forEach { entry ->
+                                val parts = entry.split("|")
+                                val channelId = parts.getOrNull(0).orEmpty()
+                                val title = parts.getOrNull(1)?.takeIf { it.isNotBlank() } ?: channelId
+                                val handle = parts.getOrNull(2).orEmpty()
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(vertical = 4.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        SettingsText(title, style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold))
+                                        if (handle.isNotBlank()) {
+                                            SettingsText(handle, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                    IconButton(onClick = { onRemoveManualSeedChannel(channelId) }) {
+                                        Icon(Icons.Filled.Delete, contentDescription = "Remove seed", tint = MaterialTheme.colorScheme.error)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // --- 4. Podcast Settings ---
+        item { SettingsSectionHeader("Podcast Settings") }
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -340,7 +496,6 @@ fun SettingsScreen(
                             .fillMaxWidth()
                             .clip(RoundedCornerShape(8.dp))
                             .clickable { onPodcastAutoRefreshChanged(!userSettings.podcastAutoRefreshEnabled) }
-                            .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                             .padding(vertical = 4.dp, horizontal = 4.dp)
                     ) {
                         SettingsText(
@@ -361,7 +516,6 @@ fun SettingsScreen(
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable { onPodcastAutoDownloadChanged(!userSettings.podcastAutoDownloadEnabled) }
-                                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
                                 .padding(vertical = 4.dp, horizontal = 4.dp)
                         ) {
                             SettingsText(
@@ -379,40 +533,8 @@ fun SettingsScreen(
             }
         }
 
-        // 3. Import Subscriptions Section
-        item {
-            NewPipeImportSettingsSection(
-                subscriptions = subscriptions,
-                highlightColor = highlightColor,
-                onImportUri = onImportUri,
-                onNavigateToChannels = onNavigateToChannels
-            )
-        }
-
-        // 3.5. Full Backup & Restore Section
-        item {
-            FullBackupSettingsSection(
-                userSettings = userSettings,
-                highlightColor = highlightColor,
-                playlistStore = playlistStore,
-                recommendationDao = recommendationDao,
-                onDeleteShortFeedback = onDeleteShortFeedback,
-                onDeleteShortFeedbacks = onDeleteShortFeedbacks,
-                onClearShortsFeedback = onClearShortsFeedback,
-                onAddManualSeedChannel = onAddManualSeedChannel,
-                onRemoveManualSeedChannel = onRemoveManualSeedChannel
-            )
-        }
-
-        // 4. SponsorBlock Section (Toggle + Make Adjustments Button)
-        item {
-            SponsorBlockMainCard(
-                onSponsorBlockChanged = onSponsorBlockChanged,
-                onClickMakeAdjustments = { showSponsorBlockSubMenu = true }
-            )
-        }
-
-        // 6. Appearance & Themes Section
+        // --- 5. Theme Settings ---
+        item { SettingsSectionHeader("Theme Settings") }
         item {
             ThemeSelectorCard(
                 selectedBackground = backgroundTheme,
@@ -424,7 +546,14 @@ fun SettingsScreen(
             )
         }
 
-        // 7. Player Gesture Controls Section (Mobile only)
+        // --- 6. App Settings ---
+        item { SettingsSectionHeader("App Settings") }
+        item {
+            SponsorBlockMainCard(
+                onSponsorBlockChanged = onSponsorBlockChanged,
+                onClickMakeAdjustments = { showSponsorBlockSubMenu = true }
+            )
+        }
         if (!isTv) {
             item {
                 Surface(
@@ -466,8 +595,6 @@ fun SettingsScreen(
                 }
             }
         }
-
-        // 8. Speed & speed-limit driving overlay
         item {
             Surface(
                 color = MaterialTheme.colorScheme.surfaceVariant,
@@ -507,19 +634,41 @@ fun SettingsScreen(
                 }
             }
         }
-
-        // 9. Audio Language Selection
         item {
-            Spacer(modifier = Modifier.height(16.dp))
             AudioLanguageSettingsCard(
                 selectedLanguage = userSettings.preferredAudioLanguage,
                 onLanguageSelected = onPreferredAudioLanguageChanged
             )
         }
-
-        // 10. App Updates (GitHub Releases / APK installer)
         item {
-            Spacer(modifier = Modifier.height(16.dp))
+            TabBarSettingsCard(
+                enabledTabs = userSettings.enabledTabs,
+                onEnabledTabsChanged = onEnabledTabsChanged
+            )
+        }
+        item {
+            NewPipeImportSettingsSection(
+                subscriptions = subscriptions,
+                highlightColor = highlightColor,
+                onImportUri = onImportUri,
+                onNavigateToChannels = onNavigateToChannels
+            )
+        }
+        item {
+            FullBackupSettingsSection(
+                userSettings = userSettings,
+                highlightColor = highlightColor,
+                playlistStore = playlistStore,
+                recommendationDao = recommendationDao,
+                onDeleteShortFeedback = onDeleteShortFeedback,
+                onDeleteShortFeedbacks = onDeleteShortFeedbacks,
+                onClearShortsFeedback = onClearShortsFeedback,
+                onAddManualSeedChannel = onAddManualSeedChannel,
+                onRemoveManualSeedChannel = onRemoveManualSeedChannel
+            )
+        }
+        item {
+            Spacer(modifier = Modifier.height(8.dp))
             UpdateSettingsSection()
         }
     }
@@ -528,6 +677,46 @@ fun SettingsScreen(
     if (showSponsorBlockSubMenu) {
         SponsorBlockSubMenuDialog(
             onDismiss = { showSponsorBlockSubMenu = false }
+        )
+    }
+
+    if (showManageShortsDialog) {
+        ShortsFeedbackManagementDialog(
+            userSettings = userSettings,
+            recommendationDao = recommendationDao,
+            onDeleteFeedback = onDeleteShortFeedback,
+            onDeleteMultipleFeedback = onDeleteShortFeedbacks,
+            onDismiss = { showManageShortsDialog = false }
+        )
+    }
+
+    if (showClearShortsConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showClearShortsConfirmation = false },
+            title = { Text("Clear Shorts feedback?") },
+            text = {
+                Text(
+                    "Removes every liked or disliked Short, unblocks Shorts channels, and resets " +
+                        "the learned Shorts recommendations. This cannot be undone."
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showClearShortsConfirmation = false
+                        scope.launch {
+                            runCatching { onClearShortsFeedback() }
+                        }
+                    }
+                ) {
+                    Text("Clear")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearShortsConfirmation = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }
@@ -625,11 +814,6 @@ fun QualitySettingsCard(
             SettingsText(
                 text = if (isTv) "Stream Quality" else "Stream & Download Quality",
                 style = MaterialTheme.typography.titleMedium
-            )
-            SettingsText(
-                text = if (isTv) "Select stream resolution and frame rate." else "Stream supports Auto based on connection speed. Downloads use the exact resolution and frame rate selected.",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
             Row(
@@ -1022,6 +1206,83 @@ fun MusicQualityCard(
                     )
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun MusicFolderSelectionCard(
+    currentUri: String?,
+    onUriSelected: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val launcher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            }
+            onUriSelected(uri.toString())
+        }
+    }
+
+    val displayFolder = remember(currentUri) {
+        if (currentUri.isNullOrBlank()) "No custom folder selected"
+        else {
+            val decoded = Uri.decode(currentUri)
+            when {
+                decoded.contains("primary%3A") || decoded.contains("primary:") -> {
+                    val sub = decoded.substringAfter("primary:").substringAfter("primary%3A").trim('/')
+                    if (sub.isNotBlank()) "Internal Storage > ${sub.replace("%2F", " > ").replace("/", " > ")}"
+                    else "Internal Storage"
+                }
+                decoded.contains("tree/") -> {
+                    val sub = decoded.substringAfter("tree/").substringBefore(":")
+                    "External Storage ($sub)"
+                }
+                else -> "Custom Folder"
+            }
+        }
+    }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp)
+        ) {
+            SettingsText(
+                text = "Music Download Folder",
+                style = MaterialTheme.typography.titleMedium
+            )
+            SettingsText(
+                text = "Selected: $displayFolder",
+                style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = MaterialTheme.colorScheme.primary
+            )
+            Button(
+                onClick = { launcher.launch(null) },
+                shape = RoundedCornerShape(8.dp)
+            ) {
+                Text("Select Folder")
+            }
+            SettingsText(
+                text = "How to add music files:\n" +
+                    "• Supported formats: .mp3, .m4a, .aac\n" +
+                    "• Naming structure: \"Artist - Song Title.mp3\" (or \"Song Title.mp3\")\n" +
+                    "The app automatically scans this folder, parses artist/title, and fetches Apple iTunes album artwork.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
         }
     }
 }
@@ -1587,22 +1848,36 @@ fun NewPipeImportSettingsSection(
                 }
             }
 
-
-
             Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = onNavigateToChannels,
-                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                modifier = Modifier.fillMaxWidth()
             ) {
-                SettingsText("Manage Channels", maxLines = 1)
-            }
+                OutlinedButton(
+                    onClick = onNavigateToChannels,
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                ) {
+                    SettingsText(
+                        text = "Manage Channels",
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
 
-            Spacer(modifier = Modifier.height(8.dp))
-            OutlinedButton(
-                onClick = { regenerateOpml() },
-                modifier = Modifier.fillMaxWidth().then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
-            ) {
-                SettingsText("Regenerate OPML", maxLines = 1)
+                OutlinedButton(
+                    onClick = { regenerateOpml() },
+                    modifier = Modifier.weight(1f).then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                ) {
+                    SettingsText(
+                        text = "Regenerate OPML",
+                        modifier = Modifier.fillMaxWidth(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                }
             }
 
             if (statusMessage != null) {
@@ -1648,7 +1923,8 @@ fun NewPipeImportSettingsSection(
                         ).apply {
                             flags = Intent.FLAG_ACTIVITY_NEW_TASK
                         }
-                        context.startActivity(intent)
+                        val ctx = context as android.content.Context
+                        ctx.startActivity(intent)
                     }
                 ) {
                     Text("Open link")
@@ -2392,7 +2668,7 @@ fun GeminiSettingsCard(
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             SettingsText(
-                text = "Gemini AI API Key (AI Radio Station)",
+                text = "AI Radio",
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
             )
             SettingsText(
@@ -2608,12 +2884,12 @@ private fun AutoDeleteDownloadsSettingsCard(
         ) {
             Column(modifier = Modifier.weight(1f)) {
                 SettingsText(
-                    text = "Auto-Delete Missing Video Downloads",
+                    text = "Auto-Delete Video Downloads After Watching Video",
                     style = MaterialTheme.typography.titleMedium
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 SettingsText(
-                    text = "Automatically remove entries when downloaded video files are missing from storage, continuing seamlessly onto the next video during Play All.",
+                    text = "Automatically removes video after viewing 90% or more of video when closing video or continuing playlist.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

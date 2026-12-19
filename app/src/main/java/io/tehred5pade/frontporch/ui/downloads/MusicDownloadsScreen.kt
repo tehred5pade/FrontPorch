@@ -1,6 +1,13 @@
 package io.tehred5pade.frontporch.ui.downloads
 
+import android.content.res.Configuration
 import android.graphics.BitmapFactory
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.ui.platform.LocalConfiguration
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
@@ -143,6 +150,15 @@ fun MusicDownloadsScreen(
         sortedMusic.filter { availableById[it.videoId] != false }
     }
 
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+    val columns = if (isLandscape && !isPlaying) 3 else 1
+    val gridState = rememberLazyGridState()
+
+    LaunchedEffect(reloadTick) {
+        if (reloadTick > 0) gridState.scrollToItem(0)
+    }
+
     // Multi-select
     var isSelectionMode by remember { mutableStateOf(false) }
     val selectedVideoIds = remember { mutableStateListOf<String>() }
@@ -153,80 +169,21 @@ fun MusicDownloadsScreen(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            state = listState,
+        LazyVerticalGrid(
+            state = gridState,
+            columns = GridCells.Fixed(columns),
             contentPadding = PaddingValues(
                 start = startContentPadding + 16.dp,
                 end = 16.dp + endContentPadding,
                 top = topContentPadding + 16.dp,
                 bottom = bottomContentPadding + 88.dp
             ),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
             modifier = Modifier.fillMaxSize()
         ) {
-            // 1. Header (Title + Sort Button)
-            item(key = "music_controls_header") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Music Downloads",
-                        style = MaterialTheme.typography.titleLarge,
-                        fontWeight = FontWeight.Bold,
-                        color = scheme.onBackground
-                    )
-
-                    // Sort Button (same style as Video Downloads tab)
-                    Box {
-                        Box(
-                            modifier = Modifier
-                                .frostedGlass(
-                                    hazeState = hazeState,
-                                    glassStyle = glassStyle,
-                                    shape = RoundedCornerShape(50),
-                                    elevation = 6.dp
-                                )
-                        ) {
-                            IconButton(
-                                onClick = { sortMenuExpanded = true },
-                                modifier = Modifier.size(42.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.AutoMirrored.Filled.Sort,
-                                    contentDescription = "Sort downloads",
-                                    tint = scheme.onSurface,
-                                    modifier = Modifier.size(20.dp)
-                                )
-                            }
-                        }
-                        DropdownMenu(
-                            expanded = sortMenuExpanded,
-                            onDismissRequest = { sortMenuExpanded = false }
-                        ) {
-                            MusicDownloadSort.entries.forEach { option ->
-                                DropdownMenuItem(
-                                    text = {
-                                        Text(
-                                            text = option.label,
-                                            fontWeight = if (selectedSort == option) FontWeight.Bold else FontWeight.Normal
-                                        )
-                                    },
-                                    onClick = {
-                                        selectedSort = option
-                                        sortMenuExpanded = false
-                                    }
-                                )
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 2. DOWNLOADED MUSIC SONGS LIST
             if (sortedMusic.isEmpty() && activeProgress.isEmpty()) {
-                item(key = "empty_music_downloads") {
+                item(span = { GridItemSpan(columns) }, key = "empty_music_downloads") {
                     Box(
                         contentAlignment = Alignment.Center,
                         modifier = Modifier
@@ -241,7 +198,7 @@ fun MusicDownloadsScreen(
                     }
                 }
             } else {
-                items(sortedMusic, key = { it.videoId }) { item ->
+                items(sortedMusic, key = { it.videoId }, span = { GridItemSpan(1) }) { item ->
                     val isCurrentlyPlayingTrack = currentlyPlayingVideoId == item.videoId
                     DownloadedMusicRow(
                         item = item,
@@ -274,6 +231,55 @@ fun MusicDownloadsScreen(
                             scope.launch { deleteDownloadedVideos(listOf(item), dao, context) }
                         }
                     )
+                }
+            }
+        }
+
+        // Sort pill pinned top-right
+        if (sortedMusic.isNotEmpty() || activeProgress.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        end = 16.dp + endContentPadding,
+                        top = topContentPadding
+                    )
+                    .frostedGlass(
+                        hazeState = hazeState,
+                        glassStyle = glassStyle,
+                        shape = RoundedCornerShape(50),
+                        elevation = 6.dp
+                    )
+            ) {
+                IconButton(
+                    onClick = { sortMenuExpanded = true },
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Sort,
+                        contentDescription = "Sort downloads",
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    MusicDownloadSort.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.label,
+                                    fontWeight = if (selectedSort == option) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                selectedSort = option
+                                sortMenuExpanded = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -321,6 +327,55 @@ fun MusicDownloadsScreen(
                             imageVector = Icons.Filled.Delete,
                             contentDescription = "Delete selected music downloads",
                             tint = if (selectedVideoIds.isNotEmpty()) scheme.onPrimary else scheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
+        // Sort pill pinned top-right
+        if (sortedMusic.isNotEmpty() || activeProgress.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        end = 16.dp + endContentPadding,
+                        top = topContentPadding
+                    )
+                    .frostedGlass(
+                        hazeState = hazeState,
+                        glassStyle = glassStyle,
+                        shape = RoundedCornerShape(50),
+                        elevation = 6.dp
+                    )
+            ) {
+                IconButton(
+                    onClick = { sortMenuExpanded = true },
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Sort,
+                        contentDescription = "Sort downloads",
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    MusicDownloadSort.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.label,
+                                    fontWeight = if (selectedSort == option) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                selectedSort = option
+                                sortMenuExpanded = false
+                            }
                         )
                     }
                 }
@@ -376,6 +431,55 @@ fun MusicDownloadsScreen(
                             contentDescription = "Play All",
                             tint = scheme.primary,
                             modifier = Modifier.size(26.dp)
+                        )
+                    }
+                }
+            }
+        }
+
+        // Sort pill pinned top-right
+        if (sortedMusic.isNotEmpty() || activeProgress.isNotEmpty()) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.TopEnd)
+                    .padding(
+                        end = 16.dp + endContentPadding,
+                        top = topContentPadding
+                    )
+                    .frostedGlass(
+                        hazeState = hazeState,
+                        glassStyle = glassStyle,
+                        shape = RoundedCornerShape(50),
+                        elevation = 6.dp
+                    )
+            ) {
+                IconButton(
+                    onClick = { sortMenuExpanded = true },
+                    modifier = Modifier.size(42.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Filled.Sort,
+                        contentDescription = "Sort downloads",
+                        tint = scheme.onSurface,
+                        modifier = Modifier.size(20.dp)
+                    )
+                }
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    MusicDownloadSort.entries.forEach { option ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = option.label,
+                                    fontWeight = if (selectedSort == option) FontWeight.Bold else FontWeight.Normal
+                                )
+                            },
+                            onClick = {
+                                selectedSort = option
+                                sortMenuExpanded = false
+                            }
                         )
                     }
                 }

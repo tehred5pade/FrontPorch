@@ -136,6 +136,7 @@ import dev.chrisbanes.haze.hazeSource
 import io.tehred5pade.frontporch.data.db.PodcastEpisodeEntity
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
 import io.tehred5pade.frontporch.data.download.DownloadSettingsStore
+import io.tehred5pade.frontporch.data.download.MusicFolderScanner
 import io.tehred5pade.frontporch.data.importexport.ImportCounts
 import io.tehred5pade.frontporch.data.importexport.NewPipeSubscriptionImporter
 import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
@@ -356,6 +357,16 @@ class MainActivity : ComponentActivity() {
             KeepScreenOnEffect(keepScreenOn = nowPlayingMeta?.isPlaying == true)
 
             val userSettings by settingsRepository.settingsFlow.collectAsState(initial = UserSettings())
+            LaunchedEffect(userSettings.audioDownloadTreeUri) {
+                runCatching {
+                    MusicFolderScanner.scanAndImport(
+                        applicationContext,
+                        downloadedDao,
+                        app.okHttpClient,
+                        userSettings.audioDownloadTreeUri
+                    )
+                }
+            }
             val subscriptions by subscriptionDao.observeAll().collectAsState(initial = emptyList())
             val podcastSubscriptions by podcastDao.observeSubscriptions().collectAsState(initial = emptyList())
             val podcastEpisodes by podcastDao.observeEpisodes().collectAsState(initial = emptyList())
@@ -1873,28 +1884,31 @@ class MainActivity : ComponentActivity() {
             // UI returns — the toggles themselves always act on the live track.
             LaunchedEffect(
                 activeVideo?.videoId,
+                nowPlayingMeta?.videoId,
+                nowPlayingMeta?.title,
                 userSettings.likedSongIds,
                 userSettings.dislikedSongIds,
                 sessionDislikedSongKeys
             ) {
-                val current = activeVideo ?: PlaybackSessionHolder.nowPlaying.value?.let { meta ->
-                    ActiveVideoMeta(videoId = meta.videoId, title = meta.title, channelName = meta.channelName)
-                }
-                if (current == null) {
+                val currentTitle = activeVideo?.title ?: nowPlayingMeta?.title
+                val currentArtist = activeVideo?.channelName ?: nowPlayingMeta?.channelName
+                val currentId = activeVideo?.videoId ?: nowPlayingMeta?.videoId
+
+                if (currentId.isNullOrBlank() || currentTitle.isNullOrBlank()) {
                     PlaybackSessionHolder.updateFeedbackState(isLiked = false, isDisliked = false)
                 } else {
                     PlaybackSessionHolder.updateFeedbackState(
                         isLiked = SongFeedback.isLiked(
                             userSettings.likedSongIds,
-                            current.title,
-                            current.channelName,
-                            current.videoId
+                            currentTitle,
+                            currentArtist.orEmpty(),
+                            currentId
                         ),
                         isDisliked = SongFeedback.isDisliked(
                             effectiveDislikedSongKeys(),
-                            current.title,
-                            current.channelName,
-                            current.videoId
+                            currentTitle,
+                            currentArtist.orEmpty(),
+                            currentId
                         )
                     )
                 }
@@ -2415,9 +2429,6 @@ class MainActivity : ComponentActivity() {
                                                 errorMessage = shortsErrorMessage,
                                                 onLoadMore = { shortsViewModel.loadMoreShorts() },
                                                 onRetry = { shortsViewModel.reloadFeed() },
-                                                onShortViewed = { id ->
-                                                    shortsViewModel.recordShortViewed(id)
-                                                },
                                                 likedShortIds = userSettings.likedShortIds,
                                                 dislikedShortIds = userSettings.dislikedShortIds,
                                                 dislikedChannelCounts = userSettings.dislikedShortChannelCounts,
@@ -2557,6 +2568,9 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onPodcastAutoDownloadChanged = { enabled ->
                                                     scope.launch { settingsRepository.updatePodcastAutoDownload(enabled) }
+                                                },
+                                                onAudioDownloadUriChanged = { uri ->
+                                                    scope.launch { settingsRepository.updateDownloadUris(null, uri) }
                                                 },
                                                 onImportUri = { uri ->
                                                     NewPipeSubscriptionImporter.importFromUri(applicationContext, uri)

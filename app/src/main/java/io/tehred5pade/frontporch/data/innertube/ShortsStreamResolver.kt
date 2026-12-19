@@ -6,8 +6,16 @@ import io.tehred5pade.frontporch.ResolvedStream
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.resolveShortChannelIdentity
 import io.tehred5pade.frontporch.resolveShortStream
+import io.tehred5pade.frontporch.shortsResolveDispatcher
 import io.tehred5pade.frontporch.ui.models.ShortItem
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -15,6 +23,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val INVIDIOUS_INSTANCES_URL = "https://api.invidious.io/instances.json?sort_by=health"
 // local=true makes Invidious return URLs proxied through its own host. Direct googlevideo URLs
@@ -37,6 +46,43 @@ private var invidiousHostsFetchedAt: Long = 0L
 @Volatile
 private var preferredInvidiousHost: String? = null
 
+private val invidiousDiscoveryInFlight = AtomicBoolean(false)
+private val invidiousDiscoveryScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+// Direct-resolve circuit breaker. When the direct player cascade keeps failing
+// (bot-gate regime), every Short pays up to three sequential player POSTs
+// before falling back to Invidious. After a run of consecutive direct failures,
+// skip straight to Invidious for a cooldown window; a direct success resets
+// the counter, and if the proxy also fails during cooldown one direct attempt
+// still runs as a last resort. Invidious hosts are independent servers, so
+// racing a handful of them does not add YouTube bot-gate pressure.
+private const val DIRECT_FAILURE_THRESHOLD = 2
+private const val DIRECT_FAILURE_COOLDOWN_MS = 60_000L
+private const val MAX_RACED_INVIDIOUS_HOSTS = 5
+
+private val directOutcomeLock = Any()
+private var directConsecutiveFailures = 0
+
+@Volatile
+private var directCooldownUntilMs: Long = 0L
+
+private fun recordDirectSuccess() {
+    synchronized(directOutcomeLock) {
+        directConsecutiveFailures = 0
+        directCooldownUntilMs = 0L
+    }
+}
+
+private fun recordDirectFailure(nowMs: Long) {
+    synchronized(directOutcomeLock) {
+        directConsecutiveFailures++
+        if (directConsecutiveFailures >= DIRECT_FAILURE_THRESHOLD) {
+            directCooldownUntilMs = nowMs + DIRECT_FAILURE_COOLDOWN_MS
+            directConsecutiveFailures = 0
+        }
+    }
+}
+
 /**
  * Resolves a Short without depending on YouTube's direct player endpoint.
  *
@@ -55,7 +101,14 @@ suspend fun resolveShortStreamForPlayback(
     /** After a CDN 403 the direct URLs are known to be unusable; go straight to the proxy. */
     forceInvidious: Boolean = false
 ): Result<ResolvedShortStream> = withContext(Dispatchers.IO) {
-    if (!forceInvidious) {
+    val startedMs = System.currentTimeMillis()
+    fun logResolve(path: String) {
+        android.util.Log.d(
+            "FRONTPORCH_SHORTS",
+            "shorts resolve $videoId ${System.currentTimeMillis() - startedMs}ms path=$path"
+        )
+    }
+    suspend fun tryDirect(): Result<ResolvedShortStream>? {
         val direct = resolveShortStream(
             app.apiHttpClient,
             videoId,
@@ -68,15 +121,44 @@ suspend fun resolveShortStreamForPlayback(
         // A resolved URL can still 403 on the device (IP/session bound). Verify with a cheap
         // 1-byte probe before handing it to ExoPlayer; that avoids a failed playback plus a
         // slow re-resolve after the player reports the error.
-        if (stream != null && directStreamIsPlayable(stream, app.apiHttpClient)) {
-            return@withContext direct
+        return if (stream != null && directStreamIsPlayable(stream, app.apiHttpClient)) {
+            recordDirectSuccess()
+            direct
+        } else {
+            recordDirectFailure(System.currentTimeMillis())
+            null
+        }
+    }
+
+    val directCoolingDown = !forceInvidious && System.currentTimeMillis() < directCooldownUntilMs
+    if (!forceInvidious && !directCoolingDown) {
+        tryDirect()?.let {
+            logResolve("direct")
+            return@withContext it
         }
     }
 
     val proxied = resolveShortStreamViaInvidious(app.apiHttpClient, videoId, maxHeight, targetFps, preferredAudioLanguage)
-    if (proxied.isSuccess) return@withContext proxied
+    if (proxied.isSuccess) {
+        logResolve(if (directCoolingDown) "invidious(cooldown)" else "invidious")
+        return@withContext proxied
+    }
 
-    val directError = if (forceInvidious) "skipped (CDN 403)" else "no direct stream"
+    // Direct was skipped for cooldown and the proxy failed too: one direct
+    // attempt as a last resort before giving up on this Short.
+    if (directCoolingDown) {
+        tryDirect()?.let {
+            logResolve("directRetry")
+            return@withContext it
+        }
+    }
+    logResolve("fail")
+
+    val directError = when {
+        forceInvidious -> "skipped (CDN 403)"
+        directCoolingDown -> "direct in cooldown"
+        else -> "no direct stream"
+    }
     val proxyError = proxied.exceptionOrNull()?.message ?: "unknown Invidious error"
     Result.failure(Exception("Direct: $directError; Invidious: $proxyError"))
 }
@@ -91,6 +173,7 @@ private fun directStreamIsPlayable(
         is ResolvedStream.Adaptive -> listOf(s.videoUrl, s.audioUrl)
     }
     val probeClient = httpClient.newBuilder()
+        .dispatcher(shortsResolveDispatcher)
         .callTimeout(2, TimeUnit.SECONDS)
         .build()
     fun probe(url: String): Boolean = runCatching {
@@ -204,12 +287,12 @@ private suspend fun resolveShortStreamViaInvidious(
 
     // One dead instance must not stall the next Short for the full API client timeout.
     val hostClient = okHttpClient.newBuilder()
+        .dispatcher(shortsResolveDispatcher)
         .connectTimeout(4, TimeUnit.SECONDS)
-        .callTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(5, TimeUnit.SECONDS)
         .build()
 
-    var lastError = "no Invidious response"
-    for (host in hosts) {
+    suspend fun tryHost(host: String): Result<ResolvedShortStream> {
         val response = runCatching {
             hostClient.newCall(
                 Request.Builder()
@@ -219,45 +302,59 @@ private suspend fun resolveShortStreamViaInvidious(
                     .get()
                     .build()
             ).execute()
-        }.getOrNull() ?: run {
-            lastError = "$host: request failed"
-            continue
-        }
+        }.getOrNull() ?: return Result.failure(Exception("$host: request failed"))
 
         val body = response.use { resp ->
             if (resp.isSuccessful) {
                 resp.body?.string()
             } else {
-                lastError = "$host: HTTP ${resp.code}"
                 null
             }
-        }
-        if (body.isNullOrBlank()) continue
+        } ?: return Result.failure(Exception("$host: HTTP ${response.code}"))
+        if (body.isBlank()) return Result.failure(Exception("$host: empty response"))
 
         val root = runCatching { JSONObject(body) }.getOrNull()
-        if (root == null) {
-            lastError = "$host: non-JSON response"
-            continue
-        }
+            ?: return Result.failure(Exception("$host: non-JSON response"))
 
         val lengthSeconds = root.optString("lengthSeconds").toIntOrNull() ?: 0
         if (lengthSeconds > 185) {
-            lastError = "$host: skipped long video (${lengthSeconds}s)"
-            continue
+            return Result.failure(Exception("$host: skipped long video (${lengthSeconds}s)"))
         }
         if (root.optBoolean("aiMade")) {
-            lastError = "$host: AI-disclosed video"
-            continue
+            return Result.failure(Exception("$host: AI-disclosed video"))
         }
 
         val resolved = streamFromInvidiousResponse(root, host, maxHeight, targetFps, preferredAudioLanguage)
-        if (resolved != null) {
-            preferredInvidiousHost = host
-            return Result.success(resolved)
-        }
-        lastError = "$host: no playable format"
+            ?: return Result.failure(Exception("$host: no playable format"))
+        preferredInvidiousHost = host
+        return Result.success(resolved)
     }
-    return Result.failure(Exception(lastError))
+
+    // Race the first few hosts (preferred/seeded first) instead of walking the
+    // whole list serially: a dead preferred host used to add its full timeout
+    // before the next host was even tried. First success wins, losers cancel.
+    val racedHosts = hosts.take(MAX_RACED_INVIDIOUS_HOSTS)
+    return coroutineScope {
+        val deferreds: List<Deferred<Result<ResolvedShortStream>>> =
+            racedHosts.map { host -> async { tryHost(host) } }
+        try {
+            var lastError = "no Invidious response"
+            val pending = deferreds.toMutableList()
+            while (pending.isNotEmpty()) {
+                val (result, completed) = select<Pair<Result<ResolvedShortStream>, Deferred<Result<ResolvedShortStream>>>> {
+                    pending.forEach { deferred ->
+                        deferred.onAwait { r -> r to deferred }
+                    }
+                }
+                pending.remove(completed)
+                if (result.isSuccess) return@coroutineScope result
+                lastError = result.exceptionOrNull()?.message ?: lastError
+            }
+            Result.failure(Exception(lastError))
+        } finally {
+            deferreds.forEach { it.cancel() }
+        }
+    }
 }
 
 private fun streamFromInvidiousResponse(
@@ -309,7 +406,7 @@ private fun streamFromInvidiousResponse(
 
     val adaptive = root.optJSONArray("adaptiveFormats")
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio, audioLanguageKnown = false)
         }
     var bestVideoUrl: String? = null
     var bestVideoScore = -1
@@ -371,11 +468,11 @@ private fun streamFromInvidiousResponse(
 
     val videoUrl = bestVideoUrl ?: smallestVideoUrl
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio, audioLanguageKnown = false)
         }
     val audioUrl = bestAudioUrl
         ?: return bestProgressiveUrl?.let {
-            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio)
+            ResolvedShortStream(ResolvedStream.Single(it), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = !preferSpecificAudio, audioLanguageKnown = false)
         }
     return ResolvedShortStream(
         ResolvedStream.Adaptive(videoUrl, audioUrl),
@@ -383,7 +480,8 @@ private fun streamFromInvidiousResponse(
         channelId,
         channelTitle,
         INVIDIOUS_UA,
-        hasPreferredAudio = bestAudioLanguageScore >= 3 || bestAudioUnlabeled
+        hasPreferredAudio = bestAudioLanguageScore >= 3 || bestAudioUnlabeled,
+        audioLanguageKnown = !bestAudioUnlabeled
     )
 }
 
@@ -507,21 +605,42 @@ private fun channelIdFromAuthorUrl(authorUrl: String): String =
 internal fun orderedInvidiousHosts(okHttpClient: OkHttpClient): List<String> {
     val now = System.currentTimeMillis()
     val cached = cachedInvidiousHosts
-    val hosts = if (cached.isNotEmpty() && now - invidiousHostsFetchedAt < INVIDIOUS_CACHE_MS) {
-        cached
-    } else {
-        val discovered = discoverInvidiousHosts(okHttpClient)
-        val merged = (DEFAULT_INVIDIOUS_HOSTS + discovered).distinct()
-        cachedInvidiousHosts = merged
-        invidiousHostsFetchedAt = now
-        merged
+    val fresh = cached.isNotEmpty() && now - invidiousHostsFetchedAt < INVIDIOUS_CACHE_MS
+    if (!fresh) {
+        // Never block a resolve on directory discovery (previously up to the
+        // shared client's 20s call timeout before the seeded host was even
+        // tried). Serve the seeded/cached hosts now; refresh in the background.
+        refreshInvidiousHostsInBackground(okHttpClient)
     }
+    val hosts = if (cached.isNotEmpty()) cached else DEFAULT_INVIDIOUS_HOSTS
 
     val preferred = preferredInvidiousHost
-    return if (preferred != null && hosts.contains(preferred)) {
+    return if (preferred != null) {
         listOf(preferred) + hosts.filterNot { it == preferred }
     } else {
         hosts
+    }
+}
+
+/** Single-flight background refresh of the Invidious instance directory. */
+private fun refreshInvidiousHostsInBackground(okHttpClient: OkHttpClient) {
+    if (!invidiousDiscoveryInFlight.compareAndSet(false, true)) return
+    invidiousDiscoveryScope.launch {
+        try {
+            val boundedClient = okHttpClient.newBuilder()
+                .callTimeout(8, TimeUnit.SECONDS)
+                .build()
+            val discovered = discoverInvidiousHosts(boundedClient)
+            if (discovered.isNotEmpty()) {
+                cachedInvidiousHosts = (DEFAULT_INVIDIOUS_HOSTS + discovered).distinct()
+                invidiousHostsFetchedAt = System.currentTimeMillis()
+            } else if (cachedInvidiousHosts.isEmpty()) {
+                cachedInvidiousHosts = DEFAULT_INVIDIOUS_HOSTS
+                invidiousHostsFetchedAt = System.currentTimeMillis()
+            }
+        } finally {
+            invidiousDiscoveryInFlight.set(false)
+        }
     }
 }
 

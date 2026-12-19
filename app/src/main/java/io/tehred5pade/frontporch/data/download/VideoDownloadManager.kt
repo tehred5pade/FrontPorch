@@ -20,7 +20,11 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.annotation.OptIn
+import android.net.Uri
+import androidx.datastore.preferences.core.stringPreferencesKey
 import androidx.documentfile.provider.DocumentFile
+import io.tehred5pade.frontporch.data.prefs.UserSettingsDataStore
+import kotlinx.coroutines.flow.first
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.muxer.MediaMuxerCompat
 import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
@@ -1076,7 +1080,7 @@ class VideoDownloadManager(
             updateProgress(video, quality.label, 0.92f, "Downloading artwork from Apple...")
             val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
             cancellation.ensureActive()
-            val saved = saveToChosenFolder(rawAudioFile, sanitizeFileName(displayTitle), "m4a", "audio/mp4")
+            val saved = saveToChosenFolder(rawAudioFile, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
                 DownloadedVideoEntity(
                     videoId = video.videoId,
@@ -1231,7 +1235,7 @@ class VideoDownloadManager(
             updateProgress(video, quality.label, 0.94f, "Downloading artwork from Apple...")
             val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
             cancellation.ensureActive()
-            val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "m4a", "audio/mp4")
+            val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
                 DownloadedVideoEntity(
                     videoId = video.videoId,
@@ -2112,12 +2116,43 @@ class VideoDownloadManager(
         return name.replace(Regex("[\\\\/:*?\"<>|]"), "").trim().take(120)
     }
 
-    private suspend fun saveToChosenFolder(sourceFile: File, displayName: String, extension: String, mimeType: String): SavedFileResult = withContext(Dispatchers.IO) {
+    private suspend fun saveToChosenFolder(sourceFile: File, displayName: String, extension: String, mimeType: String, audioOnly: Boolean = false): SavedFileResult = withContext(Dispatchers.IO) {
         val targetName = "$displayName.$extension"
-        val downloadsDir = File(
-            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES) ?: context.filesDir,
-            "FrontPorch"
-        ).apply { mkdirs() }
+
+        if (audioOnly) {
+            val customUriStr = runCatching {
+                val prefs = UserSettingsDataStore.getInstance(context).data.first()
+                prefs[stringPreferencesKey("audio_download_uri")]
+            }.getOrNull()
+
+            if (!customUriStr.isNullOrBlank()) {
+                val savedViaSaf = runCatching {
+                    val treeUri = Uri.parse(customUriStr)
+                    val docDir = DocumentFile.fromTreeUri(context, treeUri)
+                    if (docDir != null && docDir.canWrite()) {
+                        docDir.findFile(targetName)?.delete()
+                        val newFile = docDir.createFile(mimeType, targetName)
+                        if (newFile != null) {
+                            context.contentResolver.openOutputStream(newFile.uri)?.use { output ->
+                                sourceFile.inputStream().use { input ->
+                                    input.copyTo(output, bufferSize = 256 * 1024)
+                                }
+                            }
+                            SavedFileResult(newFile.uri.toString(), sourceFile.length())
+                        } else null
+                    } else null
+                }.getOrNull()
+
+                if (savedViaSaf != null) {
+                    return@withContext savedViaSaf
+                }
+            }
+        }
+
+        val parentDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+            ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+            ?: context.filesDir
+        val downloadsDir = File(parentDir, "FrontPorch").apply { mkdirs() }
 
         val targetFile = File(downloadsDir, targetName)
         sourceFile.copyTo(targetFile, overwrite = true, bufferSize = 256 * 1024)

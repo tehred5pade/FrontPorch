@@ -37,7 +37,11 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
 
 class ShortsViewModel(
     application: Application,
@@ -339,15 +343,36 @@ class ShortsViewModel(
         searchRepository = searchRepository
     )
 
+    // Last emitted feed (metadata only), persisted so a cold process can compose
+    // page 0 and start resolving its stream while the real gather still runs.
+    private val seedCacheFile: File = File(application.filesDir, "shorts_seed_cache.json")
+    private val seedCacheMaxAgeMs: Long = 7L * 24 * 60 * 60 * 1000
+
     init {
         // Drop any placeholder-creator Shorts already present from an earlier session.
         _shorts.update { list -> list.filterNot { isBlockedCreator(it) } }
+
+        // Seed from last session's feed so opening Shorts never waits on the full
+        // gather just to show a spinner. reloadFeed replaces this wholesale with
+        // its first real batch; the empty-guard keeps a late seed read from
+        // overwriting a batch that already landed.
+        viewModelScope.launch(Dispatchers.IO) {
+            val seeded = readShortsSeed().filterNot { isBlockedCreator(it) }
+            if (seeded.isNotEmpty()) {
+                _shorts.update { current ->
+                    if (current.isEmpty()) withRequestedShortPin(seeded) else current
+                }
+            }
+        }
 
         // Older Search Shorts were liked/disliked without a creator ID, so they never entered
         // the liked-channel scope and never counted toward a channel's two-dislike block.
         // Recover that identity in the background; a slow public instance must never delay the
         // first feed batch.
         viewModelScope.launch(Dispatchers.IO) {
+            // Wait for the first batch to publish so these identity lookups don't
+            // compete with the feed gather and first stream resolves at cold start.
+            _shorts.first { it.isNotEmpty() }
             val staleFeedback = recommendationDao.getAllFeedback()
                 .filter { it.channelId.isBlank() && it.feedbackType in setOf("LIKE", "DISLIKE") }
                 .take(50)
@@ -755,15 +780,21 @@ class ShortsViewModel(
                 if (visitorData == null) fetchVisitorData(okHttpClient) else visitorData
             }
             val quickBatch = fetchQuickShortsBatch()
+
+            // Publish the quick batch WITHOUT waiting for the visitor token: the
+            // batch above already ran with visitorData = null on a cold start, so
+            // awaiting here only added the visitor round-trip to first-frame time.
+            // The token still lands before the enrichment batch and warms the
+            // stream resolver's cached session.
+            if (quickBatch.isNotEmpty() || requestedShortPin != null) {
+                _shorts.value = withRequestedShortPin(quickBatch)
+                _isLoading.value = false
+            }
+
             val token = visitorDeferred.await()
             if (token != null) {
                 visitorData = token
                 app.cachedVisitorData = token
-            }
-
-            if (quickBatch.isNotEmpty() || requestedShortPin != null) {
-                _shorts.value = withRequestedShortPin(quickBatch)
-                _isLoading.value = false
             }
 
             // Enrich with subscriptions/similar/category Shorts in the background. Appending
@@ -772,6 +803,7 @@ class ShortsViewModel(
             val merged = (quickBatch + fullBatch).distinctBy { it.id }
             if (merged.isNotEmpty() || requestedShortPin != null) {
                 _shorts.value = withRequestedShortPin(merged)
+                persistShortsSeed(_shorts.value)
             } else {
                 _errorMessage.value = "Couldn't load Shorts. Check your connection and retry."
             }
@@ -802,11 +834,75 @@ class ShortsViewModel(
                         val newAtTop = fresh.filterNot { it.id in ids }
                         withRequestedShortPin(newAtTop + current)
                     }
+                    persistShortsSeed(_shorts.value)
                 }
             } finally {
                 _isLoading.value = false
             }
         }
+    }
+
+    /** Persists the current feed metadata (no stream URLs) for instant cold-start seeding. */
+    private suspend fun persistShortsSeed(items: List<ShortItem>) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val arr = JSONArray()
+                items.take(60).forEach { item ->
+                    arr.put(
+                        JSONObject()
+                            .put("id", item.id)
+                            .put("title", item.title)
+                            .put("channelTitle", item.channelTitle)
+                            .put("channelId", item.channelId)
+                            .put("videoUrl", item.videoUrl)
+                            .put("likesCount", item.likesCount)
+                            .put("durationSeconds", item.durationSeconds)
+                            .put("isShortForm", item.isShortForm)
+                            .put("audioTrackTitle", item.audioTrackTitle ?: "")
+                            .put("seedTopic", item.seedTopic ?: "")
+                    )
+                }
+                val root = JSONObject()
+                    .put("savedAt", System.currentTimeMillis())
+                    .put("items", arr)
+                seedCacheFile.writeText(root.toString())
+            }
+        }
+    }
+
+    /** Reads the persisted seed feed, dropping anything already seen or stale. */
+    private suspend fun readShortsSeed(): List<ShortItem> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (!seedCacheFile.exists()) return@runCatching emptyList()
+            val root = JSONObject(seedCacheFile.readText())
+            val savedAt = root.optLong("savedAt", 0L)
+            if (savedAt <= 0L || System.currentTimeMillis() - savedAt > seedCacheMaxAgeMs) {
+                return@runCatching emptyList()
+            }
+            val arr = root.optJSONArray("items") ?: return@runCatching emptyList()
+            val seenIds = userSettings.value.seenShortsTimestamps.keys
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("id")
+                    if (id.isBlank() || id in seenIds) continue
+                    add(
+                        ShortItem(
+                            id = id,
+                            title = o.optString("title"),
+                            channelTitle = o.optString("channelTitle").ifBlank { "YouTube Creator" },
+                            videoUrl = o.optString("videoUrl"),
+                            likesCount = o.optString("likesCount"),
+                            channelId = o.optString("channelId"),
+                            durationSeconds = o.optInt("durationSeconds"),
+                            isShortForm = o.optBoolean("isShortForm", true),
+                            audioTrackTitle = o.optString("audioTrackTitle").ifBlank { null },
+                            seedTopic = o.optString("seedTopic").ifBlank { null }
+                        )
+                    )
+                }
+            }
+        }.getOrDefault(emptyList())
     }
 
     /**
@@ -864,6 +960,7 @@ class ShortsViewModel(
                 ).take(12)
                 if (mixedNew.isNotEmpty() || requestedShortPin != null) {
                     _shorts.value = withRequestedShortPin(currentList + mixedNew)
+                    persistShortsSeed(_shorts.value)
                 }
             } finally {
                 _isLoading.value = false

@@ -26,14 +26,22 @@ import io.tehred5pade.frontporch.data.util.parseShortViewCount
 import io.tehred5pade.frontporch.shorts.PoolChannelEntity
 import io.tehred5pade.frontporch.shorts.TwoHopShortsDao
 import io.tehred5pade.frontporch.ui.models.ShortItem
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import okhttp3.OkHttpClient
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.random.Random
@@ -94,6 +102,19 @@ class ShortsRecommendationEngine(
 
         private const val SEEN_RETENTION_MS = 90L * 24 * 60 * 60 * 1000
         private const val MAX_MIX_ITEMS = 256
+
+        // Gather bounds: stop collecting channel results once this many unseen
+        // items are in hand (or the deadline passes) instead of awaiting the
+        // slowest of dozens of channel fetches. Anchor discovery (a serial
+        // search/reel chain) is skipped while channel candidates are plentiful
+        // and runs on a later gather when the pool runs low.
+        private const val GATHER_EARLY_EXIT_UNSEEN = 48
+        private const val GATHER_FETCH_DEADLINE_MS = 10_000L
+        private const val ANCHOR_SKIP_UNSEEN = 32
+
+        // First gather of a process with an empty persisted pool may wait this
+        // long for the one-hop refresh before proceeding without it.
+        private const val INLINE_REFRESH_BUDGET_MS = 3_000L
     }
 
     sealed interface WatchSignalOutcome {
@@ -139,9 +160,21 @@ class ShortsRecommendationEngine(
     private val poolMutex = Mutex()
     private val candidatePool = mutableListOf<ShortItem>()
 
-    /** Cached one-hop channels, invalidated when liked/blocked/direct channel sets change. */
-    private val oneHopChannels = LinkedHashMap<String, String>()
+    /**
+     * Cached one-hop channels, invalidated when liked/blocked/direct channel sets change.
+     * ConcurrentHashMap: the background one-hop refresh (see gatherCandidates) mutates it
+     * while gathers snapshot/read it; one-hop channels are all the same tier, so the loss
+     * of LinkedHashMap insertion order does not matter.
+     */
+    private val oneHopChannels = ConcurrentHashMap<String, String>()
+    @Volatile
     private var oneHopSignature: String? = null
+
+    // Fire-and-forget network work that must not gate the next batch (one-hop refresh).
+    // The engine instance lives as long as the ViewModel, so this scope needs no teardown;
+    // jobs are short network calls and the supervisor isolates failures.
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var oneHopRefreshDeferred: kotlinx.coroutines.Deferred<Unit>? = null
 
     /** True until the first feed fetch of a session; that fetch skips repeat fallback. */
     private var freshSession = true
@@ -473,14 +506,34 @@ class ShortsRecommendationEngine(
         }
 
         val likedSeeds = subscribedChannels.filter { it.liked } + likedChannels
-        refreshOneHopChannels(likedSeeds, directIds, blocked)
 
-        // Include channels stored in local Room database (twoHopDao pool channels)
+        // Merge persisted pool channels FIRST so this gather can fetch from them
+        // without waiting on the one-hop refresh below.
         for (poolCh in poolChannels) {
             val cId = poolCh.channelUrl.trim()
             val cName = poolCh.channelName.trim().removePrefix("@")
             if (cId.startsWith("UC") && cId !in directIds && cId !in blocked && cName.isNotBlank() && !isPlaceholderCreator(cName)) {
                 oneHopChannels.putIfAbsent(cId, cName)
+            }
+        }
+
+        // The one-hop refresh (follow-channel browses + related-creator reels)
+        // must never gate a gather for long: measured at ~35s sequential on a
+        // cold pool, during which the user stared at a spinner while
+        // direct/liked channels alone could have produced a full first batch
+        // in under a second. It runs single-flight in the background; the
+        // first gather of a process with no persisted pool waits only a short
+        // budget for it BEFORE the channel snapshot below (fast/local sources
+        // still land in the first batch), after which the job keeps running
+        // for the NEXT gather via the pool.
+        if (oneHopRefreshDeferred?.isActive != true) {
+            oneHopRefreshDeferred = backgroundScope.async {
+                runCatching { refreshOneHopChannels(likedSeeds, directIds, blocked) }
+            }
+        }
+        if (freshSession && poolChannels.isEmpty()) {
+            runCatching {
+                withTimeoutOrNull(INLINE_REFRESH_BUDGET_MS) { oneHopRefreshDeferred?.await() }
             }
         }
 
@@ -501,14 +554,7 @@ class ShortsRecommendationEngine(
         channels.addAll(likedChannels.filterNot { it in likedSeeds })
         channels.addAll(oneHopChannelList)
 
-        val fetched = coroutineScope {
-            channels.map { channel ->
-                async {
-                    val items = fetchChannelItemsUntilUnseen(channel, settings, seenIds)
-                    ChannelFetch(channel, items)
-                }
-            }.awaitAll()
-        }
+        val fetched = fetchChannelsEarlyExit(channels, settings, seenIds)
 
         val oneHopItems = fetched.asSequence()
             .filter { it.channel.id in oneHopChannels.keys }
@@ -519,12 +565,24 @@ class ShortsRecommendationEngine(
                 "oneHopFetched=${oneHopItems.size} allFetched=${fetched.sumOf { it.items.size }}"
         )
 
-        val anchorItems = discoverAnchorSequenceItems(
-            settings = settings,
-            feedback = feedback,
-            visitorData = visitorData,
-            subscribedIds = subscriptions.mapTo(HashSet()) { it.channelId }
-        )
+        // Anchor discovery is a serial search/reel chain; skip it while the
+        // channel fetches already produced plenty of unseen candidates. It runs
+        // on a later gather once the pool runs low, which is when its promoted
+        // sequences actually get handed out.
+        val fetchedUnseen = fetched.asSequence()
+            .flatMap { it.items }
+            .count { it.id !in seenIds }
+        val anchorItems = if (fetchedUnseen >= ANCHOR_SKIP_UNSEEN) {
+            logFeed("shorts anchor discovery skipped: $fetchedUnseen channel candidates already gathered")
+            emptyList()
+        } else {
+            discoverAnchorSequenceItems(
+                settings = settings,
+                feedback = feedback,
+                visitorData = visitorData,
+                subscribedIds = subscriptions.mapTo(HashSet()) { it.channelId }
+            )
+        }
 
         val known = HashSet<String>()
         return (fetched.asSequence().flatMap { result -> result.items } + anchorItems.asSequence())
@@ -1016,6 +1074,53 @@ class ShortsRecommendationEngine(
         return selectedBaseQuery
     }
 
+    /**
+     * Fetches every channel's Shorts in parallel but returns as soon as enough
+     * unseen candidates are in hand (or a deadline passes) instead of awaiting
+     * the slowest of dozens of channel fetches. Remaining fetches are cancelled
+     * best-effort; ones blocked inside a synchronous HTTP call finish in the
+     * background and their results are dropped. Fetches run in [backgroundScope]
+     * so a cancelled gather (superseded reload) does not strand them mid-flight
+     * more than necessary and results still land in the unlimited channel.
+     */
+    private suspend fun fetchChannelsEarlyExit(
+        channels: List<ChannelCandidate>,
+        settings: UserSettings,
+        seenIds: Set<String>
+    ): List<ChannelFetch> {
+        if (channels.isEmpty()) return emptyList()
+        val results = Channel<Pair<Int, ChannelFetch>>(Channel.UNLIMITED)
+        val jobs = channels.mapIndexed { index, channel ->
+            backgroundScope.launch {
+                val items = runCatching {
+                    fetchChannelItemsUntilUnseen(channel, settings, seenIds)
+                }.getOrDefault(emptyList())
+                results.trySend(index to ChannelFetch(channel, items))
+            }
+        }
+        val fetched = ArrayList<Pair<Int, ChannelFetch>>()
+        var unseen = 0
+        val deadline = System.currentTimeMillis() + GATHER_FETCH_DEADLINE_MS
+        try {
+            while (fetched.size < channels.size) {
+                val remainingMs = deadline - System.currentTimeMillis()
+                if (remainingMs <= 0L) break
+                val result = withTimeoutOrNull(remainingMs) { results.receive() } ?: break
+                fetched += result
+                unseen += result.second.items.count { it.id !in seenIds }
+                if (unseen >= GATHER_EARLY_EXIT_UNSEEN) break
+            }
+        } finally {
+            if (fetched.size < channels.size) {
+                jobs.forEach { it.cancel() }
+            }
+            results.close()
+        }
+        // Completion order is nondeterministic on a thread pool; restore the
+        // channel priority order awaitAll used to guarantee.
+        return fetched.sortedBy { it.first }.map { it.second }
+    }
+
     private suspend fun fetchChannelItemsUntilUnseen(
         channel: ChannelCandidate,
         settings: UserSettings,
@@ -1099,23 +1204,36 @@ class ShortsRecommendationEngine(
         oneHopSignature = signature
         oneHopChannels.clear()
 
-        for (liked in likedChannels.take(MAX_LIKED_HOP_SEEDS)) {
-            var followed = runCatching { shortsService.fetchFollowedChannels(liked.id) }
-                .getOrDefault(emptyList())
-                .take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
+        // Seeds are independent lookups; fetch them in parallel (bounded)
+        // instead of one sequential chain of browses/reel calls. Map inserts
+        // below stay sequential so the channel caps remain deterministic.
+        val seedGate = Semaphore(4)
+        val seedResults = coroutineScope {
+            likedChannels.take(MAX_LIKED_HOP_SEEDS).map { liked ->
+                async {
+                    seedGate.withPermit {
+                        var followed = runCatching { shortsService.fetchFollowedChannels(liked.id) }
+                            .getOrDefault(emptyList())
+                            .take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
 
-            if (followed.isEmpty()) {
-                val videoIds = likedVideoIdsByChannel[liked.id].orEmpty()
-                val relatedList = mutableListOf<Pair<String, String>>()
-                for (videoId in videoIds.take(3)) {
-                    val rel = runCatching { shortsService.fetchRelatedCreators(videoId) }
-                        .getOrDefault(emptyList())
-                    relatedList.addAll(rel)
-                    if (relatedList.size >= MAX_ONE_HOP_CHANNELS_PER_LIKE) break
+                        if (followed.isEmpty()) {
+                            val videoIds = likedVideoIdsByChannel[liked.id].orEmpty()
+                            val relatedList = mutableListOf<Pair<String, String>>()
+                            for (videoId in videoIds.take(3)) {
+                                val rel = runCatching { shortsService.fetchRelatedCreators(videoId) }
+                                    .getOrDefault(emptyList())
+                                relatedList.addAll(rel)
+                                if (relatedList.size >= MAX_ONE_HOP_CHANNELS_PER_LIKE) break
+                            }
+                            followed = relatedList.take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
+                        }
+                        liked to followed
+                    }
                 }
-                followed = relatedList.take(MAX_ONE_HOP_CHANNELS_PER_LIKE)
-            }
+            }.awaitAll()
+        }
 
+        for ((liked, followed) in seedResults) {
             logFeed("shorts likedHop seed=${liked.id} followed=${followed.size}")
             for ((id, name) in followed) {
                 val cleanId = id.trim()
@@ -1141,11 +1259,17 @@ class ShortsRecommendationEngine(
             if (oneHopChannels.size >= MAX_ONE_HOP_CHANNELS) break
         }
 
-        // Fallback: if oneHopChannels is still empty but the user has liked video IDs, fetch related creators for those liked videos directly
+        // Fallback: if oneHopChannels is still empty but the user has liked video IDs, fetch related creators for those liked videos directly (in parallel).
         if (oneHopChannels.isEmpty() && allLikedVideoIds.isNotEmpty()) {
-            for (videoId in allLikedVideoIds.take(MAX_LIKED_HOP_SEEDS)) {
-                val rel = runCatching { shortsService.fetchRelatedCreators(videoId) }
-                    .getOrDefault(emptyList())
+            val relResults = coroutineScope {
+                allLikedVideoIds.take(MAX_LIKED_HOP_SEEDS).map { videoId ->
+                    async {
+                        videoId to runCatching { shortsService.fetchRelatedCreators(videoId) }
+                            .getOrDefault(emptyList())
+                    }
+                }.awaitAll()
+            }
+            for ((videoId, rel) in relResults) {
                 for ((id, name) in rel) {
                     val cleanId = id.trim()
                     val cleanName = name.trim().removePrefix("@")

@@ -103,6 +103,7 @@ import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockRepository
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSegment
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorSkipBehavior
 import io.tehred5pade.frontporch.data.util.ShortsAudio
+import io.tehred5pade.frontporch.data.util.ShortsLanguageFilter
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
@@ -162,7 +163,6 @@ fun ShortsScreen(
     errorMessage: String?,
     onLoadMore: () -> Unit,
     onRetry: () -> Unit,
-    onShortViewed: (String) -> Unit = {},
     isPageActive: Boolean = true,
     maxStreamHeight: Int = 1080,
     streamTargetFps: Int = 0,
@@ -322,6 +322,21 @@ fun ShortsScreen(
     // Pausing speculative lookups keeps the next real swipe from hitting the same wall.
     var resolvePausedUntil by remember { mutableStateOf(0L) }
 
+    /**
+     * Audio must be in the selected language. Unlabeled originals count only
+     * when the title itself reads as the selected language (the feed gate
+     * already enforces this for discovered items; this also covers
+     * search-origin Shorts that bypass the feed gather).
+     */
+    fun audioLanguageOk(short: ShortItem, resolved: ResolvedShortStream): Boolean =
+        resolved.hasPreferredAudio &&
+            (resolved.audioLanguageKnown ||
+                ShortsLanguageFilter.isLikelyInLanguage(
+                    short.title,
+                    short.channelTitle,
+                    preferredAudioLanguage
+                ))
+
     // The player response exposes the real creator even when the Search result did not.
     // Write it back once so liking a Search Short grows the liked-channel scope.
     fun cacheResolvedShort(id: String, resolved: ResolvedShortStream) {
@@ -438,6 +453,11 @@ fun ShortsScreen(
     // point is the blank-black-screen case the watchdog blocks.
     val renderedFirstFrame = remember { mutableStateListOf(false, false) }
     val slotReady = remember { mutableStateListOf(false, false) }
+    // Prepare timestamps per slot, for first-frame latency logging.
+    val slotPreparedAt = remember { LongArray(2) }
+    // Page-settle timestamps per slot (set when a page becomes current), for
+    // settle->first-frame latency logging.
+    val slotSettledAt = remember { LongArray(2) }
     val slotLooped = remember { mutableStateMapOf<Int, Boolean>() }
 
     val defaultShortsUserAgent =
@@ -470,7 +490,11 @@ fun ShortsScreen(
     val playerPool = remember {
         List(2) { slotIndex ->
             val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                .setBufferDurationsMs(1500, 15000, 500, 1000)
+                // Start playback after only 250ms buffered (was 500ms): Shorts
+                // are short and the standby preload keeps filling ahead while
+                // playing, so the lower start threshold wins first-frame time
+                // without meaningfully raising mid-play rebuffer risk.
+                .setBufferDurationsMs(1000, 15000, 250, 1000)
                 .build()
             ExoPlayer.Builder(context)
                 .setMediaSourceFactory(defaultMediaSourceFactory)
@@ -514,6 +538,23 @@ fun ShortsScreen(
 
                         override fun onRenderedFirstFrame() {
                             renderedFirstFrame[slotIndex] = true
+                            val nowMs = android.os.SystemClock.uptimeMillis()
+                            val settledAt = slotSettledAt[slotIndex]
+                            val preparedAt = slotPreparedAt[slotIndex]
+                            if (settledAt > 0L) {
+                                android.util.Log.d(
+                                    "FRONTPORCH_SHORTS",
+                                    "shorts settled->frame slot=$slotIndex ${nowMs - settledAt}ms"
+                                )
+                                slotSettledAt[slotIndex] = 0L
+                                slotPreparedAt[slotIndex] = 0L
+                            } else if (preparedAt > 0L) {
+                                android.util.Log.d(
+                                    "FRONTPORCH_SHORTS",
+                                    "shorts preroll-frame slot=$slotIndex ${nowMs - preparedAt}ms"
+                                )
+                                slotPreparedAt[slotIndex] = 0L
+                            }
                         }
 
                         override fun onIsPlayingChanged(isPlaying: Boolean) {
@@ -572,7 +613,10 @@ fun ShortsScreen(
             reason.contains("UNPLAYABLE", ignoreCase = true) ||
             reason.contains("bot", ignoreCase = true)
         ) {
-            resolvePausedUntil = System.currentTimeMillis() + 30_000L
+            // Short pause: long enough to not hammer a bot-gated session with
+            // speculative resolves, short enough that swipes a few seconds
+            // later are prefetched again instead of resolving cold at swipe time.
+            resolvePausedUntil = System.currentTimeMillis() + 8_000L
         }
         val definitive = reason.contains("audio track", ignoreCase = true) ||
             reason.contains("skipped long video", ignoreCase = true) ||
@@ -874,7 +918,7 @@ fun ShortsScreen(
             prefetchScope.launch {
                 try {
                     resolveShortSingleFlight(short.id).await().getOrNull()?.let { resolved ->
-                        if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !resolved.hasPreferredAudio) {
+                        if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !audioLanguageOk(short, resolved)) {
                             withContext(Dispatchers.Main) {
                                 failShort(short.id, "no $preferredAudioLanguage audio track")
                             }
@@ -942,8 +986,51 @@ fun ShortsScreen(
         preparedVideoIds[playerIndex] = videoId
         renderedFirstFrame[playerIndex] = false
         slotReady[playerIndex] = false
+        slotPreparedAt[playerIndex] = android.os.SystemClock.uptimeMillis()
         player.playWhenReady = autoPlay
         player.prepare()
+    }
+
+    // Prepare (but don't play) the next Short in the standby slot. Runs in
+    // prefetchScope so a quick swipe cannot cancel preparation mid-flight;
+    // the Main-thread re-checks drop launches whose Short is no longer next.
+    LaunchedEffect(shorts, pagerState.currentPage, isPageActive) {
+        if (!isPageActive) return@LaunchedEffect
+        val currentIndex = pagerState.currentPage
+        val nextShort = shorts.getOrNull(currentIndex + 1) ?: return@LaunchedEffect
+        if (nextShort.id.isBlank()) return@LaunchedEffect
+        val preloadSlot = (currentIndex + 1) % 2
+        if (preparedVideoIds[preloadSlot] == nextShort.id) return@LaunchedEffect
+        prefetchScope.launch {
+            if (!pageActiveForPlayer) return@launch
+            val nextResolved = nextShort.resolvedStream?.let {
+                ResolvedShortStream(it, nextShort.resolvedCaptions)
+            }
+                ?: streamCache[nextShort.id]
+                ?: if (System.currentTimeMillis() < resolvePausedUntil) {
+                    // Bot-gate pause suppresses new resolves, but an already
+                    // cached URL above still prepares.
+                    null
+                } else {
+                    resolveShortSingleFlight(nextShort.id).await().getOrNull()?.also {
+                        cacheResolvedShort(nextShort.id, it)
+                    }
+                }
+            if (nextResolved == null) return@launch
+            withContext(Dispatchers.Main) {
+                if (!pageActiveForPlayer) return@withContext
+                if (pagerState.currentPage != currentIndex) return@withContext
+                if (preparedVideoIds[preloadSlot] == nextShort.id) return@withContext
+                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !audioLanguageOk(nextShort, nextResolved)) {
+                    streamCache.remove(nextShort.id)
+                    failShort(nextShort.id, "no $preferredAudioLanguage audio track")
+                } else {
+                    val preloadPlayer = playerPool[preloadSlot]
+                    preloadPlayer.stop()
+                    prepareStreamOnPlayer(preloadSlot, nextShort.id, nextResolved, autoPlay = false)
+                }
+            }
+        }
     }
 
     // A throttled direct stream can fail even after a successful resolve. Retry once through the
@@ -1035,12 +1122,21 @@ fun ShortsScreen(
         val preloadSlot = (currentIndex + 1) % 2
         val activePlayer = playerPool[activeSlot]
         val preloadPlayer = playerPool[preloadSlot]
+        slotSettledAt[activeSlot] = android.os.SystemClock.uptimeMillis()
 
         // Pause standby player immediately
         preloadPlayer.playWhenReady = false
         preloadPlayer.pause()
 
         if (preparedVideoIds[activeSlot] == currentShort.id && activePlayer.playbackState != Player.STATE_IDLE) {
+            if (renderedFirstFrame[activeSlot]) {
+                android.util.Log.d(
+                    "FRONTPORCH_SHORTS",
+                    "shorts settled prerolled slot=$activeSlot (frame already rendered)"
+                )
+                slotSettledAt[activeSlot] = 0L
+                slotPreparedAt[activeSlot] = 0L
+            }
             isResolvingCurrent = false
             if (isPageActive) {
                 activePlayer.playWhenReady = true
@@ -1066,9 +1162,10 @@ fun ShortsScreen(
             isResolvingCurrent = false
 
             if (resolved != null) {
-                // English is forced. A Short with no English track must be skipped rather than
-                // played in the creator's original language.
-                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !resolved.hasPreferredAudio) {
+                // The selected language is forced. A Short whose audio is not in
+                // it (or is unlabeled with a non-matching title) must be skipped
+                // rather than played in the creator's original language.
+                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !audioLanguageOk(currentShort, resolved)) {
                     failShort(currentShort.id, "no $preferredAudioLanguage audio track")
                     return@LaunchedEffect
                 }
@@ -1082,29 +1179,9 @@ fun ShortsScreen(
             }
         }
 
-        // Record watch timestamp without triggering feed reloads
-        onShortViewed(currentShort.id)
-
-        // Pre-buffer next Short after giving current video a head start
-        val nextShort = shorts.getOrNull(currentIndex + 1) ?: return@LaunchedEffect
-        if (preparedVideoIds[preloadSlot] != nextShort.id) {
-            delay(120L)
-            val nextResolved = nextShort.resolvedStream?.let { ResolvedShortStream(it, nextShort.resolvedCaptions) }
-                ?: streamCache[nextShort.id]
-                ?: resolveShortSingleFlight(nextShort.id).await().getOrNull()?.also {
-                    cacheResolvedShort(nextShort.id, it)
-                }
-
-            if (nextResolved != null) {
-                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !nextResolved.hasPreferredAudio) {
-                    streamCache.remove(nextShort.id)
-                    failShort(nextShort.id, "no $preferredAudioLanguage audio track")
-                } else {
-                    preloadPlayer.stop()
-                    prepareStreamOnPlayer(preloadSlot, nextShort.id, nextResolved, autoPlay = false)
-                }
-            }
-        }
+        // Next-Short preparation lives in its own prefetchScope effect below:
+        // this effect is cancelled by every swipe, which used to abort the
+        // preload mid-flight and leave the next Short cold.
     }
 
     // Watchdog: a resolved stream can still fail to produce frames (unsupported codec,
@@ -1255,8 +1332,12 @@ fun ShortsScreen(
             // Only attach a surface while Shorts is the visible tab. This keeps video from
             // bleeding into neighbouring tabs while the screen itself stays mounted, so the
             // pager position and buffered players survive tab switches.
+            // The NEXT page also gets a surface (behind its poster) so the standby
+            // player can preroll its first frame while paused; on settle it just
+            // plays instead of paying surface-attach + decoder start at swipe time.
             val isSettledPage = page == pagerState.currentPage
-            if (isCurrentPage && isPageActive) {
+            val isPreloadPage = page == pagerState.currentPage + 1
+            if ((isCurrentPage || isPreloadPage) && isPageActive) {
                 AndroidView(
                     factory = { ctx ->
                         @Suppress("InflateParams")
@@ -1273,9 +1354,11 @@ fun ShortsScreen(
                         }
                     },
                     update = { view ->
-                        // Bind ExoPlayer only to the settled current page's slot.
-                        // Detach off-screen pages to prevent two PlayerViews fighting over one surface.
-                        val targetPlayer = if (isSettledPage) slotPlayer else null
+                        // Bind ExoPlayer to the settled page and to the preload
+                        // (next) page so the standby player prerolls behind its
+                        // poster. Each slot has its own player/view pair, so the
+                        // two surfaces never fight over one player.
+                        val targetPlayer = if (isSettledPage || isPreloadPage) slotPlayer else null
                         if (view.player != targetPlayer) {
                             view.player = targetPlayer
                             if (targetPlayer != null && targetPlayer.playbackState == Player.STATE_READY) {

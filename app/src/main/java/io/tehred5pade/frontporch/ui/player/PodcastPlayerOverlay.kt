@@ -1215,7 +1215,9 @@ fun PodcastPlayerOverlay(
                 PlaybackSessionHolder.PlaybackKind.MUSIC
             } else {
                 PlaybackSessionHolder.PlaybackKind.PODCAST
-            }
+            },
+            isLiked = isLiked,
+            isDisliked = isDisliked
         )
       } catch (e: CancellationException) {
         throw e
@@ -1354,6 +1356,10 @@ fun PodcastPlayerOverlay(
     var dismissOffset by remember { mutableFloatStateOf(0f) }
     var collapseAnimationJob by remember { mutableStateOf<Job?>(null) }
     var dismissAnimationJob by remember { mutableStateOf<Job?>(null) }
+    // True while the expanded sheet is being finger-dragged. Keeps the sheet's
+    // drag handler attached for the whole gesture even after the collapse
+    // passes 0.5 (see the intermediate branch below).
+    var sheetBeingDragged by remember { mutableStateOf(false) }
 
     val settleCollapse: (Float) -> Unit = remember {
         { target ->
@@ -1552,9 +1558,18 @@ fun PodcastPlayerOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.3f * (1f - fraction)))
-                .clickable(enabled = fraction < 0.5f) {
-                    settleCollapse(1f)
-                },
+                // Only attach the dismiss-on-tap handler while the sheet is
+                // actually up. A disabled clickable still intercepts touches
+                // over the whole screen, which left the feed underneath
+                // unscrollable (no pull-to-refresh) for the entire collapse
+                // animation and whenever fraction lingered below 0.99.
+                .then(
+                    if (fraction < 0.5f) {
+                        Modifier.clickable { settleCollapse(1f) }
+                    } else {
+                        Modifier
+                    }
+                ),
             contentAlignment = Alignment.Center
         ) {
             if (fraction < 0.99f) {
@@ -1570,23 +1585,46 @@ fun PodcastPlayerOverlay(
                             scaleY = scale
                             alpha = 1f - fraction
                         }
-                        .pointerInput(Unit) {
-                            detectVerticalDragGestures(
-                                onVerticalDrag = { change, dragAmount ->
-                                    change.consume()
-                                    val newProgress = (collapseProgress + dragAmount / 400f).coerceIn(0f, 1f)
-                                    collapseProgress = newProgress
-                                    onCollapseProgressChange(newProgress)
-                                },
-                                onDragEnd = {
-                                    if (collapseProgress > 0.35f) {
-                                        settleCollapse(1f)
-                                    } else {
-                                        settleCollapse(0f)
-                                    }
+                        // The sheet only owns drags while substantially expanded
+                        // (or while a drag is already in progress). Past halfway
+                        // it is fading into the mini bar, so touches must fall
+                        // through to the feed behind it for scrolling and
+                        // pull-to-refresh to keep working during/after the
+                        // collapse. sheetBeingDragged keeps this attached for a
+                        // gesture that crosses the halfway point mid-drag.
+                        .then(
+                            if (fraction < 0.5f || sheetBeingDragged) {
+                                Modifier.pointerInput(Unit) {
+                                    detectVerticalDragGestures(
+                                        onDragStart = { sheetBeingDragged = true },
+                                        onVerticalDrag = { change, dragAmount ->
+                                            change.consume()
+                                            val newProgress = (collapseProgress + dragAmount / 400f).coerceIn(0f, 1f)
+                                            collapseProgress = newProgress
+                                            onCollapseProgressChange(newProgress)
+                                        },
+                                        onDragEnd = {
+                                            sheetBeingDragged = false
+                                            if (collapseProgress > 0.35f) {
+                                                settleCollapse(1f)
+                                            } else {
+                                                settleCollapse(0f)
+                                            }
+                                        },
+                                        onDragCancel = {
+                                            sheetBeingDragged = false
+                                            if (collapseProgress > 0.35f) {
+                                                settleCollapse(1f)
+                                            } else {
+                                                settleCollapse(0f)
+                                            }
+                                        }
+                                    )
                                 }
-                            )
-                        }
+                            } else {
+                                Modifier
+                            }
+                        )
                         .frostedGlass(
                             hazeState = hazeState,
                             glassStyle = glassStyle,
