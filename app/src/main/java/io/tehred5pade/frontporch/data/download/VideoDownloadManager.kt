@@ -687,8 +687,8 @@ class VideoDownloadManager(
         }
     }
 
-    private val iosUserAgent =
-        "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+    private val iosUserAgent get() =
+        "com.google.ios.youtube/${io.tehred5pade.frontporch.extractor.InnertubeVersions.ios} (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     private val webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val safariMobileUserAgent =
@@ -946,7 +946,7 @@ class VideoDownloadManager(
         val clientObj = JSONObject().apply {
             if (!sessionVisitor.isNullOrBlank()) put("visitorData", sessionVisitor)
             put("clientName", "IOS")
-            put("clientVersion", "20.10.4")
+            put("clientVersion", io.tehred5pade.frontporch.extractor.InnertubeVersions.ios)
             put("deviceMake", "Apple")
             put("deviceModel", "iPhone16,2")
             put("osName", "iPhone")
@@ -966,7 +966,7 @@ class VideoDownloadManager(
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", iosUserAgent)
             .header("X-YouTube-Client-Name", "5")
-            .header("X-YouTube-Client-Version", "20.10.4")
+            .header("X-YouTube-Client-Version", io.tehred5pade.frontporch.extractor.InnertubeVersions.ios)
             .apply {
                 if (!sessionVisitor.isNullOrBlank()) header("X-Goog-Visitor-Id", sessionVisitor)
                 if (!sessionCookie.isNullOrBlank()) header("Cookie", sessionCookie)

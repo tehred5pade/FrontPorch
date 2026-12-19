@@ -97,6 +97,9 @@ import io.tehred5pade.frontporch.player.ResolveResult
 import io.tehred5pade.frontporch.player.ResolvedPlaybackSource
 import io.tehred5pade.frontporch.player.SmartTubeExoPlayerFactory
 import io.tehred5pade.frontporch.player.StreamAutoResolver
+import io.tehred5pade.frontporch.shortsResolveDispatcher
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withTimeoutOrNull
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
@@ -358,12 +361,16 @@ fun VideoPlayerScreen(
                                 playerRef.play()
                             }
                         } else {
-                            // Try higher-tier StreamAutoResolver (Piped/NewPipe fallback) before surfacing error
+                            // Try higher-tier StreamAutoResolver (Innertube → raced
+                            // Piped/Invidious hosts) before surfacing error
                             resolverScope.launch {
                                 val resolution = runCatching {
-                                    StreamAutoResolver(context, okHttpClient).resolve(
+                                    StreamAutoResolver(
+                                        context,
+                                        okHttpClient.newBuilder().dispatcher(shortsResolveDispatcher).build()
+                                    ).resolve(
                                         videoId,
-                                        startTier = 3,
+                                        startTier = 2,
                                         preferredAudioLanguage = preferredAudioLanguage,
                                         maxHeight = maxVideoHeight
                                     )
@@ -944,13 +951,64 @@ fun VideoPlayerScreen(
 
         val startTime = System.currentTimeMillis()
         Log.d("FRONTPORCH_PERF", "Video load started for videoId=$videoId at $startTime")
-        videoService.loadFullVideo(
-            videoId = videoId,
-            fallbackVisitorData = visitorData,
-            preferredAudioLanguage = preferredAudioLanguage,
-            maxVideoHeight = maxVideoHeight,
-            targetVideoFps = targetVideoFps
-        )
+        // Run the StreamAutoResolver fallback in parallel from the start.
+        // loadFullVideo's sequential client chain can burn ~40s on timeouts
+        // (ending in a bot-gate rejection) before failing, and previously the
+        // fallback only ran when it *succeeded* with zero candidates — a total
+        // loadFullVideo failure dead-ended on an error with no fallback at all.
+        suspend fun runStreamAutoFallback(): PlayableCandidate? {
+            val resolveStart = System.currentTimeMillis()
+            val resolution = runCatching {
+                StreamAutoResolver(
+                    context,
+                    okHttpClient.newBuilder().dispatcher(shortsResolveDispatcher).build()
+                ).resolve(
+                    videoId,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxHeight = maxVideoHeight
+                )
+            }.getOrNull()
+            Log.d(
+                "FRONTPORCH_PERF",
+                "Stream resolution completed in ${System.currentTimeMillis() - resolveStart}ms" +
+                    " (${(resolution as? ResolveResult.Success)?.tierUsed?.let { "tier $it" } ?: "failed"})"
+            )
+            return when (resolution) {
+                is ResolveResult.Success -> when (val source = resolution.source) {
+                    is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                        stream = ResolvedStream.Single(source.url),
+                        userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                    )
+                    is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                        stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                        userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                        clientLabel = "Direct stream (tier ${resolution.tierUsed})"
+                    )
+                }
+                else -> null
+            }
+        }
+
+        val fallbackDeferred = resolverScope.async { runStreamAutoFallback() }
+
+        // Cap the metadata/client chain: its clients run sequentially and a
+        // throttled session can burn ~40s in timeouts before the already-running
+        // fallback (started above) is even consulted. On timeout we fall into
+        // the same failure path and play the fallback candidate instead.
+        val loadedResult = runCatching {
+            withTimeoutOrNull(10_000L) {
+                videoService.loadFullVideo(
+                    videoId = videoId,
+                    fallbackVisitorData = visitorData,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxVideoHeight = maxVideoHeight,
+                    targetVideoFps = targetVideoFps
+                )
+            }
+        }.getOrNull() ?: Result.failure(java.io.IOException("loadFullVideo timed out"))
+
+        loadedResult
             .onSuccess { loaded ->
                 val loadTime = System.currentTimeMillis() - startTime
                 Log.d("FRONTPORCH_PERF", "loadFullVideo completed in ${loadTime}ms with ${loaded.candidates.size} candidates")
@@ -959,56 +1017,45 @@ fun VideoPlayerScreen(
 
                 val immediateCandidate = loaded.candidates.firstOrNull()
                 if (immediateCandidate != null) {
+                    fallbackDeferred.cancel()
                     isLoading = false
                     val playStart = System.currentTimeMillis()
                     playCandidate(immediateCandidate)
                     Log.d("FRONTPORCH_PERF", "playCandidate prepared in ${System.currentTimeMillis() - playStart}ms")
                     errorMessage = null
                 } else {
-                    Log.d("FRONTPORCH_PERF", "0 candidates found, running StreamAutoResolver fallback...")
-                    resolverScope.launch {
-                        val resolveStart = System.currentTimeMillis()
-                        val resolution = runCatching {
-                            StreamAutoResolver(context, okHttpClient).resolve(
-                                videoId,
-                                preferredAudioLanguage = preferredAudioLanguage,
-                                maxHeight = maxVideoHeight
-                            )
-                        }.getOrNull()
-                        Log.d(
-                            "FRONTPORCH_PERF",
-                            "Stream resolution completed in ${System.currentTimeMillis() - resolveStart}ms" +
-                                " (${(resolution as? ResolveResult.Success)?.tierUsed?.let { "tier $it" } ?: "failed"})"
-                        )
-                        val candidate = when (resolution) {
-                            is ResolveResult.Success -> when (val source = resolution.source) {
-                                is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
-                                    stream = ResolvedStream.Single(source.url),
-                                    userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                    clientLabel = "Direct stream (tier ${resolution.tierUsed})"
-                                )
-                                is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
-                                    stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
-                                    userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                    clientLabel = "Direct stream (tier ${resolution.tierUsed})"
-                                )
-                            }
-                            else -> null
-                        }
-                        if (candidate != null) {
-                            candidateIndex = 0
-                            playCandidate(candidate)
-                            errorMessage = null
-                        } else {
-                            errorMessage = "No playable stream found for this video"
-                        }
-                        isLoading = false
+                    Log.d("FRONTPORCH_PERF", "0 candidates found, using StreamAutoResolver fallback...")
+                    val candidate = fallbackDeferred.await()
+                    if (candidate != null) {
+                        candidateIndex = 0
+                        playCandidate(candidate)
+                        errorMessage = null
+                    } else {
+                        // Every Innertube/NewPipe/host path failed (typically
+                        // bot detection): play in the browser WebView instead,
+                        // whose real JS session passes checks bare clients fail.
+                        Log.d("FRONTPORCH_PERF", "All resolvers failed; engaging WebView browser fallback")
+                        useFallbackPlayer = true
+                        errorMessage = null
                     }
+                    isLoading = false
                 }
             }
             .onFailure { err ->
                 Log.e("FRONTPORCH_PERF", "loadFullVideo failed: ${err.message}", err)
-                errorMessage = err.message ?: "Failed to load video"
+                // loadFullVideo's clients were bot-gated/timed out; the parallel
+                // fallback (NewPipe → Innertube → raced hosts) is the way out,
+                // and if that also fails the browser WebView player is last.
+                val candidate = fallbackDeferred.await()
+                if (candidate != null) {
+                    candidateIndex = 0
+                    playCandidate(candidate)
+                    errorMessage = null
+                } else {
+                    Log.d("FRONTPORCH_PERF", "All resolvers failed; engaging WebView browser fallback")
+                    useFallbackPlayer = true
+                    errorMessage = null
+                }
                 isLoading = false
             }
 
@@ -1122,6 +1169,12 @@ fun VideoPlayerScreen(
                             // a hard-coded 720p that silently overrode the user's choice.
                             val preferredWebQuality = if (maxVideoHeight > 0) maxVideoHeight else 720
                             WebViewPool.obtain(ctx).apply {
+                                // Stock WebView UA minus the "; wv" marker: a real
+                                // browser JS session (fresh cookies/visitor + PO
+                                // token from the page's own player JS) passes bot
+                                // checks that bare Innertube clients fail. (A
+                                // Firefox Mobile UA string was A/B tested here and
+                                // left the player black — UA/engine mismatch.)
                                 settings.userAgentString = settings.userAgentString
                                     .replace("; wv", "")
                                     .replace("Version/4.0 ", "")

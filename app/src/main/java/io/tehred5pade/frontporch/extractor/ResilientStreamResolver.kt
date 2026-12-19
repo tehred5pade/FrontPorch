@@ -37,6 +37,7 @@ class ResilientStreamResolver(
     @Volatile var iosClientVersion = "21.26.4"
     @Volatile var androidClientVersion = "21.26.364"
     @Volatile var webClientVersion = "2.20260708.00.00"
+    @Volatile var tvClientVersion = "7.20260707.07.00"
     @Volatile var cachedVisitorData: String? = null
 
     init {
@@ -47,6 +48,7 @@ class ResilientStreamResolver(
                 prefs?.getString("ios", null)?.let { iosClientVersion = it }
                 prefs?.getString("android", null)?.let { androidClientVersion = it }
                 prefs?.getString("web", null)?.let { webClientVersion = it }
+                prefs?.getString("tv", null)?.let { tvClientVersion = it }
             }
         }
     }
@@ -91,6 +93,9 @@ class ResilientStreamResolver(
             "Tier4_ANDROID_PLAIN" to {
                 queryInnerTubeClient(videoId, ClientProfile.ANDROID, audioOnly, maxHeight, targetFps, preferredAudioLanguage)
             },
+            // TVHTML5: yt-dlp's top-priority client and often the last one still
+            // answering without a PO token when VR/mobile clients get bot-gated.
+            "Tier4b_TV" to { queryInnerTubeClient(videoId, ClientProfile.TV, audioOnly, maxHeight, targetFps, preferredAudioLanguage) },
             "Tier5_NEWPIPE_EXTRACTOR" to { queryNewPipeFallback(videoId, audioOnly, maxHeight, targetFps, preferredAudioLanguage) }
         )
 
@@ -105,7 +110,7 @@ class ResilientStreamResolver(
         null
     }
 
-    private enum class ClientProfile { ANDROID_VR, IOS, WEB_EMBEDDED, ANDROID }
+    private enum class ClientProfile { ANDROID_VR, IOS, WEB_EMBEDDED, ANDROID, TV }
 
     /** A direct format entry with the fields needed for quality and codec-family selection. */
     private data class FormatCandidate(
@@ -269,6 +274,13 @@ class ResilientStreamResolver(
                 version = androidClientVersion,
                 ua = "com.google.android.youtube/$androidClientVersion (Linux; U; Android 11) gzip",
                 extra = """"osName":"Android","osVersion":"11","androidSdkVersion":30""",
+                thirdParty = ""
+            )
+            ClientProfile.TV -> ClientSpec(
+                name = "TVHTML5",
+                version = tvClientVersion,
+                ua = "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
+                extra = "",
                 thirdParty = ""
             )
         }

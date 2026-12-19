@@ -1,10 +1,14 @@
 package io.tehred5pade.frontporch.player
 
 import android.content.Context
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
+import io.tehred5pade.frontporch.extractor.ResilientStreamResolver
 import io.tehred5pade.frontporch.util.getTvHardwareCapabilities
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.data.innertube.orderedInvidiousHosts
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
@@ -54,6 +58,8 @@ class StreamAutoResolver(
         "https://api.piped.private.coffee"
     )
 
+    private val refreshScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
     private val streamInfoCache = object : LinkedHashMap<String, Pair<Long, StreamInfo>>(16, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<Long, StreamInfo>>?): Boolean {
             return size > 20
@@ -93,14 +99,78 @@ class StreamAutoResolver(
                 }
             }
 
+            // Innertube direct tier (ANDROID_VR/IOS/WEB/ANDROID with the shared,
+            // auto-refreshed client versions). NewPipe's embedded clients go
+            // stale between library updates and get bot-gated; this tier uses
+            // the same self-healing versions as downloads/Shorts. Runs before
+            // the public-host race and still reports tier 2 so a playback retry
+            // advances to the raced hosts.
+            if (startTier <= 2) {
+                val innertube = resolveViaInnertube(videoId, preferredAudioLanguage, maxHeight)
+                if (innertube != null) return@withTimeoutOrNull ResolveResult.Success(innertube, tierUsed = 2)
+            }
+
             // Tiers 3-4: skip the second forced NewPipe extraction and race the fallback
             // APIs. This path is also used directly when playback fails (startTier = 3).
             val fallback = fetchFastFallbacks(videoId, preferredAudioLanguage, maxHeight)
             if (fallback != null) return@withTimeoutOrNull ResolveResult.Success(fallback, tierUsed = 3)
 
+            // Everything failed (typically bot detection): refresh fallback
+            // client versions in the background so the next attempt uses
+            // current ones. Throttled inside the checker.
+            context?.let { ctx ->
+                refreshScope.launch {
+                    runCatching { InnertubeVersions.checkForUpdates(ctx, httpClient, force = false) }
+                }
+            }
+
             ResolveResult.Unrecoverable("All resolution tiers exhausted for $videoId")
         }
         result ?: ResolveResult.Unrecoverable("Stream resolution timed out for $videoId")
+    }
+
+    /**
+     * Maps the download-oriented resilient resolver onto playback sources.
+     * Uses this resolver's bounded HTTP client so a stalled tier cannot hold
+     * playback for the shared media client's long timeouts; the caller's
+     * overall deadline still applies.
+     */
+    private suspend fun resolveViaInnertube(
+        videoId: String,
+        preferredAudioLanguage: String,
+        maxHeight: Int
+    ): ResolvedPlaybackSource? {
+        val ctx = context ?: return null
+        // Bound each Innertube call hard: the resilient tiers run sequentially
+        // and their blocking calls ignore coroutine cancellation, so without a
+        // call timeout this tier alone overran the overall resolve budget by
+        // tens of seconds in the wild.
+        val boundedClient = httpClient.newBuilder()
+            .dispatcher(io.tehred5pade.frontporch.shortsResolveDispatcher)
+            .callTimeout(4, TimeUnit.SECONDS)
+            .build()
+        val streams = withTimeoutOrNull(8_000L) {
+            ResilientStreamResolver(boundedClient, ctx).resolveWithAutoPatch(
+                videoId = videoId,
+                audioOnly = false,
+                maxHeight = maxHeight,
+                targetFps = 0,
+                preferredAudioLanguage = preferredAudioLanguage
+            )
+        } ?: return null
+        return when {
+            !streams.muxedUrl.isNullOrBlank() ->
+                ResolvedPlaybackSource.SingleStream(streams.muxedUrl!!, isHls = false)
+            !streams.videoUrl.isNullOrBlank() && !streams.audioUrl.isNullOrBlank() ->
+                ResolvedPlaybackSource.AdaptivePair(
+                    videoUrl = streams.videoUrl!!,
+                    audioUrl = streams.audioUrl!!,
+                    mimeType = streams.videoMimeType ?: "video/mp4"
+                )
+            !streams.hlsManifestUrl.isNullOrBlank() ->
+                ResolvedPlaybackSource.SingleStream(streams.hlsManifestUrl!!, isHls = true)
+            else -> null
+        }
     }
 
     private suspend fun getStreamInfoBounded(

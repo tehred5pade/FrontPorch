@@ -527,7 +527,7 @@ class YouTubeSearchRepository(private val okHttpClient: OkHttpClient) {
         "client",
         JSONObject().apply {
             put("clientName", "WEB")
-            put("clientVersion", "2.20250224.01.00")
+            put("clientVersion", io.tehred5pade.frontporch.extractor.InnertubeVersions.web)
             put("hl", "en")
             put("gl", "US")
             put("originalUrl", "https://www.youtube.com")

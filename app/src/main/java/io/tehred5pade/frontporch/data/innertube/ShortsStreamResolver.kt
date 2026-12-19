@@ -6,6 +6,7 @@ import io.tehred5pade.frontporch.ResolvedStream
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.resolveShortChannelIdentity
 import io.tehred5pade.frontporch.resolveShortStream
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import io.tehred5pade.frontporch.shortsResolveDispatcher
 import io.tehred5pade.frontporch.ui.models.ShortItem
 import kotlinx.coroutines.CoroutineScope
@@ -73,6 +74,21 @@ private fun recordDirectSuccess() {
     }
 }
 
+private val fallbackCheckScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+/**
+ * Fire-and-forget refresh of Innertube fallback client versions after a direct
+ * bot-gate failure. The checker is throttled (12h) and single-flight internally,
+ * so calling this on every direct failure is cheap.
+ */
+private fun launchFallbackVersionCheck(app: FrontPorchApp) {
+    fallbackCheckScope.launch {
+        runCatching {
+            InnertubeVersions.checkForUpdates(app, app.apiHttpClient, force = false)
+        }
+    }
+}
+
 private fun recordDirectFailure(nowMs: Long) {
     synchronized(directOutcomeLock) {
         directConsecutiveFailures++
@@ -132,10 +148,14 @@ suspend fun resolveShortStreamForPlayback(
 
     val directCoolingDown = !forceInvidious && System.currentTimeMillis() < directCooldownUntilMs
     if (!forceInvidious && !directCoolingDown) {
-        tryDirect()?.let {
+        val directResult = tryDirect()
+        if (directResult != null) {
             logResolve("direct")
-            return@withContext it
+            return@withContext directResult
         }
+        // Direct cascade failed (typically bot-gate on stale clients): refresh
+        // fallback versions in the background so later resolves use current ones.
+        launchFallbackVersionCheck(app)
     }
 
     val proxied = resolveShortStreamViaInvidious(app.apiHttpClient, videoId, maxHeight, targetFps, preferredAudioLanguage)
@@ -151,6 +171,7 @@ suspend fun resolveShortStreamForPlayback(
             logResolve("directRetry")
             return@withContext it
         }
+        launchFallbackVersionCheck(app)
     }
     logResolve("fail")
 

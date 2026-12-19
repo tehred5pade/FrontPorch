@@ -5,6 +5,7 @@ import io.tehred5pade.frontporch.data.local.CachedFeedVideoDao
 import io.tehred5pade.frontporch.data.local.CachedFeedVideoEntity
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.toCachedEntity
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -63,8 +64,8 @@ class SubscriptionFeedService(
 
     private val okHttpClient: OkHttpClient = baseClient
 
-    private val androidUserAgent =
-        "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip"
+    private val androidUserAgent get() =
+        "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 15; en_US) gzip"
 
     // ETag per channel feed so unchanged channels return 304 instead of XML.
     private val channelEtags = ConcurrentHashMap<String, String>()
@@ -487,7 +488,7 @@ class SubscriptionFeedService(
     ): Result<ChannelVideoPage> = runCatching {
         val clientObj = JSONObject().apply {
             put("clientName", "ANDROID")
-            put("clientVersion", "20.10.38")
+            put("clientVersion", InnertubeVersions.android)
             put("androidSdkVersion", 35)
             put("hl", "en")
             put("gl", "US")
@@ -506,7 +507,7 @@ class SubscriptionFeedService(
             .url("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
             .header("User-Agent", androidUserAgent)
             .header("X-YouTube-Client-Name", "3")
-            .header("X-YouTube-Client-Version", "20.10.38")
+            .header("X-YouTube-Client-Version", InnertubeVersions.android)
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
@@ -765,7 +766,7 @@ class SubscriptionFeedService(
     private fun fetchVideoUpcomingStatus(videoId: String): Boolean = runCatching {
         val clientObj = JSONObject().apply {
             put("clientName", "ANDROID")
-            put("clientVersion", "20.10.38")
+            put("clientVersion", InnertubeVersions.android)
             put("androidSdkVersion", 35)
             put("hl", "en")
             put("gl", "US")
@@ -780,7 +781,7 @@ class SubscriptionFeedService(
             .url("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header("User-Agent", androidUserAgent)
             .header("X-YouTube-Client-Name", "3")
-            .header("X-YouTube-Client-Version", "20.10.38")
+            .header("X-YouTube-Client-Version", InnertubeVersions.android)
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 

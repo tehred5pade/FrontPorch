@@ -1,5 +1,6 @@
 package io.tehred5pade.frontporch.data.innertube
 
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import android.util.Log
 import io.tehred5pade.frontporch.data.util.ShortsAudio
 import io.tehred5pade.frontporch.ui.models.ShortItem
@@ -59,9 +60,6 @@ private const val AUDIO_PIVOT_PANEL_TAG = "engagement-panel-shorts-audio-pivot"
 private const val MOBILE_SHORTS_PAGE = "https://m.youtube.com/shorts/"
 private const val DESKTOP_SHORTS_PAGE = "https://www.youtube.com/shorts/"
 private const val YOUTUBE_BROWSE_URL = "https://www.youtube.com/youtubei/v1/browse?prettyPrint=false"
-private const val MOBILE_CLIENT_VERSION = "2.20250224.01.00"
-private const val DESKTOP_CLIENT_VERSION = "2.20250224.01.00"
-private const val ANDROID_CLIENT_VERSION = "20.10.38"
 private const val AUDIO_LOG_TAG = "FRONTPORCH_AUDIO"
 
 private const val MOBILE_USER_AGENT =
@@ -70,8 +68,6 @@ private const val MOBILE_USER_AGENT =
 private const val DESKTOP_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-private const val ANDROID_USER_AGENT =
-    "com.google.android.youtube/$ANDROID_CLIENT_VERSION (Linux; U; Android 15; en_US) gzip"
 
 private val VIDEO_ID_REGEX = Regex("""^[a-zA-Z0-9_-]{11}$""")
 private val JSON_MEDIA_TYPE = "application/json".toMediaType()
@@ -88,10 +84,15 @@ private data class PivotClient(
 // Mobile web returns the small "shortsLockupViewModel" grid. The Android client (the same one
 // the Shorts feed uses, so it is not bot-gated on the same networks) returns the "pivotItem"
 // grid. Web is the final fallback for continuation-token responses.
-private val MWEB_CLIENT = PivotClient("MWEB", MOBILE_CLIENT_VERSION, MOBILE_USER_AGENT, "2")
-private val ANDROID_CLIENT =
-    PivotClient("ANDROID", ANDROID_CLIENT_VERSION, ANDROID_USER_AGENT, "3", androidSdk = 35)
-private val WEB_CLIENT = PivotClient("WEB", DESKTOP_CLIENT_VERSION, DESKTOP_USER_AGENT, "1")
+private val MWEB_CLIENT get() = PivotClient("MWEB", InnertubeVersions.mweb, MOBILE_USER_AGENT, "2")
+private val ANDROID_CLIENT get() = PivotClient(
+    "ANDROID",
+    InnertubeVersions.android,
+    "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 15; en_US) gzip",
+    "3",
+    androidSdk = 35
+)
+private val WEB_CLIENT get() = PivotClient("WEB", InnertubeVersions.web, DESKTOP_USER_AGENT, "1")
 
 /** Re-tapping the same sound should not re-download the watch page. */
 private val pivotCache = java.util.concurrent.ConcurrentHashMap<String, ShortsAudioPivot>()

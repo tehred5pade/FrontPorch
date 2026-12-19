@@ -2,6 +2,7 @@ package io.tehred5pade.frontporch.data.innertube
 
 import android.util.Log
 import io.tehred5pade.frontporch.data.db.SubscriptionEntity
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import io.tehred5pade.frontporch.data.model.ShortsCategory
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.util.SlopAndClickbaitFilter
@@ -21,7 +22,6 @@ private const val LOGCAT_TAG = "FRONTPORCH_SHORTS"
 private const val WEB_USER_AGENT =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
         "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-private const val WEB_CLIENT_VERSION = "2.20250224.01.00"
 
 /** InnerTube tab selector for a channel's Shorts grid; the VLUUSH playlist browse ID is gone. */
 private const val CHANNEL_SHORTS_TAB_PARAMS = "EgZzaG9ydHPyBgUKA5oBAA%3D%3D"
@@ -103,7 +103,7 @@ class InnerTubeShortsService(
             val clientObj = JSONObject().apply {
                 if (visitorData != null) put("visitorData", visitorData)
                 put("clientName", "WEB")
-                put("clientVersion", WEB_CLIENT_VERSION)
+                put("clientVersion", InnertubeVersions.web)
                 put("hl", hlCode)
                 put("gl", "US")
             }
@@ -189,7 +189,7 @@ class InnerTubeShortsService(
             val clientObj = JSONObject().apply {
                 if (visitorData != null) put("visitorData", visitorData)
                 put("clientName", "WEB")
-                put("clientVersion", WEB_CLIENT_VERSION)
+                put("clientVersion", InnertubeVersions.web)
                 put("hl", hlCode)
                 put("gl", "US")
             }
@@ -392,7 +392,7 @@ class InnerTubeShortsService(
     private fun browseChannelShorts(channelId: String, continuation: String?): Pair<String, Int> {
         val clientObj = JSONObject().apply {
             put("clientName", "WEB")
-            put("clientVersion", WEB_CLIENT_VERSION)
+            put("clientVersion", InnertubeVersions.web)
             put("hl", "en")
             put("gl", "US")
         }

@@ -11,6 +11,7 @@ import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +141,7 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
 
     override fun onCreate() {
         super.onCreate()
+        InnertubeVersions.init(this)
         runCatching { downloadManager.ensureNewPipeInitialized() }
         // Clearing on every TV launch forces every poster/thumbnail back onto the network.
         // Only drop the memory cache when the app version actually changed.
@@ -279,13 +281,13 @@ fun Context.currentDownloadTargetFps(settings: UserSettings): Int {
 
 suspend fun fetchVisitorData(okHttpClient: OkHttpClient): String? = withContext(Dispatchers.IO) {
     runCatching {
-        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"1.60.19"}}}"""
+        val body = """{"context":{"client":{"clientName":"ANDROID_VR","clientVersion":"${InnertubeVersions.vr}"}}}"""
             .toRequestBody("application/json".toMediaType())
 
         val req = okhttp3.Request.Builder()
             .url("https://www.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
             .header("X-YouTube-Client-Name", "28")
-            .header("X-YouTube-Client-Version", "1.60.19")
+            .header("X-YouTube-Client-Version", InnertubeVersions.vr)
             .post(body)
             .build()
 
@@ -448,9 +450,11 @@ suspend fun resolveShortStream(
         .build()
 
     val clients = listOf(
-        Triple("ANDROID", "20.10.38", "3") to "com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
-        Triple("ANDROID_VR", "1.61.48", "28") to "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip",
-        Triple("IOS", "20.10.4", "5") to "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
+        Triple("ANDROID", InnertubeVersions.android, "3") to "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
+        Triple("IOS", InnertubeVersions.ios, "5") to "com.google.ios.youtube/${InnertubeVersions.ios} (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        Triple("TVHTML5", InnertubeVersions.tv, "7") to "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
+        // VR last: yt-dlp notes 1.65.10 started 403ing every format in 2026.08.
+        Triple("ANDROID_VR", InnertubeVersions.vr, "28") to "com.google.android.apps.youtube.vr.oculus/${InnertubeVersions.vr} (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
     )
 
     // Same browser-equivalent session the long-form player uses; the old visitor_id token
@@ -734,8 +738,8 @@ suspend fun resolveShortChannelIdentity(
     if (videoId.isBlank()) return@withContext null
 
     val clientName = "IOS"
-    val clientVersion = "20.10.4"
-    val userAgent = "com.google.ios.youtube/$clientVersion (iPhone16,2; CPU iOS 18_3_2 like Mac OS X;)"
+    val clientVersion = InnertubeVersions.ios
+    val userAgent = "com.google.ios.youtube/$clientVersion (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
     val visitorField = if (visitorData.isNullOrBlank()) "" else "\"visitorData\": \"$visitorData\","
     val body = """
         {

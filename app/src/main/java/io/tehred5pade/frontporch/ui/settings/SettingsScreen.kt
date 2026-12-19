@@ -25,6 +25,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.ui.text.font.FontWeight
 import io.tehred5pade.frontporch.AppTab
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.tvFocusHighlight
@@ -76,6 +80,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -666,6 +671,9 @@ fun SettingsScreen(
                 onAddManualSeedChannel = onAddManualSeedChannel,
                 onRemoveManualSeedChannel = onRemoveManualSeedChannel
             )
+        }
+        item {
+            PlaybackFallbackSettingsCard()
         }
         item {
             Spacer(modifier = Modifier.height(8.dp))
@@ -2259,6 +2267,86 @@ fun FullBackupSettingsSection(
                 }
             }
         )
+    }
+}
+
+@Composable
+fun PlaybackFallbackSettingsCard() {
+    val context = LocalContext.current
+    val app = context.applicationContext as? io.tehred5pade.frontporch.FrontPorchApp
+    val scope = rememberCoroutineScope()
+    var versions by remember { mutableStateOf(InnertubeVersions.currentMap()) }
+    var lastCheckedMs by remember { mutableLongStateOf(InnertubeVersions.lastScrapeMs) }
+    var checking by remember { mutableStateOf(false) }
+    var statusMessage by remember { mutableStateOf<String?>(null) }
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            SettingsText(
+                text = "Playback Fallbacks",
+                style = MaterialTheme.typography.titleMedium
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SettingsText(
+                text = "If videos fail to load with bot-detection errors, refresh the Innertube client versions used by the built-in playback fallbacks (Shorts, long videos, downloads, music and metadata).",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            SettingsText(
+                text = versions.entries.joinToString("\n") { "${it.key} ${it.value}" },
+                style = MaterialTheme.typography.bodySmall
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            SettingsText(
+                text = if (lastCheckedMs > 0L) {
+                    "Last checked: " + SimpleDateFormat("MMM d, yyyy HH:mm", Locale.US).format(Date(lastCheckedMs))
+                } else {
+                    "Not checked yet — built-in versions are used until the first check."
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Button(
+                onClick = {
+                    if (checking || app == null) return@Button
+                    checking = true
+                    statusMessage = null
+                    scope.launch {
+                        val result = InnertubeVersions.checkForUpdates(context, app.apiHttpClient, force = true)
+                        checking = false
+                        result.onSuccess { summary ->
+                            versions = summary.current
+                            lastCheckedMs = summary.lastScrapeMs
+                            statusMessage = if (summary.changed.isEmpty()) {
+                                "Already up to date."
+                            } else {
+                                "Updated: " + summary.changed.entries.joinToString(", ") { entry ->
+                                    "${entry.key.uppercase(Locale.US)} → ${entry.value}"
+                                }
+                            }
+                        }.onFailure { err ->
+                            statusMessage = "Check failed: ${err.message ?: "network error"}"
+                        }
+                    }
+                },
+                enabled = !checking
+            ) {
+                SettingsText(if (checking) "Checking…" else "Check for updated fallbacks")
+            }
+            statusMessage?.let { message ->
+                Spacer(modifier = Modifier.height(12.dp))
+                SettingsText(
+                    text = message,
+                    style = MaterialTheme.typography.bodyMedium
+                )
+            }
+        }
     }
 }
 

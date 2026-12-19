@@ -1,6 +1,8 @@
 package io.tehred5pade.frontporch.data.innertube
 
 import io.tehred5pade.frontporch.ResolvedStream
+import io.tehred5pade.frontporch.extractor.InnertubeVersions
+import io.tehred5pade.frontporch.shortsResolveDispatcher
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -41,19 +43,31 @@ class InnerTubeVideoService(
     private val okHttpClient: OkHttpClient
 ) {
     private val vrClientName = "ANDROID_VR"
-    private val vrClientVersion = "1.61.48"
+    private val vrClientVersion get() = InnertubeVersions.vr
     private val vrClientId = "28"
-    private val vrUserAgent =
-        "com.google.android.apps.youtube.vr.oculus/$vrClientVersion (Linux; U; Android 12L; Quest 3 Build/SQ3A.220605.009.A1) gzip"
+    private val vrUserAgent get() =
+        "com.google.android.apps.youtube.vr.oculus/$vrClientVersion (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
 
     private val iosClientName = "IOS"
-    private val iosClientVersion = "20.10.4"
+    private val iosClientVersion get() = InnertubeVersions.ios
     private val iosClientId = "5"
-    private val iosUserAgent =
+    private val iosUserAgent get() =
         "com.google.ios.youtube/$iosClientVersion (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)"
 
-    private val androidUserAgent =
-        "com.google.android.youtube/20.10.38 (Linux; U; Android 15; en_US) gzip"
+    private val androidUserAgent get() =
+        "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 15; en_US) gzip"
+
+    // Player POSTs get short deadlines on the isolated resolve dispatcher:
+    // the shared API client's 20s call timeout (plus queueing behind feed
+    // bursts at up to 4 requests/host) let one stalled client hold the whole
+    // loadFullVideo chain for ~40s before the screen's fallback even started.
+    private val playerHttpClient: OkHttpClient by lazy {
+        okHttpClient.newBuilder()
+            .dispatcher(shortsResolveDispatcher)
+            .connectTimeout(4, java.util.concurrent.TimeUnit.SECONDS)
+            .callTimeout(8, java.util.concurrent.TimeUnit.SECONDS)
+            .build()
+    }
     private val webUserAgent =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -96,7 +110,7 @@ class InnerTubeVideoService(
                 .get()
                 .build()
 
-            okHttpClient.newCall(req).execute().use { resp ->
+            playerHttpClient.newCall(req).execute().use { resp ->
                 val raw = resp.body?.string().orEmpty().removePrefix(")]}'")
                 val cookies = resp.headers("Set-Cookie")
                     .joinToString("; ") { it.substringBefore(";") }
@@ -185,9 +199,9 @@ class InnerTubeVideoService(
                 visitorData = activeVisitor,
                 cookieHeader = sessionCookie,
                 clientName = "IOS",
-                clientVersion = "20.02.32",
+                clientVersion = InnertubeVersions.ios,
                 clientId = "5",
-                userAgent = "com.google.ios.youtube/20.02.32 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+                userAgent = iosUserAgent,
                 extraClientFields = mapOf(
                     "deviceMake" to "Apple",
                     "deviceModel" to "iPhone16,2",
@@ -224,7 +238,7 @@ class InnerTubeVideoService(
                 visitorData = activeVisitor,
                 cookieHeader = sessionCookie,
                 clientName = "ANDROID_VR",
-                clientVersion = "1.61.48",
+                clientVersion = InnertubeVersions.vr,
                 clientId = "28",
                 userAgent = vrUserAgent,
                 extraClientFields = mapOf(
@@ -289,8 +303,8 @@ class InnerTubeVideoService(
      */
     suspend fun fetchCaptionTracksOnly(videoId: String): List<CaptionTrack> = withContext(Dispatchers.IO) {
         val clients = listOf(
-            CaptionClient("IOS", "20.10.4", "5", iosUserAgent),
-            CaptionClient("ANDROID_VR", "1.61.48", "28", vrUserAgent)
+            CaptionClient("IOS", InnertubeVersions.ios, "5", iosUserAgent),
+            CaptionClient("ANDROID_VR", InnertubeVersions.vr, "28", vrUserAgent)
         )
         for (client in clients) {
             val root = queryPlayerClient(
@@ -339,7 +353,7 @@ class InnerTubeVideoService(
             videoId = videoId,
             visitorData = visitorData,
             clientName = "WEB",
-            clientVersion = "2.20250224.01.00",
+            clientVersion = InnertubeVersions.web,
             clientId = "1",
             userAgent = webUserAgent
         )
@@ -349,7 +363,7 @@ class InnerTubeVideoService(
             videoId = videoId,
             visitorData = visitorData,
             clientName = "ANDROID",
-            clientVersion = "20.10.38",
+            clientVersion = InnertubeVersions.android,
             clientId = "3",
             userAgent = androidUserAgent
         )
@@ -468,7 +482,7 @@ class InnerTubeVideoService(
             .post(payload.toString().toRequestBody("application/json".toMediaType()))
             .build()
 
-        val (rawJson, isSuccess, code) = okHttpClient.newCall(request).execute().use { resp ->
+        val (rawJson, isSuccess, code) = playerHttpClient.newCall(request).execute().use { resp ->
             Triple(resp.body?.string().orEmpty(), resp.isSuccessful, resp.code)
         }
         if (!isSuccess) error("HTTP $code")
