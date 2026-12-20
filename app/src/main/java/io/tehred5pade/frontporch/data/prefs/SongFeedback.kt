@@ -28,6 +28,79 @@ object SongFeedback {
         return value.replace(nonAlphanumeric, " ").trim()
     }
 
+    /** Trailing words that describe a version of a song, not a different song. */
+    private val versionTailTokens = setOf(
+        "live", "acoustic", "unplugged", "remix", "remixed", "remaster", "remastered",
+        "karaoke", "instrumental", "cover", "version", "slowed", "sped", "nightcore",
+        "reverb", "loop", "8d"
+    )
+
+    /**
+     * Canonical identity of the underlying song, ignoring who performs it.
+     *
+     * Unlike [normalize] applied to "title artist", two entries for the same
+     * song by different singers ("Hallelujah" by Leonard Cohen and by
+     * Pentatonix), or different versions of it (live/acoustic/remix), map to
+     * the same key. Radio uses this so a queue contains different songs, not
+     * several versions of one song. Two different songs that merely share a
+     * title also collide — for radio variety that trade-off is intended.
+     *
+     * [artist] (a channel name for YouTube results) disambiguates the common
+     * "Artist - Title" / "Title - Artist" video-title formats.
+     */
+    fun songTitleKey(title: String, artist: String? = null): String {
+        if (title.isBlank()) return ""
+        var core = title.trim()
+
+        val artistTokens = normalize(artist.orEmpty())
+            .split(" ")
+            .filter { it.isNotBlank() }
+            .toSet()
+        if (artistTokens.isNotEmpty()) {
+            val parts = core.split(dashSplit)
+            if (parts.size >= 2) {
+                fun matchesArtist(side: String): Boolean {
+                    val sideTokens = normalize(side)
+                        .split(" ")
+                        .filter { it.isNotBlank() }
+                    if (sideTokens.isEmpty()) return false
+                    // Glued channel names ("TheWeekndVEVO") vs a spaced title
+                    // side ("The Weeknd"): compare the joined token strings.
+                    val sideJoined = sideTokens.joinToString("")
+                    val artistJoined = artistTokens.joinToString("")
+                    if (sideJoined.length >= 6 && artistJoined.length >= 6 &&
+                        (artistJoined.startsWith(sideJoined) || sideJoined.startsWith(artistJoined))
+                    ) {
+                        return true
+                    }
+                    // Every token of the side must match an artist token
+                    // (prefix/containment covers channels like "AdeleVEVO").
+                    return sideTokens.all { token ->
+                        artistTokens.any { artistToken ->
+                            artistToken == token ||
+                                (token.length >= 4 && artistToken.contains(token)) ||
+                                (artistToken.length >= 4 && token.contains(artistToken))
+                        }
+                    }
+                }
+                core = when {
+                    matchesArtist(parts.first()) -> parts.drop(1).joinToString(" - ")
+                    matchesArtist(parts.last()) -> parts.first()
+                    else -> core
+                }
+            }
+        }
+
+        val tokens = normalize(core)
+            .split(" ")
+            .filter { it.isNotBlank() }
+            .toMutableList()
+        while (tokens.size > 1 && tokens.last() in versionTailTokens) {
+            tokens.removeAt(tokens.lastIndex)
+        }
+        return tokens.joinToString(" ")
+    }
+
     private fun candidateKeys(title: String, artist: String?): List<String> {
         val result = mutableListOf<String>()
         val cleanTitle = normalize(title)

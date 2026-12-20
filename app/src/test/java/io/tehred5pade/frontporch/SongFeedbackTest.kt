@@ -1,7 +1,9 @@
 package io.tehred5pade.frontporch
 
 import io.tehred5pade.frontporch.data.prefs.SongFeedback
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -54,6 +56,40 @@ class SongFeedbackTest {
         assertFalse(
             SongFeedback.isDisliked(remaining.toSet(), "Way Maker", "Sinach", "w2phovkp7xo")
         )
+    }
+
+    @Test
+    fun songTitleKeyIgnoresPerformer() {
+        // The same song sung by different singers is one song for radio.
+        val cohen = SongFeedback.songTitleKey("Hallelujah", "Leonard Cohen")
+        assertEquals(cohen, SongFeedback.songTitleKey("Hallelujah", "Pentatonix"))
+        assertEquals(cohen, SongFeedback.songTitleKey("Hallelujah", "Jeff Buckley"))
+        assertEquals("hallelujah", cohen)
+    }
+
+    @Test
+    fun songTitleKeyIgnoresVersionDecorAndDashFormats() {
+        val expected = SongFeedback.songTitleKey("Hallelujah", "Leonard Cohen")
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah (Live)", "Jeff Buckley"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Acoustic Version", "Pentatonix"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Pentatonix (Official Music Video)", "Pentatonix"))
+        assertEquals(expected, SongFeedback.songTitleKey("Pentatonix - Hallelujah", "Pentatonix"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah (Official Audio)", "Leonard Cohen"))
+        assertEquals(
+            SongFeedback.songTitleKey("Blinding Lights", "The Weeknd"),
+            SongFeedback.songTitleKey("The Weeknd - Blinding Lights", "TheWeekndVEVO")
+        )
+    }
+
+    @Test
+    fun songTitleKeyKeepsDifferentSongsDifferent() {
+        assertNotEquals(
+            SongFeedback.songTitleKey("Hallelujah", "Leonard Cohen"),
+            SongFeedback.songTitleKey("Halo", "Beyoncé")
+        )
+        // "Live" is only stripped as a trailing version word, not a title word.
+        assertEquals("live forever", SongFeedback.songTitleKey("Live Forever", "Oasis"))
+        assertEquals("stayin alive", SongFeedback.songTitleKey("Stayin' Alive", "Bee Gees"))
     }
 
     @Test

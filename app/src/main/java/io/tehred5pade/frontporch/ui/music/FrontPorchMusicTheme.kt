@@ -7,38 +7,41 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.Color
 
-object MusicSpotifyColors {
+object MusicThemeColors {
     val CanvasBlack = Color(0xFF121212)
     val ElevatedCard = Color(0xFF242424)
     val TileFill = Color(0xFF2E2E2E)
     val TileHover = Color(0xFF383838)
-    val SpotifyGreen = Color(0xFF1ED760)
+    val MusicRed = Color(0xFFFA243C)
     val TextPrimary = Color(0xFFFFFFFF)
     val TextSecondary = Color(0xFFB3B3B3)
     val Divider = Color(0xFF333333)
 }
 
+// Deprecated compatibility alias so no external call breaks
+typealias MusicSpotifyColors = MusicThemeColors
+
 @Composable
 fun FrontPorchMusicTheme(
     content: @Composable () -> Unit
 ) {
-    val spotifyColorScheme = darkColorScheme(
-        background = MusicSpotifyColors.CanvasBlack,
-        surface = MusicSpotifyColors.CanvasBlack,
-        surfaceVariant = MusicSpotifyColors.ElevatedCard,
-        surfaceContainer = MusicSpotifyColors.TileFill,
-        primary = MusicSpotifyColors.SpotifyGreen,
-        onPrimary = Color.Black,
-        onBackground = MusicSpotifyColors.TextPrimary,
-        onSurface = MusicSpotifyColors.TextPrimary,
-        onSurfaceVariant = MusicSpotifyColors.TextSecondary,
-        outline = MusicSpotifyColors.Divider
+    val musicColorScheme = darkColorScheme(
+        background = MusicThemeColors.CanvasBlack,
+        surface = MusicThemeColors.CanvasBlack,
+        surfaceVariant = MusicThemeColors.ElevatedCard,
+        surfaceContainer = MusicThemeColors.TileFill,
+        primary = MusicThemeColors.MusicRed,
+        onPrimary = Color.White,
+        onBackground = MusicThemeColors.TextPrimary,
+        onSurface = MusicThemeColors.TextPrimary,
+        onSurfaceVariant = MusicThemeColors.TextSecondary,
+        outline = MusicThemeColors.Divider
     )
     MaterialTheme(
-        colorScheme = spotifyColorScheme
+        colorScheme = musicColorScheme
     ) {
         CompositionLocalProvider(
-            LocalContentColor provides spotifyColorScheme.onBackground
+            LocalContentColor provides musicColorScheme.onBackground
         ) {
             content()
         }

@@ -99,11 +99,11 @@ data class UserSettings(
     val dislikedShortChannelCounts: Map<String, Int> = emptyMap(),
     val blockedShortChannelIds: Set<String> = emptySet(),
     val manualSeedChannels: Set<String> = emptySet(),
-    val musicGenres: List<String> = listOf(
-        "Christian", "Gospel", "Classical", "Country", "Electronic", "Blues", "Decades", "Folk",
-        "Hip-hop", "Indie and alternative", "J-pop", "K-pop", "Jazz", "Metal", "Pop", "R&B",
-        "Reggae", "Rock", "Soundtracks & musicals"
-    ),
+    // Genres added to the Music tab, chosen only from MusicGenreCatalog.
+    // Hiding a genre removes it from this list; the genre stays in the
+    // catalogue on the phone and can be re-added. Defaults to all catalog genres.
+    val musicGenres: List<String> = MusicGenreCatalog.ALL,
+    val musicGenreCatalogVersion: Int = MusicGenreCatalog.CATALOG_VERSION,
     val likedSongIds: Set<String> = emptySet(),
     val dislikedSongIds: Set<String> = emptySet(),
     val wifiMusicQuality: MusicQuality = MusicQuality.HIGH,
@@ -235,6 +235,7 @@ class UserSettingsRepository(private val context: Context) {
         val PLAYED_PODCAST_EPISODES = stringSetPreferencesKey("played_podcast_episodes")
         val MANUAL_SEED_CHANNELS = stringSetPreferencesKey("manual_seed_channels")
         val MUSIC_GENRES = stringSetPreferencesKey("music_genres")
+        val MUSIC_GENRE_CATALOG_VERSION = intPreferencesKey("music_genre_catalog_version")
         val LIKED_SONG_IDS = stringSetPreferencesKey("liked_song_ids")
         val DISLIKED_SONG_IDS = stringSetPreferencesKey("disliked_song_ids")
         val WIFI_MUSIC_QUALITY = stringPreferencesKey("wifi_music_quality")
@@ -315,15 +316,16 @@ class UserSettingsRepository(private val context: Context) {
             dislikedShortChannelCounts = feedback.dislikedChannelCounts,
             blockedShortChannelIds = feedback.blockedChannelIds + (prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()),
             manualSeedChannels = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet(),
-            musicGenres = if ((prefs[PreferencesKeys.MUSIC_GENRES] ?: emptySet()).isEmpty()) {
-                listOf(
-                    "Christian", "Gospel", "Classical", "Country", "Electronic", "Blues", "Decades", "Folk",
-                    "Hip-hop", "Indie and alternative", "J-pop", "K-pop", "Jazz", "Metal", "Pop", "R&B",
-                    "Reggae", "Rock", "Soundtracks & musicals"
-                )
-            } else {
-                (prefs[PreferencesKeys.MUSIC_GENRES] ?: emptySet()).toList()
+            // Pre-catalogue storage (free-form genres users typed, or the old
+            musicGenres = run {
+                val stored = prefs[PreferencesKeys.MUSIC_GENRES]
+                if (stored.isNullOrEmpty()) {
+                    MusicGenreCatalog.ALL
+                } else {
+                    MusicGenreCatalog.visibleInCatalogOrder(stored)
+                }
             },
+            musicGenreCatalogVersion = prefs[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] ?: MusicGenreCatalog.CATALOG_VERSION,
             likedSongIds = prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet(),
             dislikedSongIds = prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet(),
             wifiMusicQuality = prefs[PreferencesKeys.WIFI_MUSIC_QUALITY]
@@ -359,7 +361,32 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updateMusicGenres(genres: List<String>) {
         UserSettingsDataStore.getInstance(context).edit {
-            it[PreferencesKeys.MUSIC_GENRES] = genres.toSet()
+            it[PreferencesKeys.MUSIC_GENRES] =
+                MusicGenreCatalog.visibleInCatalogOrder(genres).toSet()
+            it[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] = MusicGenreCatalog.CATALOG_VERSION
+        }
+    }
+
+    suspend fun replaceMusicGenresWithCatalog() {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.MUSIC_GENRES] = MusicGenreCatalog.ALL.toSet()
+            it[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] = MusicGenreCatalog.CATALOG_VERSION
+        }
+    }
+
+    /**
+     * Adds [genre] to the Music tab ([added] = true) or hides it (false).
+     * Hiding never deletes the genre — it stays in [MusicGenreCatalog] on the
+     * phone, simply not visible. Non-catalogue names are ignored.
+     */
+    suspend fun setMusicGenreAdded(genre: String, added: Boolean) {
+        if (!MusicGenreCatalog.isCatalogGenre(genre)) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val stored = prefs[PreferencesKeys.MUSIC_GENRES]
+            val current = (stored ?: MusicGenreCatalog.ALL.toSet()).toMutableSet()
+            if (added) current.add(genre) else current.remove(genre)
+            prefs[PreferencesKeys.MUSIC_GENRES] = current
+            prefs[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] = MusicGenreCatalog.CATALOG_VERSION
         }
     }
 

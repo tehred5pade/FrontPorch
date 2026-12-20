@@ -1385,13 +1385,8 @@ fun PodcastPlayerOverlay(
 
     DisposableEffect(exoPlayer) {
         onDispose {
-            // Only the holder's current player may be stopped: when the player is
-            // rebuilt (playerGeneration), disposing the OLD instance must not tear
-            // down the session the new instance is about to attach to.
-            if (PlaybackSessionHolder.activeExoPlayer === exoPlayer) {
-                PlaybackSessionHolder.stopAndReleaseAll()
-            }
-            runCatching { exoPlayer.release() }
+            // Active background playback is owned by PlaybackSessionHolder and
+            // BackgroundPlaybackService. Do not stop or release exoPlayer on UI uncomposition.
         }
     }
 
@@ -2142,12 +2137,7 @@ fun MiniPodcastBar(
     val scheme = MaterialTheme.colorScheme
     val miniBarHeight = 64.dp
     val miniArtworkSize = 52.dp
-    val morphedDockShape = RoundedCornerShape(
-        topStart = 20.dp,
-        topEnd = 20.dp,
-        bottomStart = 0.dp,
-        bottomEnd = 0.dp
-    )
+    val morphedDockShape = androidx.compose.ui.graphics.RectangleShape
 
     Box(
         modifier = Modifier
@@ -2160,7 +2150,7 @@ fun MiniPodcastBar(
                 hazeState = hazeState,
                 glassStyle = glassStyle,
                 shape = morphedDockShape,
-                elevation = 10.dp
+                elevation = 0.dp
             )
             .clickable(onClick = onClick)
     ) {

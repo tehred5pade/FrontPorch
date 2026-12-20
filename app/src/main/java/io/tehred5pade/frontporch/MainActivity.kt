@@ -1159,7 +1159,19 @@ class MainActivity : ComponentActivity() {
                     .distinct()
                 for (query in queries) {
                     val items = runCatching { searchRepo.searchFirstPage(query) }.getOrNull()?.items.orEmpty()
-                    val video = items.filterIsInstance<YouTubeSearchResult.Video>().firstOrNull()
+                    // Prefer a result actually by the suggested artist over the
+                    // first hit, which is often another singer's cover.
+                    val videos = items.filterIsInstance<YouTubeSearchResult.Video>()
+                    val artistKey = SongFeedback.normalize(track.artist)
+                    val video = videos.firstOrNull { candidate ->
+                        if (artistKey.isBlank()) {
+                            false
+                        } else {
+                            val channelKey = SongFeedback.normalize(candidate.channelName)
+                            channelKey == artistKey || channelKey.startsWith(artistKey) ||
+                                SongFeedback.normalize(candidate.title).contains(artistKey)
+                        }
+                    } ?: videos.firstOrNull()
                         ?: items.filterIsInstance<YouTubeSearchResult.Short>().firstOrNull()?.let { short ->
                             YouTubeSearchResult.Video(
                                 id = short.id,
@@ -1189,7 +1201,9 @@ class MainActivity : ComponentActivity() {
             // Fetches AI suggestions and stores them as unresolved pending tracks.
             suspend fun generateFallbackRadioTracks(
                 disliked: Set<String>,
-                existingTitles: MutableSet<String>,
+                // Song-title keys (see SongFeedback.songTitleKey) already in the
+                // queue/pending: the same song by a different singer is a repeat.
+                existingTitleKeys: MutableSet<String>,
                 targetCount: Int = 15
             ): List<RadioTrack> {
                 val candidates = mutableListOf<RadioTrack>()
@@ -1211,9 +1225,9 @@ class MainActivity : ComponentActivity() {
                     for (item in page.items) {
                         if (candidates.size >= targetCount) break
                         if (item !is YouTubeSearchResult.Video) continue
-                        val normKey = SongFeedback.normalize("${item.title} ${item.channelName}")
+                        val songKey = SongFeedback.songTitleKey(item.title, item.channelName)
                         if (SongFeedback.isDisliked(disliked, item.title, item.channelName, item.id)) continue
-                        if (!existingTitles.add(normKey)) continue
+                        if (songKey.isNotBlank() && !existingTitleKeys.add(songKey)) continue
                         candidates.add(
                             RadioTrack(
                                 title = item.title,
@@ -1233,6 +1247,8 @@ class MainActivity : ComponentActivity() {
                     }
                     for (meta in nonDisliked.shuffled()) {
                         if (candidates.size >= targetCount) break
+                        val queuedKey = SongFeedback.songTitleKey(meta.title, meta.channelName)
+                        if (queuedKey.isNotBlank() && !existingTitleKeys.add(queuedKey)) continue
                         candidates.add(
                             RadioTrack(
                                 title = meta.title,
@@ -1255,9 +1271,11 @@ class MainActivity : ComponentActivity() {
                 val apiKey = userSettings.geminiApiKey.orEmpty().trim()
                 val disliked = effectiveDislikedSongKeys()
 
-                val existingTitles = (
-                    musicQueueState.queue.map { SongFeedback.normalize("${it.title} ${it.channelName}") } +
-                        musicQueueState.pending.map { SongFeedback.normalize("${it.title} ${it.artist}") }
+                // Dedupe by underlying song (title only), not title+artist:
+                // the same song sung by a different singer is still a repeat.
+                val existingTitleKeys = (
+                    musicQueueState.queue.map { SongFeedback.songTitleKey(it.title, it.channelName) } +
+                        musicQueueState.pending.map { SongFeedback.songTitleKey(it.title, it.artist) }
                     ).filter { it.isNotBlank() }.toMutableSet()
 
                 val recent = (userSettings.lastPlayedSongIds +
@@ -1276,9 +1294,10 @@ class MainActivity : ComponentActivity() {
                     )
 
                     val fresh = result.getOrNull().orEmpty()
-                        .filterNot { t ->
-                            SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) ||
-                                !existingTitles.add(SongFeedback.normalize("${t.title} ${t.artist}"))
+                        .filter { t ->
+                            val key = SongFeedback.songTitleKey(t.title, t.artist)
+                            !SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) &&
+                                (key.isBlank() || existingTitleKeys.add(key))
                         }
 
                     if (result.isSuccess && fresh.isNotEmpty()) {
@@ -1291,7 +1310,7 @@ class MainActivity : ComponentActivity() {
                 }
 
                 // Fallback for AI Radio when Gemini is missing, fails, or returns no new tracks:
-                val fallback = generateFallbackRadioTracks(disliked, existingTitles, targetCount)
+                val fallback = generateFallbackRadioTracks(disliked, existingTitleKeys, targetCount)
                 if (fallback.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
                         musicQueueState.pending = musicQueueState.pending + fallback
@@ -1319,9 +1338,21 @@ class MainActivity : ComponentActivity() {
                     }
                     val existingIds = musicQueueState.queue.map { it.videoId }.toHashSet()
                     if (!existingIds.add(meta.videoId)) continue
+                    // A different video of a song already in the queue (a cover
+                    // by another singer) is still the same song: skip it.
+                    val metaTitleKey = SongFeedback.songTitleKey(meta.title, meta.channelName)
+                    val existingTitleKeys = musicQueueState.queue
+                        .map { SongFeedback.songTitleKey(it.title, it.channelName) }
+                        .toHashSet()
+                    if (metaTitleKey.isNotBlank() && !existingTitleKeys.add(metaTitleKey)) continue
                     withContext(Dispatchers.Main) {
                         val ids = musicQueueState.queue.map { it.videoId }.toHashSet()
-                        if (ids.add(meta.videoId)) {
+                        val titleKeys = musicQueueState.queue
+                            .map { SongFeedback.songTitleKey(it.title, it.channelName) }
+                            .toHashSet()
+                        if (ids.add(meta.videoId) &&
+                            (metaTitleKey.isBlank() || titleKeys.add(metaTitleKey))
+                        ) {
                             musicQueueState.queue = musicQueueState.queue + meta
                         }
                     }
@@ -2206,15 +2237,15 @@ class MainActivity : ComponentActivity() {
                     val controller = androidx.core.view.WindowCompat.getInsetsController(window, window.decorView)
                     controller.isAppearanceLightStatusBars = isLightTheme
                     controller.isAppearanceLightNavigationBars = isLightTheme
-                    // Android draws a translucent black contrast scrim behind the
-                    // gesture navigation bar. In portrait the tab bar covers it,
-                    // but in landscape the tab bar is a side rail, leaving a black
-                    // bar along the bottom edge. The appearance flags above already
-                    // keep the gesture handle itself contrasting, so drop the scrim.
+                    // Android draws a translucent black contrast scrim behind system bars.
+                    // Keep status bar and navigation bar transparent so the frosted glass overlays
+                    // blur the content underneath.
                     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                         window.isNavigationBarContrastEnforced = false
+                        window.isStatusBarContrastEnforced = false
                     }
                     window.navigationBarColor = android.graphics.Color.TRANSPARENT
+                    window.statusBarColor = android.graphics.Color.TRANSPARENT
                 }
 
                 val configuration = androidx.compose.ui.platform.LocalConfiguration.current
@@ -3080,24 +3111,18 @@ class MainActivity : ComponentActivity() {
 
                 // Frosted status bar overlay in portrait mode
                 if (showStatusBar) {
-                    val topRadiusPx = with(LocalDensity.current) { 24.dp.toPx() }
-                    val archDepth = with(LocalDensity.current) { 10.dp.toPx() }
-                    val barShape = archedBarShape(archDepth, topRadiusPx)
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(statusBarTop + 4.dp)
+                            .height(statusBarTop)
                             .zIndex(2f)
-                            .shadow(
-                                elevation = 6.dp,
-                                shape = barShape,
-                                ambientColor = Color.Black,
-                                spotColor = Color.Black
+                            .frostedGlass(
+                                hazeState = if (isTvByConfig) null else hazeState,
+                                glassStyle = if (isTvByConfig) null else sharedGlassStyle,
+                                shape = androidx.compose.ui.graphics.RectangleShape,
+                                elevation = 10.dp
                             )
-                            .clip(barShape)
-                            .hazeEffect(state = hazeState, style = sharedGlassStyle)
-                            .background(scheme.surfaceContainer.copy(alpha = 0.62f))
                     )
                 }
 

@@ -1,5 +1,6 @@
 package io.tehred5pade.frontporch.data.ai
 
+import io.tehred5pade.frontporch.data.prefs.SongFeedback
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -80,6 +81,11 @@ object GeminiRadioService {
             if (liked.isEmpty() && recent.isEmpty()) {
                 append("No likes yet; pick a varied popular starter mix.\n")
             }
+            append("HARD UNIQUENESS RULES (most important):\n")
+            append("- Every recommended song must be a completely different song from every other song in your reply, and from every ALREADY HEARD, LIKED and DISLIKED entry.\n")
+            append("- Never repeat the same song in a different version: no covers, no same title performed by a different singer, and no live, acoustic, remix, remastered, karaoke, instrumental, sped-up or slowed-down version of a song already listed.\n")
+            append("- The same title counts as the same song even when the artist differs. If a favourite song is famous, list it once only, by its best-known original artist.\n")
+            append("- Prefer a wide spread of different songs (and artists) over several versions of one song.\n\n")
             append("Return a list of recommended songs with title, artist, reason, and searchQuery (\"<title> <artist> official audio\").")
         }
 
@@ -189,7 +195,7 @@ object GeminiRadioService {
         Result.failure(RuntimeException("$msg (tried: ${tried.joinToString()})"))
     }
 
-    private fun parseTracks(responseString: String): List<RadioTrack> {
+    internal fun parseTracks(responseString: String): List<RadioTrack> {
         val jsonResponse = JSONObject(responseString)
 
         val rawText = when {
@@ -240,7 +246,15 @@ object GeminiRadioService {
             tracks.add(RadioTrack(title.ifBlank { "Unknown Track" }, artist.ifBlank { "Unknown Artist" }, reason, searchQuery, thumbnailUrl))
         }
         if (tracks.isEmpty()) throw RuntimeException("Gemini returned no songs")
-        return tracks
+        // Defence in depth against the model ignoring the uniqueness rules:
+        // keep only the first occurrence of each underlying song, however it
+        // is performed ("Hallelujah" by Cohen, Buckley and Pentatonix is one
+        // song, heard once).
+        val seenSongTitles = mutableSetOf<String>()
+        return tracks.filter { track ->
+            val key = SongFeedback.songTitleKey(track.title, track.artist)
+            key.isBlank() || seenSongTitles.add(key)
+        }
     }
 
     suspend fun generateGenreStation(
@@ -254,6 +268,7 @@ object GeminiRadioService {
         val prompt = buildString {
             append("You are an expert music radio curator for YouTube Music.\n")
             append("Generate a comprehensive list of 40 top recommended songs / tracks specifically for the music genre: '$genre'.\n")
+            append("Every song must be a completely different song: never repeat the same title by a different singer, and never include covers or live/acoustic/remix/remastered/karaoke versions of a song already listed. The same title counts as the same song even when the artist differs.\n")
             append("Return ONLY a valid JSON array of objects with these exact keys: 'title', 'artist', 'reason', 'searchQuery', 'thumbnailUrl'.\n")
             append("Return NO markdown formatting other than pure JSON array if possible.")
         }

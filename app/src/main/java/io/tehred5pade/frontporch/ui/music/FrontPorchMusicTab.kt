@@ -63,14 +63,14 @@ fun FrontPorchMusicTab(
     LazyColumn(
         modifier = Modifier
             .fillMaxSize()
-            .background(MusicSpotifyColors.CanvasBlack),
+            .background(MusicThemeColors.CanvasBlack),
         contentPadding = PaddingValues(
             top = 12.dp,
             bottom = bottomPlayerPadding + 16.dp
         ),
         verticalArrangement = Arrangement.spacedBy(18.dp)
     ) {
-        // 1. Spotify-style High-Contrast Search Field
+        // 1. High-Contrast Search Field
         item {
             OutlinedTextField(
                 value = searchQuery,
@@ -118,8 +118,8 @@ fun FrontPorchMusicTab(
                         modifier = Modifier
                             .clip(CircleShape)
                             .background(
-                                if (active) MusicSpotifyColors.SpotifyGreen
-                                else MusicSpotifyColors.TileFill
+                                if (active) MusicThemeColors.MusicRed
+                                else MusicThemeColors.TileFill
                             )
                             .clickable {
                                 selectedFilter = filter
@@ -129,7 +129,7 @@ fun FrontPorchMusicTab(
                     ) {
                         Text(
                             text = filter,
-                            color = if (active) Color.Black else MusicSpotifyColors.TextPrimary,
+                            color = if (active) Color.White else MusicThemeColors.TextPrimary,
                             fontSize = 13.sp,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -149,7 +149,7 @@ fun FrontPorchMusicTab(
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     rowItems.forEach { item ->
-                        SpotifyQuickPickTile(
+                        MusicQuickPickTile(
                             item = item,
                             modifier = Modifier.weight(1f),
                             onClick = { onShelfCardClick(item) }
@@ -168,7 +168,7 @@ fun FrontPorchMusicTab(
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(
                         text = heading,
-                        color = MusicSpotifyColors.TextPrimary,
+                        color = MusicThemeColors.TextPrimary,
                         fontSize = 20.sp,
                         fontWeight = FontWeight.Bold,
                         letterSpacing = (-0.3).sp,
@@ -179,19 +179,19 @@ fun FrontPorchMusicTab(
                         horizontalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
                         items(cards) { card ->
-                            SpotifyShelfCard(card = card, onClick = { onShelfCardClick(card) })
+                            MusicShelfCard(card = card, onClick = { onShelfCardClick(card) })
                         }
                     }
                 }
             }
         }
 
-        // 5. Dense Spotify Track List (Search Results / Queue / Liked Songs)
+        // 5. Dense Music Track List (Search Results / Queue / Liked Songs)
         if (tracks.isNotEmpty()) {
             item {
                 Text(
                     text = if (searchQuery.isBlank()) "Up Next & AI Radio" else "Songs",
-                    color = MusicSpotifyColors.TextPrimary,
+                    color = MusicThemeColors.TextPrimary,
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold,
                     modifier = Modifier.padding(horizontal = 16.dp)
@@ -199,7 +199,7 @@ fun FrontPorchMusicTab(
             }
             items(tracks, key = { it.videoId }) { track ->
                 val isPlaying = track.videoId == currentlyPlayingVideoId
-                SpotifyTrackRow(
+                MusicTrackRow(
                     track = track,
                     isPlaying = isPlaying,
                     onClick = { onTrackClick(track) },
@@ -211,7 +211,7 @@ fun FrontPorchMusicTab(
 }
 
 @Composable
-private fun SpotifyQuickPickTile(
+private fun MusicQuickPickTile(
     item: MusicShelfCard,
     modifier: Modifier = Modifier,
     onClick: () -> Unit
@@ -220,7 +220,7 @@ private fun SpotifyQuickPickTile(
         modifier = modifier
             .height(56.dp)
             .clip(RoundedCornerShape(4.dp))
-            .background(MusicSpotifyColors.TileFill)
+            .background(MusicThemeColors.TileFill)
             .clickable(onClick = onClick),
         verticalAlignment = Alignment.CenterVertically
     ) {
@@ -232,7 +232,7 @@ private fun SpotifyQuickPickTile(
         )
         Text(
             text = item.title,
-            color = MusicSpotifyColors.TextPrimary,
+            color = MusicThemeColors.TextPrimary,
             fontSize = 12.sp,
             fontWeight = FontWeight.Bold,
             maxLines = 2,
@@ -246,7 +246,7 @@ private fun SpotifyQuickPickTile(
 }
 
 @Composable
-private fun SpotifyShelfCard(
+private fun MusicShelfCard(
     card: MusicShelfCard,
     onClick: () -> Unit
 ) {
@@ -264,29 +264,29 @@ private fun SpotifyShelfCard(
                 modifier = Modifier
                     .size(148.dp)
                     .clip(RoundedCornerShape(8.dp))
-                    .background(MusicSpotifyColors.ElevatedCard)
+                    .background(MusicThemeColors.ElevatedCard)
             )
-            // Floating Spotify-green play badge on bottom-right of cover
+            // Floating red play badge on bottom-right of cover
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .padding(8.dp)
                     .size(34.dp)
                     .clip(CircleShape)
-                    .background(MusicSpotifyColors.SpotifyGreen),
+                    .background(MusicThemeColors.MusicRed),
                 contentAlignment = Alignment.Center
             ) {
                 Icon(
                     imageVector = Icons.Default.PlayArrow,
                     contentDescription = "Play ${card.title}",
-                    tint = Color.Black,
+                    tint = Color.White,
                     modifier = Modifier.size(20.dp)
                 )
             }
         }
         Text(
             text = card.title,
-            color = MusicSpotifyColors.TextPrimary,
+            color = MusicThemeColors.TextPrimary,
             fontSize = 13.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
@@ -294,7 +294,7 @@ private fun SpotifyShelfCard(
         )
         Text(
             text = card.subtitle,
-            color = MusicSpotifyColors.TextSecondary,
+            color = MusicThemeColors.TextSecondary,
             fontSize = 12.sp,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
@@ -304,7 +304,7 @@ private fun SpotifyShelfCard(
 }
 
 @Composable
-private fun SpotifyTrackRow(
+private fun MusicTrackRow(
     track: MusicTrackRowItem,
     isPlaying: Boolean,
     onClick: () -> Unit,
@@ -325,12 +325,12 @@ private fun SpotifyTrackRow(
             modifier = Modifier
                 .size(48.dp)
                 .clip(RoundedCornerShape(4.dp))
-                .background(MusicSpotifyColors.ElevatedCard)
+                .background(MusicThemeColors.ElevatedCard)
         )
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = track.title,
-                color = if (isPlaying) MusicSpotifyColors.SpotifyGreen else MusicSpotifyColors.TextPrimary,
+                color = if (isPlaying) MusicThemeColors.MusicRed else MusicThemeColors.TextPrimary,
                 fontSize = 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
@@ -338,7 +338,7 @@ private fun SpotifyTrackRow(
             )
             Text(
                 text = track.artist,
-                color = MusicSpotifyColors.TextSecondary,
+                color = MusicThemeColors.TextSecondary,
                 fontSize = 12.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -348,7 +348,7 @@ private fun SpotifyTrackRow(
             Icon(
                 imageVector = Icons.Default.Favorite,
                 contentDescription = if (track.isLiked) "Unlike" else "Like",
-                tint = if (track.isLiked) Color(0xFFFA243C) else MusicSpotifyColors.TextSecondary,
+                tint = if (track.isLiked) Color(0xFFFA243C) else MusicThemeColors.TextSecondary,
                 modifier = Modifier.size(18.dp)
             )
         }

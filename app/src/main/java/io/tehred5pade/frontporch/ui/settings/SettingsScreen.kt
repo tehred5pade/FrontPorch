@@ -499,7 +499,7 @@ fun SettingsScreen(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     SettingsText(
-                        text = "Automatically refresh subscribed Apple Podcasts at 12:00 AM and 12:00 PM.",
+                        text = "Automatically refresh subscribed podcasts at 12:00 AM and 12:00 PM.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1359,7 +1359,7 @@ fun MusicFolderSelectionCard(
                 text = "How to add music files:\n" +
                     "• Supported formats: .mp3, .m4a, .aac\n" +
                     "• Naming structure: \"Artist - Song Title.mp3\" (or \"Song Title.mp3\")\n" +
-                    "The app automatically scans this folder, parses artist/title, and fetches Apple iTunes album artwork.",
+                    "The app automatically scans this folder, parses artist/title, and fetches album artwork.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )

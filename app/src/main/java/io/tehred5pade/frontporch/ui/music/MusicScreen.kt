@@ -28,6 +28,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -48,6 +49,7 @@ import io.tehred5pade.frontporch.data.ai.RadioTrack
 import io.tehred5pade.frontporch.data.playlist.Playlist
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.data.prefs.CONTINUE_LISTENING_SIZE
+import io.tehred5pade.frontporch.data.prefs.MusicGenreCatalog
 import io.tehred5pade.frontporch.data.prefs.SongFeedback
 import io.tehred5pade.frontporch.data.prefs.UserSettings
 import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
@@ -153,7 +155,8 @@ private fun buildContinueListening(
                 videoId = entry.videoId
             )
         }
-        sourceType == "genre" -> getFallbackSongsForGenre(sourceId)
+        sourceType == "genre" -> iTunesGenreRepository.getPreloadedSongsForGenre(sourceId)
+            .ifEmpty { getFallbackSongsForGenre(sourceId) }
         else -> emptyList()
     }
 
@@ -283,9 +286,7 @@ fun MusicScreen(
     var continueSourceSize by remember { mutableStateOf(0) }
     var activeDetailGenre by remember { mutableStateOf<String?>(null) }
 
-    var showEditGenresDialog by remember { mutableStateOf(false) }
-    var genresList by remember { mutableStateOf(userSettings.musicGenres) }
-    var newGenreInput by remember { mutableStateOf("") }
+    var showGenrePicker by remember { mutableStateOf(false) }
 
     LaunchedEffect(userSettings.musicGenres) {
         iTunesGenreRepository.preloadGenres(okHttpClient, userSettings.musicGenres)
@@ -360,7 +361,7 @@ fun MusicScreen(
     }
 
     val genresUi = remember(userSettings.musicGenres) {
-        userSettings.musicGenres.mapIndexed { index, genre ->
+        MusicGenreCatalog.visibleInCatalogOrder(userSettings.musicGenres).mapIndexed { index, genre ->
             val (start, end) = genreGradients[index % genreGradients.size]
             MusicGenreUi(
                 id = genre,
@@ -456,7 +457,18 @@ fun MusicScreen(
     }
 
     FrontPorchMusicTheme {
-        if (activeDetailGenre != null) {
+        if (showGenrePicker) {
+            GenrePickerScreen(
+                visibleGenres = userSettings.musicGenres,
+                onToggleGenre = { genre, added ->
+                    scope.launch { settingsRepository.setMusicGenreAdded(genre, added) }
+                },
+                onBack = { showGenrePicker = false },
+                bottomContentPadding = bottomContentPadding,
+                hazeState = hazeState,
+                glassStyle = glassStyle
+            )
+        } else if (activeDetailGenre != null) {
             GenreDetailScreen(
                 genre = activeDetailGenre!!,
                 userSettings = userSettings,
@@ -871,7 +883,8 @@ fun MusicScreen(
                         )
                     }
                     val genresUi = remember(userSettings.musicGenres) {
-                        userSettings.musicGenres.mapIndexed { index, genre ->
+                        MusicGenreCatalog.visibleInCatalogOrder(userSettings.musicGenres)
+                            .mapIndexed { index, genre ->
                             val (start, end) = genreGradients[index % genreGradients.size]
                             MusicGenreUi(
                                 id = genre,
@@ -881,29 +894,61 @@ fun MusicScreen(
                             )
                         }
                     }
-                    if (genresUi.isNotEmpty()) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "Genres",
+                                color = palette.textPrimary,
+                                fontSize = 22.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = (-0.3).sp
+                            )
+                            TextButton(
+                                onClick = { showGenrePicker = true },
+                                colors = ButtonDefaults.textButtonColors(contentColor = palette.textSecondary)
+                            ) {
+                                Icon(imageVector = Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Add / Hide")
+                            }
+                        }
+                        if (genresUi.isEmpty()) {
+                            // Fresh start (or every genre hidden): the catalogue
+                            // is still on the phone, just nothing is showing yet.
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 12.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 Text(
-                                    text = "Genres",
-                                    color = palette.textPrimary,
-                                    fontSize = 22.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    letterSpacing = (-0.3).sp
+                                    text = "No genres on the Music tab yet.",
+                                    color = palette.textSecondary,
+                                    fontSize = 14.sp,
+                                    textAlign = TextAlign.Center
                                 )
-                                TextButton(
-                                    onClick = { showEditGenresDialog = true },
-                                    colors = ButtonDefaults.textButtonColors(contentColor = palette.textSecondary)
+                                Button(
+                                    onClick = { showGenrePicker = true },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = palette.accentRed,
+                                        contentColor = Color.White
+                                    )
                                 ) {
-                                    Icon(imageVector = Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text("Edit")
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Add genres")
                                 }
                             }
+                        } else {
                             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                                 genresUi.chunked(2).forEach { rowItems ->
                                     Row(
@@ -1017,74 +1062,143 @@ fun MusicScreen(
             }
         }
 
-        // Edit Genres Dialog
-        if (showEditGenresDialog) {
-            AlertDialog(
-                onDismissRequest = { showEditGenresDialog = false },
-                title = { Text("Edit Genres") },
-                text = {
-                    Column(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = newGenreInput,
-                            onValueChange = { newGenreInput = it },
-                            label = { Text("Add New Genre") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                        Button(
-                            onClick = {
-                                if (newGenreInput.isNotBlank() && !genresList.contains(newGenreInput.trim())) {
-                                    genresList = genresList + newGenreInput.trim()
-                                    newGenreInput = ""
-                                    scope.launch { settingsRepository.updateMusicGenres(genresList) }
-                                }
-                            },
-                            modifier = Modifier.fillMaxWidth()
-                        ) {
-                            Text("Add Genre")
-                        }
+    }
+}
+}
+}
 
-                        Spacer(modifier = Modifier.height(8.dp))
-                        LazyColumn(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(200.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+/**
+ * Add/Hide picker over the fixed Apple genre catalogue.
+ *
+ * There is no free-text genre entry: a genre is either added to the Music
+ * tab or hidden from it. Hiding only turns the tile off — the genre stays
+ * in [MusicGenreCatalog] on the phone and can be re-added here at any time.
+ */
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun GenrePickerScreen(
+    visibleGenres: List<String>,
+    onToggleGenre: (genre: String, added: Boolean) -> Unit,
+    onBack: () -> Unit,
+    bottomContentPadding: Dp = 0.dp,
+    hazeState: HazeState? = null,
+    glassStyle: HazeStyle? = null
+) {
+    BackHandler(onBack = onBack)
+
+    val visibleSet = remember(visibleGenres) { visibleGenres.toSet() }
+    val statusBarsTop = WindowInsets.statusBars.asPaddingValues().calculateTopPadding().coerceAtLeast(36.dp)
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background)
+    ) {
+        // Bottom clearance matches the main list (bottomContentPadding is the
+        // floating tab bar's height): without it the last row sits underneath
+        // the tab bar and cannot be scrolled clear of it. Top clearance makes
+        // room for the frosted header overlay below, so rows scroll under it.
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(
+                start = 16.dp,
+                end = 16.dp,
+                top = statusBarsTop + 64.dp + 16.dp,
+                bottom = 16.dp + bottomContentPadding
+            ),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            items(MusicGenreCatalog.ALL, key = { it }) { genre ->
+                    val added = genre in visibleSet
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.6f)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            items(genresList.size) { index ->
-                                val genreItem = genresList[index]
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.SpaceBetween,
-                                    verticalAlignment = Alignment.CenterVertically
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = genre,
+                                    style = MaterialTheme.typography.bodyLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                Text(
+                                    text = if (added) "On Music tab" else "Hidden",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (added) {
+                                OutlinedButton(onClick = { onToggleGenre(genre, false) }) {
+                                    Text("Hide")
+                                }
+                            } else {
+                                Button(
+                                    onClick = { onToggleGenre(genre, true) },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFFFA243C),
+                                        contentColor = Color.White
+                                    )
                                 ) {
-                                    Text(text = genreItem)
-                                    IconButton(
-                                        onClick = {
-                                            genresList = genresList.filter { it != genreItem }
-                                            scope.launch { settingsRepository.updateMusicGenres(genresList) }
-                                        }
-                                    ) {
-                                        Icon(imageVector = Icons.Default.Delete, contentDescription = "Remove")
-                                    }
+                                    Icon(
+                                        imageVector = Icons.Default.Add,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("Add")
                                 }
                             }
                         }
                     }
-                },
-                confirmButton = {
-                    TextButton(onClick = { showEditGenresDialog = false }) {
-                        Text("Done")
-                    }
                 }
-            )
+        }
+
+        // Transparent frosted header over the scrolling list, using the same
+        // glass recipe as the tab bar (shared Haze state over the full-screen
+        // haze source in MainActivity). Rows blur underneath it as they pass.
+        Box(
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = statusBarsTop)
+                .fillMaxWidth()
+                .height(64.dp)
+                .zIndex(1f)
+                .frostedGlass(
+                    hazeState = hazeState,
+                    glassStyle = glassStyle,
+                    shape = androidx.compose.ui.graphics.RectangleShape,
+                    elevation = 0.dp
+                )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                IconButton(onClick = onBack) {
+                    Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                }
+                Column {
+                    Text(
+                        text = "Genres",
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "${visibleSet.size} of ${MusicGenreCatalog.ALL.size} on Music tab",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
         }
     }
-}
-}
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1103,15 +1217,21 @@ fun GenreDetailScreen(
     onDownloadSong: (RadioTrack) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
-    var genreSongs by remember { mutableStateOf<List<RadioTrack>>(emptyList()) }
-    var isLoadingMore by remember { mutableStateOf(false) }
+    // Seed instantly from the preload cache when available; the effect below
+    // refreshes from Apple Music. Keyed by genre so switching genres never
+    // shows the previous genre's chart.
+    var genreSongs by remember(genre) {
+        mutableStateOf(iTunesGenreRepository.getPreloadedSongsForGenre(genre))
+    }
+    var isLoading by remember(genre) { mutableStateOf(genreSongs.isEmpty()) }
+    var loadFailed by remember(genre) { mutableStateOf(false) }
+    var reloadTick by remember(genre) { mutableIntStateOf(0) }
 
     BackHandler(onBack = onBack)
 
     // Remember the genre and position so Continue Listening can resume this list.
     fun playGenreSong(track: RadioTrack, index: Int) {
         scope.launch {
-            val songsForRecord = genreSongs.ifEmpty { iTunesGenreRepository.getPreloadedSongsForGenre(genre) }
             settingsRepository.recordMusicPlayback(
                 title = track.title,
                 artist = track.artist,
@@ -1119,37 +1239,28 @@ fun GenreDetailScreen(
                 thumbnailUrl = track.thumbnailUrl,
                 sourceType = "genre",
                 sourceId = genre,
-                position = if (genreSongs.isEmpty()) -1 else index % genreSongs.size
+                position = if (genreSongs.isEmpty()) -1 else index.coerceIn(0, genreSongs.lastIndex)
             )
         }
         val queue = if (genreSongs.isNotEmpty()) genreSongs else listOf(track)
-        val start = if (genreSongs.isNotEmpty()) index % genreSongs.size else 0
+        val start = if (genreSongs.isNotEmpty()) index.coerceIn(0, genreSongs.lastIndex) else 0
         onPlayNormalQueue(queue, start)
     }
 
-    // Load preloaded top iTunes songs for genre instantly
-    LaunchedEffect(genre) {
-        val songs = iTunesGenreRepository.getSongsForGenre(okHttpClient, genre, limit = 50)
+    // Load this genre's Apple Music Top 100 (e.g. Country → the Country chart,
+    // Rock → the Rock chart). Falls back to a small curated list only when
+    // Apple returns nothing (offline, or a genre Apple has no songs for).
+    LaunchedEffect(genre, reloadTick) {
+        isLoading = genreSongs.isEmpty()
+        val songs = iTunesGenreRepository.getSongsForGenre(okHttpClient, genre, limit = 100)
         if (songs.isNotEmpty()) {
             genreSongs = songs
-        } else {
+            loadFailed = false
+        } else if (genreSongs.isEmpty()) {
             genreSongs = getFallbackSongsForGenre(genre)
+            loadFailed = true
         }
-    }
-
-    // Load additional iTunes top songs for genre on scroll
-    val loadMoreSongs: () -> Unit = {
-        if (!isLoadingMore) {
-            isLoadingMore = true
-            scope.launch {
-                val currentSize = genreSongs.size
-                val more = iTunesGenreRepository.getSongsForGenre(okHttpClient, genre, limit = currentSize + 50)
-                if (more.size > currentSize) {
-                    genreSongs = more
-                }
-                isLoadingMore = false
-            }
-        }
+        isLoading = false
     }
 
     Scaffold(
@@ -1187,49 +1298,131 @@ fun GenreDetailScreen(
                 .fillMaxSize()
                 .padding(paddingValues)
         ) {
-            // Same as the main list: bottom clearance in contentPadding so the
-            // viewport extends to the screen edge instead of clipping cards.
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + bottomContentPadding),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                itemsIndexed(genreSongs, key = { index, _ -> index }) { index, song ->
-                    // Auto-load another 50 songs when within 10 songs of the bottom
-                    if (index >= genreSongs.size - 10) {
-                        LaunchedEffect(index) {
-                            loadMoreSongs()
+            if (isLoading && genreSongs.isEmpty()) {
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .padding(horizontal = 32.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp)
+                ) {
+                    CircularProgressIndicator()
+                    Text(
+                        text = "Loading Top 100 $genre songs from Apple Music…",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            } else {
+                // Same as the main list: bottom clearance in contentPadding so the
+                // viewport extends to the screen edge instead of clipping cards.
+                LazyColumn(
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 16.dp, bottom = 16.dp + bottomContentPadding),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(
+                                text = "Top 100 $genre",
+                                style = MaterialTheme.typography.headlineSmall,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Text(
+                                text = if (loadFailed) {
+                                    "Apple Music chart unavailable — showing picks instead"
+                                } else {
+                                    "Apple Music • ${genreSongs.size} songs"
+                                },
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                            if (genreSongs.isNotEmpty() && !loadFailed) {
+                                Row(
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                                ) {
+                                    Button(onClick = { playGenreSong(genreSongs.first(), 0) }) {
+                                        Icon(
+                                            imageVector = Icons.Default.PlayArrow,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Play All")
+                                    }
+                                    OutlinedButton(
+                                        onClick = {
+                                            val shuffled = genreSongs.shuffled()
+                                            val first = shuffled.first()
+                                            scope.launch {
+                                                settingsRepository.recordMusicPlayback(
+                                                    title = first.title,
+                                                    artist = first.artist,
+                                                    videoId = first.videoId.orEmpty(),
+                                                    thumbnailUrl = first.thumbnailUrl,
+                                                    sourceType = "genre",
+                                                    sourceId = genre,
+                                                    position = genreSongs.indexOf(first).coerceAtLeast(0)
+                                                )
+                                            }
+                                            onPlayNormalQueue(shuffled, 0)
+                                        }
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Shuffle,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text("Shuffle")
+                                    }
+                                }
+                            }
                         }
                     }
 
-                    SongRowItem(
-                        song = song,
-                        isLiked = SongFeedback.isLiked(
-                            userSettings.likedSongIds,
-                            song.title,
-                            song.artist,
-                            song.videoId
-                        ),
-                        onLikeChanged = { liked ->
-                            scope.launch {
-                                settingsRepository.setSongLiked(song.title, song.artist, song.videoId, liked)
-                            }
-                        },
-                        onDownloadClick = { onDownloadSong(song) },
-                        okHttpClient = okHttpClient,
-                        onClick = { playGenreSong(song, index) }
-                    )
-                }
+                    itemsIndexed(genreSongs, key = { index, _ -> index }) { index, song ->
+                        SongRowItem(
+                            song = song,
+                            rank = index + 1,
+                            isLiked = SongFeedback.isLiked(
+                                userSettings.likedSongIds,
+                                song.title,
+                                song.artist,
+                                song.videoId
+                            ),
+                            onLikeChanged = { liked ->
+                                scope.launch {
+                                    settingsRepository.setSongLiked(song.title, song.artist, song.videoId, liked)
+                                }
+                            },
+                            onDownloadClick = { onDownloadSong(song) },
+                            okHttpClient = okHttpClient,
+                            onClick = { playGenreSong(song, index) }
+                        )
+                    }
 
-                if (isLoadingMore) {
-                    item {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(16.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            CircularProgressIndicator(modifier = Modifier.size(24.dp))
+                    if (loadFailed) {
+                        item {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 16.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = "Couldn't load the Apple Music Top 100 for $genre.",
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                                TextButton(onClick = { reloadTick++ }) {
+                                    Text("Retry")
+                                }
+                            }
                         }
                     }
                 }
@@ -1249,7 +1442,10 @@ private fun SongArtwork(
 ) {
     var appleArtworkUrl by remember(title, artist, thumbnailUrl) { mutableStateOf<String?>(null) }
 
-    if (!title.isNullOrBlank() && !artist.isNullOrBlank() && okHttpClient != null) {
+    // Chart/search tracks already carry Apple artwork (mzstatic); re-resolving
+    // it per row would fire a search request for every song in a Top 100 list.
+    val alreadyAppleArtwork = thumbnailUrl?.contains("mzstatic.com") == true
+    if (!alreadyAppleArtwork && !title.isNullOrBlank() && !artist.isNullOrBlank() && okHttpClient != null) {
         LaunchedEffect(title, artist, thumbnailUrl) {
             val resolved = SongArtworkResolver.fetchAppleMusicArtwork(okHttpClient, title, artist)
             if (!resolved.isNullOrBlank()) {
@@ -1411,6 +1607,7 @@ fun GenreCard(
 fun SongRowItem(
     song: RadioTrack,
     isLiked: Boolean,
+    rank: Int? = null,
     onLikeChanged: (Boolean) -> Unit,
     onDownloadClick: (() -> Unit)? = null,
     okHttpClient: OkHttpClient? = null,
@@ -1433,6 +1630,22 @@ fun SongRowItem(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
+            if (rank != null) {
+                Text(
+                    text = rank.toString(),
+                    modifier = Modifier
+                        .width(30.dp)
+                        .padding(end = 4.dp),
+                    textAlign = TextAlign.End,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (rank in 1..3) FontWeight.Bold else FontWeight.Medium,
+                    color = if (rank in 1..3) {
+                        MaterialTheme.colorScheme.primary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                )
+            }
             Row(
                 modifier = Modifier
                     .weight(1f)
