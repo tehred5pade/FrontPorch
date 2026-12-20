@@ -68,6 +68,7 @@ data class UserSettings(
     val searchHistoryEnabled: Boolean = true,
     val showComments: Boolean = true,
     val sponsorBlockEnabled: Boolean = true,
+    val returnYouTubeDislikeEnabled: Boolean = true,
     val selectedCategoryIds: Set<String> = emptySet(),
     val customCategories: Set<String> = emptySet(), // stored as "id::label::seedQuery"
     val repeatCooldown: ShortRepeatCooldown = ShortRepeatCooldown.SEVEN_DAYS,
@@ -109,6 +110,9 @@ data class UserSettings(
     val mobileMusicQuality: MusicQuality = MusicQuality.NORMAL,
     val wifiMusicDownloadQuality: MusicQuality = MusicQuality.HIGH,
     val mobileMusicDownloadQuality: MusicQuality = MusicQuality.HIGH,
+    val gaplessPlaybackEnabled: Boolean = true,
+    val crossfadeEnabled: Boolean = true,
+    val crossfadeDurationSeconds: Int = 2,
     val lastPlayedSongIds: List<String> = emptyList(),
     // Full context for the most recent music playback so Continue Listening can resume
     // from the same playlist or genre instead of showing a fixed recommendation list.
@@ -200,6 +204,7 @@ class UserSettingsRepository(private val context: Context) {
         val BACKGROUND_PLAY = booleanPreferencesKey("background_play")
         val MINIMIZE_BEHAVIOR = stringPreferencesKey("minimize_behavior")
         val SPONSOR_BLOCK_ENABLED = booleanPreferencesKey("sponsor_block_enabled")
+        val RETURN_YOUTUBE_DISLIKE_ENABLED = booleanPreferencesKey("return_youtube_dislike_enabled")
         val SELECTED_CATEGORIES = stringSetPreferencesKey("selected_category_ids")
         val CUSTOM_CATEGORIES = stringSetPreferencesKey("custom_categories")
         val REPEAT_COOLDOWN = stringPreferencesKey("shorts_repeat_cooldown")
@@ -225,6 +230,7 @@ class UserSettingsRepository(private val context: Context) {
         val PODCAST_AUTO_REFRESH = booleanPreferencesKey("podcast_auto_refresh")
         val PODCAST_AUTO_DOWNLOAD = booleanPreferencesKey("podcast_auto_download")
         val PODCAST_TAB_ADDED = booleanPreferencesKey("podcast_tab_added")
+        val MUSIC_DOWNLOADS_TAB_ADDED = booleanPreferencesKey("music_downloads_tab_added")
         val HIDE_PLAYED_PODCAST_EPISODES = booleanPreferencesKey("hide_played_podcast_episodes")
         val PLAYED_PODCAST_EPISODES = stringSetPreferencesKey("played_podcast_episodes")
         val MANUAL_SEED_CHANNELS = stringSetPreferencesKey("manual_seed_channels")
@@ -235,6 +241,9 @@ class UserSettingsRepository(private val context: Context) {
         val MOBILE_MUSIC_QUALITY = stringPreferencesKey("mobile_music_quality")
         val WIFI_MUSIC_DOWNLOAD_QUALITY = stringPreferencesKey("wifi_music_download_quality")
         val MOBILE_MUSIC_DOWNLOAD_QUALITY = stringPreferencesKey("mobile_music_download_quality")
+        val GAPLESS_PLAYBACK_ENABLED = booleanPreferencesKey("gapless_playback_enabled")
+        val CROSSFADE_ENABLED = booleanPreferencesKey("crossfade_enabled")
+        val CROSSFADE_DURATION_SECONDS = intPreferencesKey("crossfade_duration_seconds")
         val LAST_PLAYED_SONG_IDS = stringSetPreferencesKey("last_played_song_ids")
         val LAST_PLAYED_SONG_TITLE = stringPreferencesKey("last_played_song_title")
         val LAST_PLAYED_SONG_ARTIST = stringPreferencesKey("last_played_song_artist")
@@ -273,6 +282,7 @@ class UserSettingsRepository(private val context: Context) {
             backgroundPlayEnabled = prefs[PreferencesKeys.BACKGROUND_PLAY] ?: true,
             minimizeBehavior = prefs[PreferencesKeys.MINIMIZE_BEHAVIOR]?.let { runCatching { MinimizeBehavior.valueOf(it) }.getOrNull() } ?: MinimizeBehavior.POPUP_PLAYER,
             sponsorBlockEnabled = prefs[PreferencesKeys.SPONSOR_BLOCK_ENABLED] ?: true,
+            returnYouTubeDislikeEnabled = prefs[PreferencesKeys.RETURN_YOUTUBE_DISLIKE_ENABLED] ?: true,
             selectedCategoryIds = prefs[PreferencesKeys.SELECTED_CATEGORIES] ?: emptySet(),
             customCategories = prefs[PreferencesKeys.CUSTOM_CATEGORIES] ?: emptySet(),
             repeatCooldown = cooldown,
@@ -286,9 +296,7 @@ class UserSettingsRepository(private val context: Context) {
                 ?: true,
             playerGesturesEnabled = prefs[PreferencesKeys.PLAYER_GESTURES_ENABLED] ?: false,
             speedOverlayEnabled = prefs[PreferencesKeys.SPEED_OVERLAY_ENABLED] ?: false,
-            enabledTabs = (prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS).let { set ->
-                if ("MUSIC_DOWNLOADS" !in set && "DOWNLOADS" in set) set + "MUSIC_DOWNLOADS" else set
-            },
+            enabledTabs = prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS,
             autoDeleteUnavailableDownloads = prefs[PreferencesKeys.AUTO_DELETE_UNAVAILABLE_DOWNLOADS] ?: true,
             geminiApiKey = prefs[PreferencesKeys.GEMINI_API_KEY],
             geminiApiUsageCount = prefs[PreferencesKeys.GEMINI_API_USAGE_COUNT] ?: 0,
@@ -330,6 +338,10 @@ class UserSettingsRepository(private val context: Context) {
             mobileMusicDownloadQuality = prefs[PreferencesKeys.MOBILE_MUSIC_DOWNLOAD_QUALITY]
                 ?.let { runCatching { MusicQuality.valueOf(it) }.getOrNull() }
                 ?: MusicQuality.HIGH,
+            gaplessPlaybackEnabled = prefs[PreferencesKeys.GAPLESS_PLAYBACK_ENABLED] ?: true,
+            crossfadeEnabled = prefs[PreferencesKeys.CROSSFADE_ENABLED] ?: true,
+            crossfadeDurationSeconds = (prefs[PreferencesKeys.CROSSFADE_DURATION_SECONDS] ?: 2)
+                .coerceIn(0, 30),
             lastPlayedSongIds = prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.toList() ?: emptyList(),
             lastPlayedSongTitle = prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE],
             lastPlayedSongArtist = prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST],
@@ -497,6 +509,25 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Adds the Music Downloads tab once for installs that saved tabs before it
+     * existed (only when Downloads itself is enabled, matching the original
+     * intent). Flag-guarded like the Music/Podcasts migrations above — the
+     * previous read-side fixup in the settings flow re-added the tab on every
+     * emission, making it impossible to hide from Settings.
+     */
+    suspend fun addMusicDownloadsTabIfMissing() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            if (prefs[PreferencesKeys.MUSIC_DOWNLOADS_TAB_ADDED] != true) {
+                val current = prefs[PreferencesKeys.ENABLED_TABS] ?: DEFAULT_ENABLED_TABS
+                if ("DOWNLOADS" in current) {
+                    prefs[PreferencesKeys.ENABLED_TABS] = current + "MUSIC_DOWNLOADS"
+                }
+                prefs[PreferencesKeys.MUSIC_DOWNLOADS_TAB_ADDED] = true
+            }
+        }
+    }
+
     /** Adds the new Podcasts tab once for installs that saved tabs before it existed. */
     suspend fun addPodcastTabIfMissing() {
         UserSettingsDataStore.getInstance(context).edit { prefs ->
@@ -584,6 +615,20 @@ class UserSettingsRepository(private val context: Context) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.MOBILE_MUSIC_DOWNLOAD_QUALITY] = quality.name }
     }
 
+    suspend fun updateGaplessPlaybackEnabled(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.GAPLESS_PLAYBACK_ENABLED] = enabled }
+    }
+
+    suspend fun updateCrossfadeEnabled(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.CROSSFADE_ENABLED] = enabled }
+    }
+
+    suspend fun updateCrossfadeDurationSeconds(seconds: Int) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.CROSSFADE_DURATION_SECONDS] = seconds.coerceIn(0, 30)
+        }
+    }
+
     /**
      * Turns 2K/4K off for both streaming and downloads. Stored caps above 1080p are clamped so
      * an older preference cannot keep selecting high-res content after the toggle is disabled.
@@ -639,6 +684,12 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updateSponsorBlock(enabled: Boolean) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.SPONSOR_BLOCK_ENABLED] = enabled }
+    }
+
+    suspend fun updateReturnYouTubeDislikeEnabled(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit {
+            it[PreferencesKeys.RETURN_YOUTUBE_DISLIKE_ENABLED] = enabled
+        }
     }
 
     suspend fun updateSelectedCategories(categoryIds: Set<String>) {

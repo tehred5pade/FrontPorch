@@ -97,18 +97,14 @@ class BackgroundPlaybackService : Service() {
         val title: String,
         val channelName: String,
         val isPlaying: Boolean,
+        val positionSec: Long,
+        val durationSec: Long,
         val hasPrevious: Boolean,
         val hasNext: Boolean,
         val artwork: Bitmap?,
         val kind: PlaybackSessionHolder.PlaybackKind,
         val isLiked: Boolean,
         val isDisliked: Boolean,
-        // Quantized to whole seconds so the progress bar reposts the notification
-        // at most once per second instead of on every 200ms progress tick.
-        val positionSec: Int,
-        val durationSec: Int,
-        // Included so changing the highlight color in Settings repaints the bar
-        // immediately, even while paused (positionSec alone wouldn't change).
         val highlight: AppHighlightColor
     )
 
@@ -117,10 +113,9 @@ class BackgroundPlaybackService : Service() {
     private fun snapshotOf(meta: PlaybackSessionHolder.NowPlayingMeta, artwork: Bitmap?) =
         PostedSnapshot(
             meta.videoId, meta.title, meta.channelName, meta.isPlaying,
+            meta.positionMs / 1_000L, meta.durationMs / 1_000L,
             meta.hasPrevious, meta.hasNext, artwork,
             meta.kind, meta.isLiked, meta.isDisliked,
-            (meta.positionMs / 1_000L).toInt(),
-            (meta.durationMs / 1_000L).toInt(),
             themePrefs.getHighlightColor()
         )
 
@@ -597,13 +592,22 @@ class BackgroundPlaybackService : Service() {
         val iconTint = if (night) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
         val (likedColor, dislikedColor, unselectedColor) = feedbackColors()
 
-        views.setTextViewText(
-            R.id.expanded_title,
-            meta.title.ifBlank { "Playing video" }
-        )
-        views.setTextViewText(R.id.expanded_subtitle, meta.channelName)
-        views.setTextColor(R.id.expanded_title, titleColor)
-        views.setTextColor(R.id.expanded_subtitle, subtitleColor)
+        if (isExpanded) {
+            runCatching { views.setViewVisibility(R.id.text_container, View.VISIBLE) }
+            views.setViewVisibility(R.id.expanded_title, View.VISIBLE)
+            views.setViewVisibility(R.id.expanded_subtitle, View.VISIBLE)
+            views.setTextViewText(
+                R.id.expanded_title,
+                meta.title.ifBlank { "Playing video" }
+            )
+            views.setTextViewText(R.id.expanded_subtitle, meta.channelName)
+            views.setTextColor(R.id.expanded_title, titleColor)
+            views.setTextColor(R.id.expanded_subtitle, subtitleColor)
+        } else {
+            runCatching { views.setViewVisibility(R.id.text_container, View.GONE) }
+            views.setViewVisibility(R.id.expanded_title, View.GONE)
+            views.setViewVisibility(R.id.expanded_subtitle, View.GONE)
+        }
 
         // Playback progress row (present in expanded view only).
         runCatching {
@@ -629,8 +633,8 @@ class BackgroundPlaybackService : Service() {
         val isMusic = meta.kind == PlaybackSessionHolder.PlaybackKind.MUSIC
         views.setViewVisibility(R.id.btn_dislike, if (isMusic) View.VISIBLE else View.GONE)
         views.setViewVisibility(R.id.btn_like, if (isMusic) View.VISIBLE else View.GONE)
-        views.setViewVisibility(R.id.btn_prev, if (meta.hasPrevious) View.VISIBLE else View.GONE)
-        views.setViewVisibility(R.id.btn_next, if (meta.hasNext) View.VISIBLE else View.GONE)
+        views.setViewVisibility(R.id.btn_prev, if (meta.hasPrevious) View.VISIBLE else View.INVISIBLE)
+        views.setViewVisibility(R.id.btn_next, if (meta.hasNext) View.VISIBLE else View.INVISIBLE)
 
         views.setImageViewResource(
             R.id.btn_playpause,
@@ -657,6 +661,22 @@ class BackgroundPlaybackService : Service() {
         val dislikedTint = if (meta.isDisliked) dislikedColor else unselectedColor
         views.setImageViewBitmap(R.id.btn_like, createTintedBitmap(R.drawable.ic_media_like, likedTint))
         views.setImageViewBitmap(R.id.btn_dislike, createTintedBitmap(R.drawable.ic_media_dislike, dislikedTint))
+
+        val openAppIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                    Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra("resume_video_id", meta.videoId)
+            },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        views.setOnClickPendingIntent(R.id.media_root, openAppIntent)
+        views.setOnClickPendingIntent(R.id.expanded_title, openAppIntent)
+        views.setOnClickPendingIntent(R.id.expanded_subtitle, openAppIntent)
 
         views.setOnClickPendingIntent(R.id.btn_dislike, servicePendingIntent(ACTION_DISLIKE, 8))
         views.setOnClickPendingIntent(R.id.btn_prev, servicePendingIntent(ACTION_PREV, 1))

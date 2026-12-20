@@ -2,17 +2,30 @@ package io.tehred5pade.frontporch
 
 import android.Manifest
 import android.app.Activity
+import android.app.PendingIntent
+import android.app.PictureInPictureParams
+import android.app.RemoteAction
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.util.Rational
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
+import androidx.compose.material3.Surface
 import androidx.compose.ui.platform.LocalContext
+import io.tehred5pade.frontporch.data.sync.ListenTogetherManager
+import io.tehred5pade.frontporch.data.sync.RoomRole
+import io.tehred5pade.frontporch.ui.sync.ListenTogetherDialog
+import io.tehred5pade.frontporch.data.search.iTunesGenreRepository
 import io.tehred5pade.frontporch.data.importexport.FrontPorchBackupManager
 import io.tehred5pade.frontporch.auto.CarVideoBridge
 import io.tehred5pade.frontporch.auto.CarVideoInfo
@@ -51,6 +64,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.tappableElement
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -96,6 +110,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.CoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -183,7 +198,10 @@ import io.tehred5pade.frontporch.ui.player.DraggableVideoPlayerOverlay
 import io.tehred5pade.frontporch.ui.player.FloatingVideoWindow
 import io.tehred5pade.frontporch.ui.player.KeepScreenOnEffect
 import io.tehred5pade.frontporch.ui.player.PodcastPlayerOverlay
+import io.tehred5pade.frontporch.ui.player.buildMusicastExoPlayer
 import io.tehred5pade.frontporch.ui.player.fetchFastYtmAudioUrl
+import io.tehred5pade.frontporch.ui.player.preloadLoadControl
+import io.tehred5pade.frontporch.ui.player.sharedMusicHttpClient
 import io.tehred5pade.frontporch.ui.player.SpeedLimitOverlay
 import io.tehred5pade.frontporch.ui.player.selectMusicQualityCandidate
 import io.tehred5pade.frontporch.ui.player.VideoDetailsAndCommentsSection
@@ -192,6 +210,11 @@ import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionBar
 import io.tehred5pade.frontporch.ui.podcasts.PodcastEpisodeSelectionState
 import io.tehred5pade.frontporch.ui.podcasts.PodcastScreen
 import io.tehred5pade.frontporch.ui.music.MusicScreen
+import io.tehred5pade.frontporch.ui.music.MusicSearchBarState
+import io.tehred5pade.frontporch.ui.music.rememberMusicThemePalette
+import io.tehred5pade.frontporch.ui.search.FrostedTopSearchBar
+import io.tehred5pade.frontporch.ui.search.SearchFilterBarState
+import io.tehred5pade.frontporch.ui.search.SearchFilterPill
 import io.tehred5pade.frontporch.ui.search.SearchScreen
 import io.tehred5pade.frontporch.ui.settings.SettingsScreen
 import io.tehred5pade.frontporch.ui.shorts.AudioShortsGridScreen
@@ -249,6 +272,121 @@ enum class AppTab(val label: String, val icon: ImageVector) {
 class MainActivity : ComponentActivity() {
     private lateinit var settingsRepository: UserSettingsRepository
     private val pendingYouTubeLink = mutableStateOf<YouTubeLink?>(null)
+    private val isInPipModeState = mutableStateOf(false)
+
+    companion object {
+        const val ACTION_PIP_CONTROL = "io.tehred5pade.frontporch.PIP_CONTROL"
+        const val EXTRA_PIP_ACTION = "extra_pip_action"
+        const val PIP_ACTION_PLAY_PAUSE = "play_pause"
+        const val PIP_ACTION_NEXT = "next"
+        const val PIP_ACTION_PREVIOUS = "previous"
+    }
+
+    private val pipReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == ACTION_PIP_CONTROL) {
+                when (intent.getStringExtra(EXTRA_PIP_ACTION)) {
+                    PIP_ACTION_PLAY_PAUSE -> PlaybackSessionHolder.togglePlayPause()
+                    PIP_ACTION_NEXT -> PlaybackSessionHolder.onSkipNext?.invoke()
+                    PIP_ACTION_PREVIOUS -> PlaybackSessionHolder.onSkipPrevious?.invoke()
+                }
+            }
+        }
+    }
+
+    fun updatePipParams(isPlaying: Boolean = true) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .setActions(buildPipActions(isPlaying))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(true)
+            }
+            runCatching { setPictureInPictureParams(builder.build()) }
+        }
+    }
+
+    private fun buildPipActions(isPlaying: Boolean): List<RemoteAction> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return emptyList()
+        val actions = mutableListOf<RemoteAction>()
+
+        val prevIntent = PendingIntent.getBroadcast(
+            this, 1,
+            Intent(ACTION_PIP_CONTROL).putExtra(EXTRA_PIP_ACTION, PIP_ACTION_PREVIOUS),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        actions.add(
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_previous),
+                "Previous", "Previous", prevIntent
+            )
+        )
+
+        val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
+        val playPauseTitle = if (isPlaying) "Pause" else "Play"
+        val playPauseIntent = PendingIntent.getBroadcast(
+            this, 2,
+            Intent(ACTION_PIP_CONTROL).putExtra(EXTRA_PIP_ACTION, PIP_ACTION_PLAY_PAUSE),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        actions.add(
+            RemoteAction(
+                Icon.createWithResource(this, playPauseIcon),
+                playPauseTitle, playPauseTitle, playPauseIntent
+            )
+        )
+
+        val nextIntent = PendingIntent.getBroadcast(
+            this, 3,
+            Intent(ACTION_PIP_CONTROL).putExtra(EXTRA_PIP_ACTION, PIP_ACTION_NEXT),
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        actions.add(
+            RemoteAction(
+                Icon.createWithResource(this, android.R.drawable.ic_media_next),
+                "Next", "Next", nextIntent
+            )
+        )
+
+        return actions
+    }
+
+    fun enterPipMode() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .setActions(buildPipActions(true))
+                .build()
+            runCatching { enterPictureInPictureMode(params) }
+        }
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            Build.VERSION.SDK_INT < Build.VERSION_CODES.S &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            val nowPlaying = PlaybackSessionHolder.nowPlaying.value
+            if (nowPlaying != null && nowPlaying.isPlaying && nowPlaying.kind == PlaybackSessionHolder.PlaybackKind.VIDEO) {
+                enterPipMode()
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        isInPipModeState.value = isInPictureInPictureMode
+    }
+
+    override fun onDestroy() {
+        super.onDestroy()
+        runCatching { unregisterReceiver(pipReceiver) }
+    }
 
     override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
         if (
@@ -321,6 +459,14 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            ContextCompat.registerReceiver(
+                this,
+                pipReceiver,
+                IntentFilter(ACTION_PIP_CONTROL),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+        }
         pendingYouTubeLink.value = consumeYouTubeLink(intent)
         SponsorBlockPreferences.init(applicationContext)
         val app = applicationContext as FrontPorchApp
@@ -367,6 +513,9 @@ class MainActivity : ComponentActivity() {
                     )
                 }
             }
+            LaunchedEffect(userSettings.musicGenres) {
+                iTunesGenreRepository.preloadGenres(app.okHttpClient, userSettings.musicGenres)
+            }
             val subscriptions by subscriptionDao.observeAll().collectAsState(initial = emptyList())
             val podcastSubscriptions by podcastDao.observeSubscriptions().collectAsState(initial = emptyList())
             val podcastEpisodes by podcastDao.observeEpisodes().collectAsState(initial = emptyList())
@@ -374,6 +523,7 @@ class MainActivity : ComponentActivity() {
             val navBackStackEntry by navController.currentBackStackEntryAsState()
             val currentRoute = navBackStackEntry?.destination?.route ?: "tabs"
             val scope = rememberCoroutineScope()
+            val appScope = remember { CoroutineScope(kotlinx.coroutines.SupervisorJob() + Dispatchers.Main) }
 
             // Compose stops scheduling frames once the activity is stopped. The player listener
             // still runs, so background auto-advance needs to know whether it can rely on a
@@ -417,6 +567,19 @@ class MainActivity : ComponentActivity() {
             var sessionDislikedSongKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
             var playbackMode by remember { mutableStateOf(PlaybackMode.NORMAL) }
             val queueController = remember { PlaybackQueueController() }
+
+            val listenTogetherManager = remember {
+                ListenTogetherManager(applicationContext, app.apiHttpClient, queueController)
+            }
+            var showListenTogetherDialog by remember { mutableStateOf(false) }
+            val roomState by listenTogetherManager.roomState.collectAsState()
+
+            if (showListenTogetherDialog) {
+                ListenTogetherDialog(
+                    manager = listenTogetherManager,
+                    onDismiss = { showListenTogetherDialog = false }
+                )
+            }
             var isPlayerMinimized by rememberSaveable { mutableStateOf(false) }
             // Bumped when an episode is tapped so re-tapping the docked episode re-expands it.
             var podcastExpandTick by remember { mutableIntStateOf(0) }
@@ -491,27 +654,30 @@ class MainActivity : ComponentActivity() {
 
 
 
-            // Auto-restore backup from Download/frontporch_full_backup.json if database is currently empty
+            // Auto-restore backup from Download/frontporch_full_backup.zip or frontporch_full_backup.json if database is currently empty
             LaunchedEffect(subscriptions.size) {
                 if (subscriptions.isEmpty()) {
                     val downloadsDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                    val backupFile = File(downloadsDir, "frontporch_full_backup.json")
+                    val jsonFile = File(downloadsDir, "frontporch_full_backup.json")
+                    val zipFile = File(downloadsDir, "frontporch_full_backup.zip")
+                    val backupFile = if (zipFile.exists() && zipFile.canRead()) zipFile else jsonFile
                     if (backupFile.exists() && backupFile.canRead()) {
                         scope.launch(Dispatchers.IO) {
                             runCatching {
-                                val json = backupFile.readText()
-                                FrontPorchBackupManager.importBackup(
-                                    applicationContext,
-                                    database,
-                                    subscriptionDao,
-                                    playlistStore,
-                                    json
-                                ).getOrThrow()
+                                backupFile.inputStream().use { stream ->
+                                    FrontPorchBackupManager.importBackupFromStream(
+                                        applicationContext,
+                                        database,
+                                        subscriptionDao,
+                                        playlistStore,
+                                        stream
+                                    ).getOrThrow()
+                                }
                             }.onSuccess { summary ->
                                 withContext(Dispatchers.Main) {
                                     Toast.makeText(
                                         applicationContext,
-                                        "Restored ${summary.channelsImported} channels & settings from backup",
+                                        "Restored ${summary.channelsImported} channels, ${summary.playlistsImported} playlists & settings from backup",
                                         Toast.LENGTH_LONG
                                     ).show()
                                 }
@@ -607,6 +773,7 @@ class MainActivity : ComponentActivity() {
                 }
             }
             var searchQuery by rememberSaveable { mutableStateOf("") }
+            var musicSearchQuery by rememberSaveable { mutableStateOf("") }
             // Shorts opened from Search carry a unique token so selecting the same Short
             // twice still counts as a fresh request.
             var requestedShort by remember { mutableStateOf<ShortLaunchRequest?>(null) }
@@ -874,12 +1041,44 @@ class MainActivity : ComponentActivity() {
                 // sees the new videoId. Advance by swapping the live player's media directly and
                 // refresh the notification metadata; the UI catches up when it comes back.
                 val livePlayer = PlaybackSessionHolder.activeExoPlayer
-                if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
+                val standbyPlayer = PlaybackSessionHolder.standbyExoPlayer
+                val standbyMatches = standbyPlayer != null &&
+                    PlaybackSessionHolder.standbyVideoId == videoId &&
+                    standbyPlayer.playbackState != androidx.media3.common.Player.STATE_IDLE &&
+                    standbyPlayer.mediaItemCount > 0
+                if (!PlaybackSessionHolder.isAppForeground && standbyMatches && standbyPlayer != null) {
+                    runCatching {
+                        standbyPlayer.volume = 1f
+                        PlaybackSessionHolder.clearStandbyPlayer(standbyPlayer)
+                        PlaybackSessionHolder.attachOfflinePlayer(
+                            context = applicationContext,
+                            exoPlayer = standbyPlayer,
+                            videoId = videoId,
+                            title = title,
+                            channelName = artist,
+                            kind = PlaybackSessionHolder.PlaybackKind.MUSIC,
+                            isLiked = SongFeedback.isLiked(
+                                userSettings.likedSongIds,
+                                title,
+                                artist,
+                                videoId
+                            ),
+                            hasPrevious = musicQueueState.index > 0,
+                            hasNext = (musicQueueState.index + 1) in musicQueueState.queue.indices ||
+                                musicQueueState.pending.isNotEmpty() ||
+                                musicQueueState.isAiRadio
+                        )
+                        if (!standbyPlayer.isPlaying) {
+                            standbyPlayer.play()
+                        }
+                        if (livePlayer != null && livePlayer !== standbyPlayer) {
+                            runCatching { livePlayer.stop() }
+                            runCatching { livePlayer.release() }
+                        }
+                    }
+                } else if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
                     scope.launch(Dispatchers.IO) {
                         val quality = applicationContext.currentMusicQuality(userSettings)
-                        // NewPipe-minted URLs first: the fast path's ANDROID_VR
-                        // URLs only survive a single ranged request (later
-                        // windows HTTP 403), while NewPipe ones stream fully.
                         val url = cachedMediaUrl
                             ?: resolveYtmAudioStream(videoId, "auto", quality)
                             ?: fetchFastYtmAudioUrl(
@@ -891,14 +1090,7 @@ class MainActivity : ComponentActivity() {
                         if (!url.isNullOrBlank()) {
                             withContext(Dispatchers.Main) {
                                 val stillCurrent = activeVideo?.videoId == videoId
-                                val alreadyLoaded =
-                                    livePlayer.currentMediaItem?.mediaId == videoId &&
-                                        livePlayer.playbackState != androidx.media3.common.Player.STATE_IDLE
-                                if (
-                                    stillCurrent &&
-                                    !alreadyLoaded &&
-                                    PlaybackSessionHolder.activeExoPlayer === livePlayer
-                                ) {
+                                if (stillCurrent && PlaybackSessionHolder.activeExoPlayer === livePlayer) {
                                     runCatching {
                                         livePlayer.setMediaItem(
                                             MediaItem.Builder()
@@ -919,18 +1111,15 @@ class MainActivity : ComponentActivity() {
                                                 artist,
                                                 videoId
                                             ),
-                                            isDisliked = SongFeedback.isDisliked(
-                                                effectiveDislikedSongKeys(),
-                                                title,
-                                                artist,
-                                                videoId
-                                            )
+                                            hasPrevious = musicQueueState.index > 0,
+                                            hasNext = (musicQueueState.index + 1) in musicQueueState.queue.indices ||
+                                                musicQueueState.pending.isNotEmpty() ||
+                                                musicQueueState.isAiRadio
                                         )
                                     }
                                 }
                             }
                         } else {
-                            // If stream resolution failed in background, auto-skip to next playable track
                             withContext(Dispatchers.Main) {
                                 if (activeVideo?.videoId == videoId) {
                                     skipMusicTrackRef(1)
@@ -1147,19 +1336,19 @@ class MainActivity : ComponentActivity() {
                     else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: -1
                 }
                 val next = musicQueueState.queue.getOrNull(currentIndex + 1) ?: return
-                if (!next.mediaUrl.isNullOrBlank() || next.videoId.isBlank()) return
+                if (next.videoId.isBlank()) return
                 val videoId = next.videoId
-                scope.launch(Dispatchers.IO) {
+                appScope.launch(Dispatchers.IO) {
                     val quality = applicationContext.currentMusicQuality(userSettings)
-                    // NewPipe first (see openMusicSong): prefetched VR URLs
-                    // die after their first range window during playback.
-                    val newPipeUrl = resolveYtmAudioStream(videoId, "auto", quality)
-                    val url = newPipeUrl
+                    val knownUrl = next.mediaUrl.takeIf { !it.isNullOrBlank() }
+                    val url = knownUrl
+                        ?: resolveYtmAudioStream(videoId, "auto", quality)
                         ?: fetchFastYtmAudioUrl(
                             app.apiHttpClient,
                             videoId,
                             "auto",
-                            quality
+                            quality,
+                            applicationContext
                         )?.url
                     if (!url.isNullOrBlank()) {
                         withContext(Dispatchers.Main) {
@@ -1168,6 +1357,40 @@ class MainActivity : ComponentActivity() {
                             }
                             if (activeVideo?.videoId == videoId && activeVideo?.mediaUrl.isNullOrBlank()) {
                                 activeVideo = activeVideo?.copy(mediaUrl = url)
+                            }
+
+                            if (PlaybackSessionHolder.standbyVideoId != videoId) {
+                                runCatching {
+                                    PlaybackSessionHolder.standbyExoPlayer?.release()
+                                    val standby = buildMusicastExoPlayer(
+                                        context = applicationContext,
+                                        okHttpClient = app.apiHttpClient ?: sharedMusicHttpClient,
+                                        loadControl = preloadLoadControl,
+                                        handleAudioFocus = true
+                                    )
+                                    standby.addListener(object : androidx.media3.common.Player.Listener {
+                                        override fun onPlaybackStateChanged(playbackState: Int) {
+                                            if (playbackState == androidx.media3.common.Player.STATE_ENDED) {
+                                                standby.pause()
+                                                standby.playWhenReady = false
+                                                val currentVideoId = activeVideo?.videoId
+                                                val idx = when {
+                                                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                                                    else -> musicQueueState.queue.indexOfFirst { it.videoId == currentVideoId }
+                                                }
+                                                val hasNext = (idx + 1 in musicQueueState.queue.indices) ||
+                                                    musicQueueState.pending.isNotEmpty() ||
+                                                    musicQueueState.isAiRadio
+                                                if (hasNext) skipMusicTrackRef(1)
+                                            }
+                                        }
+                                    })
+                                    standby.setMediaItem(
+                                        MediaItem.Builder().setMediaId(videoId).setUri(Uri.parse(url)).build()
+                                    )
+                                    standby.prepare()
+                                    PlaybackSessionHolder.setStandbyPlayer(standby, videoId)
+                                }
                             }
                         }
                     }
@@ -1186,7 +1409,7 @@ class MainActivity : ComponentActivity() {
                 // Refill Gemini suggestions in background when pending is getting low for AI radio.
                 if (musicQueueState.isAiRadio && !musicQueueState.resolvingNext && musicQueueState.pending.size <= 3) {
                     musicQueueState.resolvingNext = true
-                    scope.launch(Dispatchers.IO) {
+                    appScope.launch(Dispatchers.IO) {
                         try {
                             refillAiRadioQueue(targetCount = 20)
                         } finally {
@@ -1212,7 +1435,7 @@ class MainActivity : ComponentActivity() {
                 // Resolve exactly one pending track into the queue so Next is instant.
                 if (musicQueueState.resolvingTrack || musicQueueState.pending.isEmpty()) return
                 musicQueueState.resolvingTrack = true
-                scope.launch(Dispatchers.IO) {
+                appScope.launch(Dispatchers.IO) {
                     try {
                         resolveNextPendingTrack()
                     } finally {
@@ -1326,7 +1549,7 @@ class MainActivity : ComponentActivity() {
                         return
                     }
                     musicQueueState.resolvingTrack = true
-                    scope.launch(Dispatchers.IO) {
+                    appScope.launch(Dispatchers.IO) {
                         val meta = try {
                             resolveNextPendingTrack()
                         } finally {
@@ -1379,7 +1602,7 @@ class MainActivity : ComponentActivity() {
                 }
                 musicQueueState.pendingSkipDelta = delta
                 musicQueueState.resolvingNext = true
-                scope.launch(Dispatchers.IO) {
+                appScope.launch(Dispatchers.IO) {
                     val added = try {
                         refillAiRadioQueue(targetCount = 20)
                     } finally {
@@ -1411,74 +1634,6 @@ class MainActivity : ComponentActivity() {
                 }
             }
             skipMusicTrackRef = { delta -> skipMusicTrack(delta) }
-
-            /**
-             * Immediately removes a newly disliked song from the resolved queue and pending AI
-             * suggestions. If that song is on screen, the next ready track starts right away
-             * instead of waiting for the settings flow to emit.
-             */
-            fun removeDislikedTrackFromQueues(title: String, artist: String, videoId: String) {
-                val dislikedNow = effectiveDislikedSongKeys()
-                fun isBadMeta(meta: ActiveVideoMeta): Boolean =
-                    SongFeedback.isDisliked(dislikedNow, meta.title, meta.channelName, meta.videoId)
-                fun isBadTrack(track: RadioTrack): Boolean =
-                    SongFeedback.isDisliked(dislikedNow, track.title, track.artist, track.videoId)
-
-                val activeWasDisliked = activeVideo?.let { isBadMeta(it) } == true
-                val originalQueue = musicQueueState.queue
-                val removedIndex = originalQueue.indexOfFirst { it.videoId == videoId }
-                val filteredQueue = originalQueue.filterNot(::isBadMeta)
-                // Position after the removed current item in the filtered queue.
-                val nextIndex = when {
-                    removedIndex >= 0 -> originalQueue.take(removedIndex + 1).count { !isBadMeta(it) }
-                    filteredQueue.isEmpty() -> 0
-                    else -> musicQueueState.index.coerceIn(0, filteredQueue.lastIndex)
-                }
-                musicQueueState.pending = musicQueueState.pending.filterNot(::isBadTrack)
-                musicQueueState.queue = filteredQueue
-
-                if (!activeWasDisliked) return
-
-                if (filteredQueue.isEmpty()) {
-                    musicQueueState.index = -1
-                    if (musicQueueState.isAiRadio) {
-                        // Skips/refills will resolve a fresh suggestion that is not disliked.
-                        skipMusicTrack(1)
-                    } else {
-                        stopPlayback()
-                    }
-                    return
-                }
-
-                if (nextIndex !in filteredQueue.indices) {
-                    if (musicQueueState.isAiRadio) {
-                        skipMusicTrack(1)
-                    } else {
-                        stopPlayback()
-                    }
-                    return
-                }
-                val next = filteredQueue[nextIndex]
-                musicQueueState.index = nextIndex
-                openMusicSong(next.videoId, next.title, next.channelName, next.artworkUrl)
-                if (musicQueueState.isAiRadio) maybePrefetchAiRadio()
-            }
-
-            // Catches dislikes set from anywhere (Music rows, Settings) for the song that is
-            // currently playing, so it is removed and skipped even though the player's own
-            // dislike button was not the trigger.
-            LaunchedEffect(userSettings.dislikedSongIds, activeVideo?.videoId) {
-                val current = activeVideo ?: return@LaunchedEffect
-                if (SongFeedback.isDisliked(
-                        effectiveDislikedSongKeys(),
-                        current.title,
-                        current.channelName,
-                        current.videoId
-                    )
-                ) {
-                    removeDislikedTrackFromQueues(current.title, current.channelName, current.videoId)
-                }
-            }
 
             fun playDownloadedMusicQueue(tracks: List<DownloadedVideoEntity>, startIndex: Int = 0) {
                 if (tracks.isEmpty()) return
@@ -1722,13 +1877,144 @@ class MainActivity : ComponentActivity() {
 
             fun switchQueueVideo(item: QueueVideoItem) {
                 activeVideo = ActiveVideoMeta(
-                    item.videoId,
-                    item.title,
-                    item.channelName,
+                    videoId = item.videoId,
+                    title = item.title,
+                    channelName = item.channelName,
                     localVideoPath = item.localVideoPath
                 )
                 isPlayerMinimized = false
                 playerCollapseProgress = 0f
+
+                val livePlayer = PlaybackSessionHolder.activeExoPlayer
+                if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
+                    appScope.launch(Dispatchers.IO) {
+                        val audioLang = userSettings.preferredAudioLanguage
+                        val quality = applicationContext.currentMusicQuality(userSettings)
+                        val localPath = item.localVideoPath
+                        val streamUrl = if (!localPath.isNullOrBlank() && isDownloadedMediaAvailable(localPath)) {
+                            localPath
+                        } else {
+                            resolveYtmAudioStream(item.videoId, audioLang, quality)
+                                ?: fetchFastYtmAudioUrl(
+                                    app.apiHttpClient,
+                                    item.videoId,
+                                    audioLang,
+                                    quality,
+                                    applicationContext
+                                )?.url
+                        }
+                        if (!streamUrl.isNullOrBlank()) {
+                            withContext(Dispatchers.Main) {
+                                if (activeVideo?.videoId == item.videoId && PlaybackSessionHolder.activeExoPlayer === livePlayer) {
+                                    runCatching {
+                                        val uri = if (streamUrl.startsWith("http://") || streamUrl.startsWith("https://")) {
+                                            Uri.parse(streamUrl)
+                                        } else {
+                                            io.tehred5pade.frontporch.util.resolveDownloadedMediaUri(streamUrl)
+                                        }
+                                        livePlayer.setMediaItem(
+                                            MediaItem.Builder()
+                                                .setMediaId(item.videoId)
+                                                .setUri(uri)
+                                                .build()
+                                        )
+                                        livePlayer.prepare()
+                                        livePlayer.play()
+                                        PlaybackSessionHolder.updateNowPlaying(
+                                            videoId = item.videoId,
+                                            title = item.title,
+                                            channelName = item.channelName,
+                                            kind = PlaybackSessionHolder.PlaybackKind.VIDEO,
+                                            hasPrevious = queueController.hasPrevious,
+                                            hasNext = queueController.hasNext
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                if (activeVideo?.videoId == item.videoId && queueController.hasNext) {
+                                    queueController.playNext()?.let { switchQueueVideo(it) }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            fun playPodcastEpisodeFromQueue(item: QueueVideoItem) {
+                val dbEp = podcastEpisodes.firstOrNull { it.episodeId == item.videoId }
+                val rawMediaUrl = dbEp?.mediaUrl?.ifBlank {
+                    if (item.videoId.contains("::http")) item.videoId.substringAfter("::") else ""
+                } ?: ""
+                val resolvedMediaUrl = ApplePodcastRepository.cleanMediaUrl(rawMediaUrl)
+                val localPath = item.localVideoPath ?: dbEp?.localVideoPath
+
+                activeVideo = ActiveVideoMeta(
+                    videoId = item.videoId,
+                    title = item.title,
+                    channelName = item.channelName,
+                    localVideoPath = localPath,
+                    isPodcast = true,
+                    isMusicTrack = false,
+                    artworkUrl = dbEp?.artworkUrl,
+                    mediaUrl = resolvedMediaUrl,
+                    description = dbEp?.description
+                )
+                isPlayerMinimized = false
+                playerCollapseProgress = 0f
+                podcastExpandTick++
+
+                val livePlayer = PlaybackSessionHolder.activeExoPlayer
+                if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
+                    appScope.launch(Dispatchers.IO) {
+                        val audioUrl = if (!localPath.isNullOrBlank() && isDownloadedMediaAvailable(localPath)) {
+                            localPath
+                        } else if (resolvedMediaUrl.isNotBlank()) {
+                            resolvedMediaUrl
+                        } else {
+                            val ep = database.podcastDao().getEpisodeById(item.videoId)
+                            ep?.localVideoPath?.takeIf { isDownloadedMediaAvailable(it) }
+                                ?: ApplePodcastRepository.cleanMediaUrl(ep?.mediaUrl.orEmpty())
+                        }
+
+                        if (audioUrl.isNotBlank()) {
+                            withContext(Dispatchers.Main) {
+                                if (activeVideo?.videoId == item.videoId && PlaybackSessionHolder.activeExoPlayer === livePlayer) {
+                                    runCatching {
+                                        val uri = if (audioUrl.startsWith("http://") || audioUrl.startsWith("https://")) {
+                                            Uri.parse(audioUrl)
+                                        } else {
+                                            io.tehred5pade.frontporch.util.resolveDownloadedMediaUri(audioUrl)
+                                        }
+                                        livePlayer.setMediaItem(
+                                            MediaItem.Builder()
+                                                .setMediaId(item.videoId)
+                                                .setUri(uri)
+                                                .build()
+                                        )
+                                        livePlayer.prepare()
+                                        livePlayer.play()
+                                        PlaybackSessionHolder.updateNowPlaying(
+                                            videoId = item.videoId,
+                                            title = item.title,
+                                            channelName = item.channelName,
+                                            kind = PlaybackSessionHolder.PlaybackKind.PODCAST,
+                                            hasPrevious = queueController.hasPrevious,
+                                            hasNext = queueController.hasNext
+                                        )
+                                    }
+                                }
+                            }
+                        } else {
+                            withContext(Dispatchers.Main) {
+                                if (activeVideo?.videoId == item.videoId && queueController.hasNext) {
+                                    queueController.playNext()?.let { playPodcastEpisodeFromQueue(it) }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             fun openPlaylistEntry(entry: PlaylistEntry, contextEntries: List<PlaylistEntry> = listOf(entry)) {
@@ -1777,20 +2063,24 @@ class MainActivity : ComponentActivity() {
             DisposableEffect(queueController) {
                 fun musicTrackActive(): Boolean {
                     val current = activeVideo ?: return false
-                    return musicQueueState.queue.any { it.videoId == current.videoId }
+                    return current.isMusicTrack || musicQueueState.queue.any { it.videoId == current.videoId }
+                }
+                fun podcastActive(): Boolean {
+                    val current = activeVideo ?: return false
+                    return current.isPodcast && !current.isMusicTrack
                 }
                 val skipPrevious: () -> Unit = {
-                    if (musicTrackActive()) {
-                        skipMusicTrackRef(-1)
-                    } else {
-                        queueController.playPrevious()?.let { switchQueueVideo(it) }
+                    when {
+                        musicTrackActive() -> skipMusicTrackRef(-1)
+                        podcastActive() -> queueController.playPrevious()?.let { playPodcastEpisodeFromQueue(it) }
+                        else -> queueController.playPrevious()?.let { switchQueueVideo(it) }
                     }
                 }
                 val skipNext: () -> Unit = {
-                    if (musicTrackActive()) {
-                        skipMusicTrackRef(1)
-                    } else {
-                        queueController.playNext()?.let { switchQueueVideo(it) }
+                    when {
+                        musicTrackActive() -> skipMusicTrackRef(1)
+                        podcastActive() -> queueController.playNext()?.let { playPodcastEpisodeFromQueue(it) }
+                        else -> queueController.playNext()?.let { switchQueueVideo(it) }
                     }
                 }
                 PlaybackSessionHolder.onSkipPrevious = skipPrevious
@@ -1808,53 +2098,19 @@ class MainActivity : ComponentActivity() {
                     )
                 }
                 fun likeCurrentVideo(current: ActiveVideoMeta) {
-                    val songKeys = SongFeedback.storageKeys(current.title, current.channelName, current.videoId)
                     val liked = SongFeedback.isLiked(
                         userSettings.likedSongIds,
                         current.title,
                         current.channelName,
                         current.videoId
                     )
-                    if (liked) {
-                        // Toggle off: clear the like.
-                        scope.launch {
-                            settingsRepository.setSongLiked(current.title, current.channelName, current.videoId, false)
-                        }
-                    } else {
-                        // Toggle on: also drop the track from the disliked set.
-                        sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
-                        scope.launch {
-                            settingsRepository.setSongLiked(current.title, current.channelName, current.videoId, true)
-                        }
-                    }
-                }
-                fun dislikeCurrentVideo(current: ActiveVideoMeta) {
-                    val songKeys = SongFeedback.storageKeys(current.title, current.channelName, current.videoId)
-                    val disliked = SongFeedback.isDisliked(
-                        effectiveDislikedSongKeys(),
-                        current.title,
-                        current.channelName,
-                        current.videoId
-                    )
-                    if (disliked) {
-                        // Toggle off: clear the dislike.
-                        sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
-                        scope.launch {
-                            settingsRepository.setSongDisliked(current.title, current.channelName, current.videoId, false)
-                        }
-                    } else {
-                        // Toggle on: also mark the track as disliked and remove it from the queues.
-                        sessionDislikedSongKeys = sessionDislikedSongKeys + songKeys
-                        removeDislikedTrackFromQueues(current.title, current.channelName, current.videoId)
-                        scope.launch {
-                            settingsRepository.setSongDisliked(current.title, current.channelName, current.videoId, true)
-                        }
+                    scope.launch {
+                        settingsRepository.setSongLiked(current.title, current.channelName, current.videoId, !liked)
                     }
                 }
                 val likeCurrent: () -> Unit = { currentFeedbackVideo()?.let(::likeCurrentVideo) }
-                val dislikeCurrent: () -> Unit = { currentFeedbackVideo()?.let(::dislikeCurrentVideo) }
                 PlaybackSessionHolder.onLikeCurrent = likeCurrent
-                PlaybackSessionHolder.onDislikeCurrent = dislikeCurrent
+                PlaybackSessionHolder.onDislikeCurrent = null
                 // Notification/session stop: clear the overlay too (via the ref, so
                 // this always calls the latest stopPlayback), not just the player.
                 val stopExternally: () -> Unit = { stopPlaybackRef() }
@@ -1871,9 +2127,6 @@ class MainActivity : ComponentActivity() {
                     }
                     if (PlaybackSessionHolder.onLikeCurrent === likeCurrent) {
                         PlaybackSessionHolder.onLikeCurrent = null
-                    }
-                    if (PlaybackSessionHolder.onDislikeCurrent === dislikeCurrent) {
-                        PlaybackSessionHolder.onDislikeCurrent = null
                     }
                 }
             }
@@ -2023,6 +2276,8 @@ class MainActivity : ComponentActivity() {
                 val hazeState = remember { HazeState() }
                 var bottomBarHeightPx by remember { mutableIntStateOf(0) }
                 var feedSelectionBar by remember { mutableStateOf<FeedSelectionBarState?>(null) }
+                var musicSearchBar by remember { mutableStateOf<MusicSearchBarState?>(null) }
+                var searchFilterBar by remember { mutableStateOf<SearchFilterBarState?>(null) }
                 var podcastEpisodeSelection by remember { mutableStateOf<PodcastEpisodeSelectionState?>(null) }
                 var feedVideoMenu by remember { mutableStateOf<FeedVideoMenuState?>(null) }
                 var feedNewVideos by remember { mutableStateOf<FeedNewVideosState?>(null) }
@@ -2210,7 +2465,12 @@ class MainActivity : ComponentActivity() {
                                                     )
                                                     Toast.makeText(context, "Downloading \"${track.title}\"...", Toast.LENGTH_SHORT).show()
                                                 },
-                                                onOpenDownloads = { selectTabByAppTab(AppTab.DOWNLOADS) }
+                                                onOpenDownloads = { selectTabByAppTab(AppTab.DOWNLOADS) },
+                                                onOpenListenTogether = { showListenTogetherDialog = true },
+                                                listenTogetherActive = roomState.role != RoomRole.NONE,
+                                                searchQuery = musicSearchQuery,
+                                                onSearchQueryChange = { musicSearchQuery = it },
+                                                onMusicSearchBarStateChanged = { musicSearchBar = it }
                                             )
 
                                             AppTab.PODCASTS -> {
@@ -2244,7 +2504,26 @@ class MainActivity : ComponentActivity() {
                                                             if (activeVideo != null) {
                                                                 PlaybackSessionHolder.stopAndReleaseAll()
                                                             }
-                                                            queueController.clear()
+                                                            val sameShowEpisodes = podcastEpisodes
+                                                                .filter { it.podcastId == episode.podcastId || (it.podcastTitle == episode.podcastTitle && episode.podcastTitle.isNotBlank()) }
+                                                                .sortedByDescending { it.publishedAt }
+                                                            val podcastQueueItems = sameShowEpisodes.map { ep ->
+                                                                QueueVideoItem(
+                                                                    videoId = ep.episodeId,
+                                                                    title = ep.title,
+                                                                    channelName = ep.podcastTitle,
+                                                                    localVideoPath = ep.localVideoPath?.takeIf { isDownloadedMediaAvailable(it) }
+                                                                )
+                                                            }
+                                                            val tappedItem = podcastQueueItems.firstOrNull { it.videoId == episode.episodeId }
+                                                                ?: QueueVideoItem(
+                                                                    videoId = episode.episodeId,
+                                                                    title = episode.title,
+                                                                    channelName = episode.podcastTitle,
+                                                                    localVideoPath = episode.localVideoPath
+                                                                )
+                                                            queueController.openVideo(tappedItem, podcastQueueItems)
+
                                                             playbackMode = PlaybackMode.NORMAL
                                                             isOfflineVideoPlaying = false
                                                             val rawMediaUrl = episode.mediaUrl.ifBlank {
@@ -2356,7 +2635,8 @@ class MainActivity : ComponentActivity() {
                                                         }
                                                     }
                                                 },
-                                                onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) }
+                                                onBackOverlayChanged = { key, visible -> setBackOverlay(key, visible) },
+                                                onFilterBarStateChanged = { searchFilterBar = it }
                                             )
 
                                             AppTab.DOWNLOADS -> DownloadsScreen(
@@ -2504,6 +2784,11 @@ class MainActivity : ComponentActivity() {
                                                 onSponsorBlockChanged = { enabled ->
                                                     scope.launch { settingsRepository.updateSponsorBlock(enabled) }
                                                 },
+                                                onReturnYouTubeDislikeChanged = { enabled ->
+                                                    scope.launch {
+                                                        settingsRepository.updateReturnYouTubeDislikeEnabled(enabled)
+                                                    }
+                                                },
                                                 onWifiQualityChanged = { height, fps ->
                                                     scope.launch {
                                                         settingsRepository.updateWifiStreamHeight(height)
@@ -2527,6 +2812,15 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onMobileMusicDownloadQualityChanged = { quality ->
                                                     scope.launch { settingsRepository.updateMobileMusicDownloadQuality(quality) }
+                                                },
+                                                onGaplessPlaybackChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updateGaplessPlaybackEnabled(enabled) }
+                                                },
+                                                onCrossfadeChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updateCrossfadeEnabled(enabled) }
+                                                },
+                                                onCrossfadeDurationChanged = { seconds ->
+                                                    scope.launch { settingsRepository.updateCrossfadeDurationSeconds(seconds) }
                                                 },
                                                 onWifiDownloadQualityChanged = { height, fps ->
                                                     scope.launch {
@@ -2807,6 +3101,105 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
+                // Search tab bar. Drawn as a sibling of the haze source, exactly
+                // like the tab bar and feed selection bar, so its blur/tint/color
+                // actually match them: an effect inside the pager (inside the
+                // source) only gets the translucent tint over sharp content.
+                if (
+                    !isWatchRoute &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.SEARCH &&
+                    (activeVideo == null || isPlayerMinimized) &&
+                    !hasOfflineFullscreenPlayer
+                ) {
+                    FrostedTopSearchBar(
+                        query = searchQuery,
+                        isSearchActive = false,
+                        showBackButton = false,
+                        hazeState = activeHazeState,
+                        glassStyle = activeGlassStyle,
+                        onQueryChange = { searchQuery = it },
+                        onActivateSearch = {},
+                        onCloseSearch = { searchQuery = "" },
+                        onSubmitSearch = {},
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(4f)
+                            .padding(start = 16.dp + railStartClearance, end = 16.dp + railEndClearance)
+                            .widthIn(max = 330.dp)
+                            .fillMaxWidth()
+                            .padding(top = feedTopClearance)
+                    )
+                }
+
+                // Music tab search bar, likewise a haze-source sibling so its
+                // frosted blur/color match the tab bar. MusicScreen reports
+                // its trailing icons (downloads toggle, AI radio) up into
+                // [musicSearchBar]; the query itself is hoisted here.
+                val musicBar = musicSearchBar
+                val musicPalette = rememberMusicThemePalette()
+                if (
+                    musicBar != null &&
+                    !isWatchRoute &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.MUSIC &&
+                    (activeVideo == null || isPlayerMinimized) &&
+                    !hasOfflineFullscreenPlayer
+                ) {
+                    FrostedTopSearchBar(
+                        query = musicSearchQuery,
+                        isSearchActive = false,
+                        showBackButton = false,
+                        hazeState = activeHazeState,
+                        glassStyle = activeGlassStyle,
+                        onQueryChange = { musicSearchQuery = it },
+                        onActivateSearch = {},
+                        onCloseSearch = { musicSearchQuery = "" },
+                        onSubmitSearch = {},
+                        placeholderText = "Search music or artists...",
+                        // palette.surface is only the glass tint: Music's own
+                        // theme wrapper is dark, so the ambient scheme tint
+                        // would be wrong in light palettes.
+                        containerColor = musicPalette.surface,
+                        contentColor = musicPalette.textPrimary,
+                        trailingAction = musicBar.trailingAction,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(4f)
+                            .padding(start = 20.dp + railStartClearance, end = 20.dp + railEndClearance)
+                            .widthIn(max = 330.dp)
+                            .fillMaxWidth()
+                            .padding(top = feedTopClearance)
+                    )
+                }
+
+                // Search tab filter pill (Relevance/All/Videos/Shorts/Channels),
+                // likewise a haze-source sibling so it matches the tab bar and
+                // the search bar above it. The results screen reserves its
+                // height in its top content padding.
+                val filterBar = searchFilterBar
+                if (
+                    filterBar != null &&
+                    !isWatchRoute &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.SEARCH &&
+                    (activeVideo == null || isPlayerMinimized) &&
+                    !hasOfflineFullscreenPlayer
+                ) {
+                    SearchFilterPill(
+                        selectedSort = filterBar.selectedSort,
+                        selectedFilter = filterBar.selectedFilter,
+                        onSortSelected = filterBar.onSortSelected,
+                        onFilterSelected = filterBar.onFilterSelected,
+                        hazeState = activeHazeState,
+                        glassStyle = activeGlassStyle,
+                        startContentPadding = railStartClearance,
+                        endContentPadding = railEndClearance,
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .zIndex(4f)
+                            .padding(top = feedTopClearance + 52.dp + 8.dp)
+                            .fillMaxWidth()
+                    )
+                }
+
                 // New-videos / refresh progress indicator under the status bar.
                 val newVideos = feedNewVideos
                 val hasNewVideos = newVideos?.visible == true
@@ -3003,181 +3396,215 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // 4. Player host. Normal uses the draggable full/mini player with comments;
-                //    FLOATING is a compact draggable window; BACKGROUND_AUDIO is invisible.
+                // 4. System Picture-in-Picture or Player host
                 activeVideo?.let { video ->
-                    val onPlaybackEndedForMode: () -> Unit = {
-                        // Advance BEFORE any teardown: stopPlayback() clears the
-                        // queue controller, so checking hasNext after it always
-                        // failed and playlist/feed playback stopped at the end
-                        // of every song instead of moving to the next track.
-                        val next = if (queueController.hasNext) queueController.playNext() else null
-                        if (next != null) {
-                            switchQueueVideo(next)
-                        } else {
-                            val isOffline = video.localVideoPath != null
-                            stopPlayback()
-                            if (isOffline) {
-                                selectTabByAppTab(AppTab.DOWNLOADS)
+                        val onPlaybackEndedForMode: () -> Unit = {
+                            val next = if (queueController.hasNext) queueController.playNext() else null
+                            if (next != null) {
+                                switchQueueVideo(next)
+                            } else {
+                                val isOffline = video.localVideoPath != null
+                                stopPlayback()
+                                if (isOffline) {
+                                    selectTabByAppTab(AppTab.DOWNLOADS)
+                                }
                             }
                         }
-                    }
 
-                    when (playbackMode) {
-                        PlaybackMode.NORMAL -> {
-                            if (video.isPodcast && !isOfflineVideoPlaying) {
-                                // Upcoming queue entry for next-track preload (its
-                                // prefetched URL when prefetchNextMusicTrack has run).
-                                val currentMusicIndex = if (musicQueueState.index in musicQueueState.queue.indices) {
-                                    musicQueueState.index
-                                } else {
-                                    musicQueueState.queue.indexOfFirst { it.videoId == video.videoId }
-                                }
-                                val nextMusicMeta = musicQueueState.queue.getOrNull(currentMusicIndex + 1)
-                                PodcastPlayerOverlay(
-                                    videoId = video.videoId,
-                                    title = video.title,
-                                    channelName = video.channelName,
-                                    artworkUrl = video.artworkUrl,
-                                    description = video.description,
-                                    mediaUrl = video.mediaUrl,
-                                    localVideoPath = video.localVideoPath,
-                                    isMusicTrack = video.isMusicTrack,
-                                    expandTick = podcastExpandTick,
-                                    bottomBarHeightPx = bottomBarHeightPx,
-                                    // Landscape phone rail is on the right edge; TV's is on the left.
-                                    navRailWidth = if (isLandscape && !isTvByConfig) measuredTabBarDp else 0.dp,
-                                    hazeState = hazeState,
-                                    glassStyle = sharedGlassStyle,
-                                    watchProgressRepository = watchProgressRepository,
-                                    startAtMs = video.startAtMs,
-                                    okHttpClient = app.okHttpClient,
-                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
-                                    musicQuality = applicationContext.currentMusicQuality(userSettings),
-                                    isMinimized = isPlayerMinimized,
-                                    onMinimizedChange = { isPlayerMinimized = it },
-                                    onCollapseProgressChange = { playerCollapseProgress = it },
-                                    onExitPlayback = { pos, dur ->
-                                        if (dur > 0L && (pos.toFloat() / dur.toFloat()) >= 0.90f) {
-                                            val episodeId = video.videoId
-                                            scope.launch(Dispatchers.IO) {
-                                                podcastRepository.deleteEpisodeDownload(episodeId)
+                        when (playbackMode) {
+                            PlaybackMode.NORMAL -> {
+                                if (video.isPodcast && !isOfflineVideoPlaying) {
+                                    val currentMusicIndex = if (musicQueueState.index in musicQueueState.queue.indices) {
+                                        musicQueueState.index
+                                    } else {
+                                        musicQueueState.queue.indexOfFirst { it.videoId == video.videoId }
+                                    }
+                                    val nextMusicMeta = musicQueueState.queue.getOrNull(currentMusicIndex + 1)
+                                    PodcastPlayerOverlay(
+                                        videoId = video.videoId,
+                                        title = video.title,
+                                        channelName = video.channelName,
+                                        artworkUrl = video.artworkUrl,
+                                        description = video.description,
+                                        mediaUrl = video.mediaUrl,
+                                        localVideoPath = video.localVideoPath,
+                                        isMusicTrack = video.isMusicTrack,
+                                        expandTick = podcastExpandTick,
+                                        bottomBarHeightPx = bottomBarHeightPx,
+                                        navRailWidth = if (isLandscape && !isTvByConfig) measuredTabBarDp else 0.dp,
+                                        hazeState = hazeState,
+                                        glassStyle = sharedGlassStyle,
+                                        watchProgressRepository = watchProgressRepository,
+                                        startAtMs = video.startAtMs,
+                                        okHttpClient = app.apiHttpClient,
+                                        preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                        musicQuality = applicationContext.currentMusicQuality(userSettings),
+                                        gaplessPlaybackEnabled = userSettings.gaplessPlaybackEnabled,
+                                        crossfadeEnabled = userSettings.crossfadeEnabled,
+                                        crossfadeDurationMs = userSettings.crossfadeDurationSeconds * 1_000L,
+                                        isMinimized = isPlayerMinimized,
+                                        onMinimizedChange = { isPlayerMinimized = it },
+                                        onCollapseProgressChange = { playerCollapseProgress = it },
+                                        onExitPlayback = { pos, dur ->
+                                            if (dur > 0L && (pos.toFloat() / dur.toFloat()) >= 0.90f) {
+                                                val episodeId = video.videoId
+                                                scope.launch(Dispatchers.IO) {
+                                                    podcastRepository.deleteEpisodeDownload(episodeId)
+                                                }
                                             }
-                                        }
-                                    },
-                                    onClosePlayer = { stopPlayback() },
-                                    isLiked = SongFeedback.isLiked(
-                                        userSettings.likedSongIds,
-                                        video.title,
-                                        video.channelName,
-                                        video.videoId
-                                    ),
-                                    isDisliked = SongFeedback.isDisliked(
-                                        effectiveDislikedSongKeys(),
-                                        video.title,
-                                        video.channelName,
-                                        video.videoId
-                                    ),
-                                    onLikeChanged = { liked ->
-                                        val songKeys = SongFeedback.storageKeys(
+                                        },
+                                        onClosePlayer = { stopPlayback() },
+                                        isLiked = SongFeedback.isLiked(
+                                            userSettings.likedSongIds,
                                             video.title,
                                             video.channelName,
                                             video.videoId
-                                        )
-                                        if (liked) sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
-                                        scope.launch {
-                                            settingsRepository.setSongLiked(
-                                                video.title,
-                                                video.channelName,
-                                                video.videoId,
-                                                liked
+                                        ),
+                                        onLikeChanged = { liked ->
+                                            scope.launch {
+                                                settingsRepository.setSongLiked(
+                                                    video.title,
+                                                    video.channelName,
+                                                    video.videoId,
+                                                    liked
+                                                )
+                                            }
+                                        },
+                                        onDownloadTrack = {
+                                            val videoItem = FeedVideoItem(
+                                                videoId = video.videoId,
+                                                title = video.title,
+                                                channelId = "",
+                                                channelName = video.channelName,
+                                                publishedIso = "",
+                                                publishedEpochMs = 0L,
+                                                thumbnailUrl = video.artworkUrl.orEmpty()
                                             )
-                                        }
-                                    },
-                                    onDislikeChanged = { disliked ->
-                                        val songKeys = SongFeedback.storageKeys(
-                                            video.title,
-                                            video.channelName,
-                                            video.videoId
-                                        )
-                                        if (disliked) {
-                                            sessionDislikedSongKeys = sessionDislikedSongKeys + songKeys
-                                            removeDislikedTrackFromQueues(
-                                                video.title,
-                                                video.channelName,
-                                                video.videoId
+                                            downloadManager.enqueueVideos(
+                                                videos = listOf(videoItem),
+                                                quality = DownloadQuality.AUDIO_ONLY,
+                                                preferredAudioLanguage = "auto"
                                             )
+                                            Toast.makeText(context, "Downloading \"${video.title}\"...", Toast.LENGTH_SHORT).show()
+                                        },
+                                        onPreviousTrack = {
+                                            if (video.isMusicTrack) {
+                                                skipMusicTrack(-1)
+                                            } else {
+                                                queueController.playPrevious()?.let { playPodcastEpisodeFromQueue(it) }
+                                            }
+                                        },
+                                        onNextTrack = {
+                                            if (video.isMusicTrack) {
+                                                skipMusicTrack(1)
+                                            } else {
+                                                queueController.playNext()?.let { playPodcastEpisodeFromQueue(it) }
+                                            }
+                                        },
+                                        hasPreviousTrack = if (video.isMusicTrack) musicQueueState.index > 0 else queueController.hasPrevious,
+                                        hasNextTrack = if (video.isMusicTrack) {
+                                            (musicQueueState.index + 1 in musicQueueState.queue.indices) ||
+                                                musicQueueState.pending.isNotEmpty() ||
+                                                musicQueueState.isAiRadio
                                         } else {
-                                            sessionDislikedSongKeys = sessionDislikedSongKeys - songKeys
-                                        }
-                                        scope.launch {
-                                            settingsRepository.setSongDisliked(
-                                                video.title,
-                                                video.channelName,
-                                                video.videoId,
-                                                disliked
+                                            queueController.hasNext
+                                        },
+                                        nextTrackVideoId = nextMusicMeta?.videoId,
+                                        nextTrackMediaUrl = nextMusicMeta?.mediaUrl,
+                                        nextTrackStartAtMs = nextMusicMeta?.startAtMs ?: 0L,
+                                        onPlaybackEnded = {
+                                            if (video.isMusicTrack) {
+                                                val idx = when {
+                                                    musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
+                                                    else -> musicQueueState.queue.indexOfFirst { it.videoId == video?.videoId }
+                                                }
+                                                val hasNext = (idx + 1 in musicQueueState.queue.indices) ||
+                                                    musicQueueState.pending.isNotEmpty() ||
+                                                    musicQueueState.isAiRadio
+                                                if (hasNext) skipMusicTrackRef(1)
+                                            } else {
+                                                val next = queueController.playNext()
+                                                if (next != null) {
+                                                    playPodcastEpisodeFromQueue(next)
+                                                } else {
+                                                    stopPlayback()
+                                                }
+                                            }
+                                        },
+                                        onStartRadio = { artist -> startArtistRadio(artist) },
+                                        onOpenListenTogether = { showListenTogetherDialog = true },
+                                        listenTogetherActive = roomState.role != RoomRole.NONE
+                                    )
+                                } else {
+                                    val metadataRepo = remember { VideoMetadataRepository(app.apiHttpClient) }
+                                    DraggableVideoPlayerOverlay(
+                                        videoId = video.videoId,
+                                        title = video.title,
+                                        channelName = video.channelName,
+                                        startAtMs = video.startAtMs,
+                                        localVideoPath = video.localVideoPath,
+                                        fallbackTitle = video.title,
+                                        fallbackChannel = video.channelName,
+                                        okHttpClient = app.apiHttpClient,
+                                        visitorData = shortsViewModel.visitorData,
+                                        watchProgressRepository = watchProgressRepository,
+                                        bottomBarHeightPx = bottomBarHeightPx,
+                                        hazeState = hazeState,
+                                        glassStyle = sharedGlassStyle,
+                                        hasPreviousVideo = queueController.hasPrevious,
+                                        hasNextVideo = queueController.hasNext,
+                                        onPreviousVideo = {
+                                            queueController.playPrevious()?.let { switchQueueVideo(it) }
+                                        },
+                                        onNextVideo = {
+                                            queueController.playNext()?.let { switchQueueVideo(it) }
+                                        },
+                                        onClosePlayer = {
+                                            val isOffline = video.localVideoPath != null
+                                            stopPlayback()
+                                            if (isOffline) {
+                                                selectTabByAppTab(AppTab.DOWNLOADS)
+                                            }
+                                        },
+                                        onPlaybackEnded = onPlaybackEndedForMode,
+                                        isExternallyMinimized = isPlayerMinimized,
+                                        onMinimizedChange = { isPlayerMinimized = it },
+                                        onCollapseProgressChange = { playerCollapseProgress = it },
+                                        preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                        maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                        targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                        autoQuality = applicationContext.isStreamQualityAuto(userSettings),
+                                        playerGesturesEnabled = userSettings.playerGesturesEnabled,
+                                        isInPip = isInPipModeState.value,
+                                        onEnterPip = { enterPipMode() },
+                                        commentsContent = {
+                                            VideoDetailsAndCommentsSection(
+                                                videoId = video.videoId,
+                                                fallbackTitle = video.title,
+                                                fallbackChannel = video.channelName,
+                                                metadataRepo = metadataRepo,
+                                                rydClient = app.returnYouTubeDislikeClient,
+                                                returnYouTubeDislikeEnabled = userSettings.returnYouTubeDislikeEnabled
                                             )
                                         }
-                                    },
-                                    onDownloadTrack = {
-                                        val videoItem = FeedVideoItem(
-                                            videoId = video.videoId,
-                                            title = video.title,
-                                            channelId = "",
-                                            channelName = video.channelName,
-                                            publishedIso = "",
-                                            publishedEpochMs = 0L,
-                                            thumbnailUrl = video.artworkUrl.orEmpty()
-                                        )
-                                        downloadManager.enqueueVideos(
-                                            videos = listOf(videoItem),
-                                            quality = DownloadQuality.AUDIO_ONLY,
-                                            preferredAudioLanguage = "auto"
-                                        )
-                                        Toast.makeText(context, "Downloading \"${video.title}\"...", Toast.LENGTH_SHORT).show()
-                                    },
-                                    onPreviousTrack = { skipMusicTrack(-1) },
-                                    onNextTrack = { skipMusicTrack(1) },
-                                    hasPreviousTrack = musicQueueState.index > 0,
-                                    hasNextTrack = (musicQueueState.index + 1) in musicQueueState.queue.indices ||
-                                        musicQueueState.pending.isNotEmpty() ||
-                                        musicQueueState.isAiRadio,
-                                    nextTrackVideoId = nextMusicMeta?.videoId,
-                                    nextTrackMediaUrl = nextMusicMeta?.mediaUrl,
-                                    onPlaybackEnded = {
-                                        val idx = when {
-                                            musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
-                                            else -> musicQueueState.queue.indexOfFirst { it.videoId == video?.videoId }
-                                        }
-                                        val hasNext = (idx + 1 in musicQueueState.queue.indices) ||
-                                            musicQueueState.pending.isNotEmpty() ||
-                                            musicQueueState.isAiRadio
-                                        // Go through the ref (always the latest
-                                        // composition's skip) rather than the
-                                        // skipMusicTrack captured when this lambda
-                                        // was composed: at end-of-track in the
-                                        // background no recomposition runs to
-                                        // refresh the captured copy.
-                                        if (hasNext) skipMusicTrackRef(1)
-                                    },
-                                    onStartRadio = { artist -> startArtistRadio(artist) }
-                                )
-                            } else {
-                                val metadataRepo = remember { VideoMetadataRepository(app.apiHttpClient) }
-                                DraggableVideoPlayerOverlay(
+                                    )
+                                }
+                            }
+
+                            PlaybackMode.FLOATING -> {
+                                FloatingVideoWindow(
                                     videoId = video.videoId,
                                     title = video.title,
                                     channelName = video.channelName,
                                     startAtMs = video.startAtMs,
                                     localVideoPath = video.localVideoPath,
-                                    fallbackTitle = video.title,
-                                    fallbackChannel = video.channelName,
                                     okHttpClient = app.apiHttpClient,
                                     visitorData = shortsViewModel.visitorData,
                                     watchProgressRepository = watchProgressRepository,
-                                    bottomBarHeightPx = bottomBarHeightPx,
-                                    hazeState = hazeState,
-                                    glassStyle = sharedGlassStyle,
+                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                    maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                    targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                    autoQuality = applicationContext.isStreamQualityAuto(userSettings),
                                     hasPreviousVideo = queueController.hasPrevious,
                                     hasNextVideo = queueController.hasNext,
                                     onPreviousVideo = {
@@ -3185,102 +3612,49 @@ class MainActivity : ComponentActivity() {
                                     },
                                     onNextVideo = {
                                         queueController.playNext()?.let { switchQueueVideo(it) }
-                                    },
-                                    onClosePlayer = {
-                                        val isOffline = video.localVideoPath != null
-                                        stopPlayback()
-                                        if (isOffline) {
-                                            selectTabByAppTab(AppTab.DOWNLOADS)
-                                        }
                                     },
                                     onPlaybackEnded = onPlaybackEndedForMode,
-                                    isExternallyMinimized = isPlayerMinimized,
-                                    onMinimizedChange = { isPlayerMinimized = it },
-                                    onCollapseProgressChange = { playerCollapseProgress = it },
-                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
-                                    maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
-                                    targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
-                                    autoQuality = applicationContext.isStreamQualityAuto(userSettings),
-                                    playerGesturesEnabled = userSettings.playerGesturesEnabled,
-                                    commentsContent = {
-                                        VideoDetailsAndCommentsSection(
-                                            videoId = video.videoId,
-                                            fallbackTitle = video.title,
-                                            fallbackChannel = video.channelName,
-                                            metadataRepo = metadataRepo
-                                        )
-                                    }
+                                    onOpenFullPlayer = {
+                                        playbackMode = PlaybackMode.NORMAL
+                                        isPlayerMinimized = false
+                                        playerCollapseProgress = 0f
+                                    },
+                                    onClose = { stopPlayback() }
                                 )
                             }
-                        }
 
-                        PlaybackMode.FLOATING -> {
-                            FloatingVideoWindow(
-                                videoId = video.videoId,
-                                title = video.title,
-                                channelName = video.channelName,
-                                startAtMs = video.startAtMs,
-                                localVideoPath = video.localVideoPath,
-                                okHttpClient = app.apiHttpClient,
-                                visitorData = shortsViewModel.visitorData,
-                                watchProgressRepository = watchProgressRepository,
-                                preferredAudioLanguage = userSettings.preferredAudioLanguage,
-                                maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
-                                targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
-                                autoQuality = applicationContext.isStreamQualityAuto(userSettings),
-                                hasPreviousVideo = queueController.hasPrevious,
-                                hasNextVideo = queueController.hasNext,
-                                onPreviousVideo = {
-                                    queueController.playPrevious()?.let { switchQueueVideo(it) }
-                                },
-                                onNextVideo = {
-                                    queueController.playNext()?.let { switchQueueVideo(it) }
-                                },
-                                onPlaybackEnded = onPlaybackEndedForMode,
-                                onOpenFullPlayer = {
-                                    // Portrait promotes to the regular player with comments;
-                                    // landscape DraggableVideoPlayerOverlay is already fullscreen.
-                                    playbackMode = PlaybackMode.NORMAL
-                                    isPlayerMinimized = false
-                                    playerCollapseProgress = 0f
-                                },
-                                onClose = { stopPlayback() }
-                            )
-                        }
-
-                        PlaybackMode.BACKGROUND_AUDIO -> {
-                            // Keep the real player mounted but visually absent. BackgroundWebView
-                            // keeps Chromium's audio renderer alive while the app is hidden.
-                            Box(
-                                modifier = Modifier
-                                    .size(1.dp)
-                                    .alpha(0f)
-                            ) {
-                                VideoPlayerScreen(
-                                    videoId = video.videoId,
-                                    okHttpClient = app.apiHttpClient,
-                                    visitorData = shortsViewModel.visitorData,
-                                    watchProgressRepository = watchProgressRepository,
-                                    preferredAudioLanguage = userSettings.preferredAudioLanguage,
-                                    maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
-                                    targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
-                                    autoQuality = applicationContext.isStreamQualityAuto(userSettings),
-                                    startAtMs = video.startAtMs,
-                                    localVideoPath = video.localVideoPath,
-                                    fallbackTitle = video.title,
-                                    fallbackChannel = video.channelName,
-                                    embeddedMode = true,
-                                    showExpandedControls = false,
-                                    hasPreviousVideo = queueController.hasPrevious,
-                                    hasNextVideo = queueController.hasNext,
-                                    onPreviousVideo = {
-                                        queueController.playPrevious()?.let { switchQueueVideo(it) }
-                                    },
-                                    onNextVideo = {
-                                        queueController.playNext()?.let { switchQueueVideo(it) }
-                                    },
-                                    onPlaybackEnded = onPlaybackEndedForMode
-                                )
+                            PlaybackMode.BACKGROUND_AUDIO -> {
+                                Box(
+                                    modifier = Modifier
+                                        .size(1.dp)
+                                        .alpha(0f)
+                                ) {
+                                    VideoPlayerScreen(
+                                        videoId = video.videoId,
+                                        okHttpClient = app.apiHttpClient,
+                                        visitorData = shortsViewModel.visitorData,
+                                        watchProgressRepository = watchProgressRepository,
+                                        preferredAudioLanguage = userSettings.preferredAudioLanguage,
+                                        maxVideoHeight = applicationContext.currentStreamMaxHeight(userSettings),
+                                        targetVideoFps = applicationContext.currentStreamTargetFps(userSettings),
+                                        autoQuality = applicationContext.isStreamQualityAuto(userSettings),
+                                        startAtMs = video.startAtMs,
+                                        localVideoPath = video.localVideoPath,
+                                        fallbackTitle = video.title,
+                                        fallbackChannel = video.channelName,
+                                        embeddedMode = true,
+                                        showExpandedControls = false,
+                                        hasPreviousVideo = queueController.hasPrevious,
+                                        hasNextVideo = queueController.hasNext,
+                                        onPreviousVideo = {
+                                            queueController.playPrevious()?.let { switchQueueVideo(it) }
+                                        },
+                                        onNextVideo = {
+                                            queueController.playNext()?.let { switchQueueVideo(it) }
+                                        },
+                                        onPlaybackEnded = onPlaybackEndedForMode
+                                    )
+                                }
                             }
                         }
                     }
@@ -3289,7 +3663,6 @@ class MainActivity : ComponentActivity() {
                 // Speed / speed-limit overlay is restricted to the Android Auto car display
                 // (FrontPorchCarAppService) and disabled on the phone UI.
                 val showSpeedOverlay = false
-                }
 
                 // Only a newer release is surfaced at launch.
                 startupUpdate?.let { release ->
@@ -3346,7 +3719,7 @@ private fun NewVideosStatusBarOverlay(
         val shape = if (progress == 0f) {
             CircleShape
         } else {
-            archedBarShape(archDepth, topRadiusPx)
+            archedBarShape(archDepth, topRadiusPx, flipArch = true)
         }
 
         Box(
@@ -3476,16 +3849,24 @@ private fun StartupUpdateDialog(
     )
 }
 
-private fun archedBarShape(archDepth: Float, topCornerRadius: Float): Shape = GenericShape { size, _ ->
+private fun archedBarShape(
+    archDepth: Float,
+    topCornerRadius: Float,
+    flipArch: Boolean = false
+): Shape = GenericShape { size, _ ->
     val w = size.width
     val h = size.height
     val r = minOf(topCornerRadius, w / 2f, h)
-    
+
     moveTo(0f, r)
     quadraticTo(0f, 0f, r, 0f)
     lineTo(w - r, 0f)
     quadraticTo(w, 0f, w, r)
     lineTo(w, h)
-    quadraticTo(w / 2f, h + archDepth, 0f, h)
+    // Default: bottom edge bulges downward (status-bar arch). Flipped: the
+    // bottom edge scoops upward so the New Videos pill flows up into the
+    // status bar instead of bulging away from it.
+    quadraticTo(w / 2f, if (flipArch) h - archDepth else h + archDepth, 0f, h)
     close()
 }
+

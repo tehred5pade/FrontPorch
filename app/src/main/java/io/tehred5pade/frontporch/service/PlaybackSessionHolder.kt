@@ -58,6 +58,27 @@ object PlaybackSessionHolder {
     var activeExoPlayer: ExoPlayer? = null
 
     /**
+     * Prepared next-track player used for gapless/crossfade transitions. The music
+     * overlay owns (and releases) it; the holder only points at it so background
+     * auto-advance can play it directly instead of also swapping the outgoing
+     * player to the same track, which would double the audio.
+     */
+    var standbyExoPlayer: ExoPlayer? = null
+    var standbyVideoId: String? = null
+
+    fun setStandbyPlayer(player: ExoPlayer?, videoId: String?) {
+        standbyExoPlayer = player
+        standbyVideoId = videoId
+    }
+
+    fun clearStandbyPlayer(player: ExoPlayer? = null) {
+        if (player == null || standbyExoPlayer === player) {
+            standbyExoPlayer = null
+            standbyVideoId = null
+        }
+    }
+
+    /**
      * True while at least one activity is started. When this flips to false the Compose
      * composition can stop producing frames, so music auto-advance must drive the ExoPlayer
      * directly instead of swapping the media item through a recomposition.
@@ -119,7 +140,9 @@ object PlaybackSessionHolder {
         channelName: String,
         kind: PlaybackKind = PlaybackKind.VIDEO,
         isLiked: Boolean = false,
-        isDisliked: Boolean = false
+        isDisliked: Boolean = false,
+        hasPrevious: Boolean = false,
+        hasNext: Boolean = false
     ) {
         releaseWebViewOnly()
         if (activeExoPlayer !== exoPlayer) {
@@ -129,6 +152,8 @@ object PlaybackSessionHolder {
         val existing = _nowPlaying.value
         val finalLiked = if (existing?.videoId == videoId && (existing.isLiked || existing.isDisliked)) existing.isLiked else isLiked
         val finalDisliked = if (existing?.videoId == videoId && (existing.isLiked || existing.isDisliked)) existing.isDisliked else isDisliked
+        val finalHasPrevious = if (existing != null && existing.videoId == videoId && existing.hasPrevious) true else hasPrevious
+        val finalHasNext = if (existing != null && existing.videoId == videoId && existing.hasNext) true else hasNext
         _nowPlaying.value = NowPlayingMeta(
             videoId = videoId,
             title = title,
@@ -136,7 +161,9 @@ object PlaybackSessionHolder {
             isPlaying = true,
             kind = kind,
             isLiked = finalLiked,
-            isDisliked = finalDisliked
+            isDisliked = finalDisliked,
+            hasPrevious = finalHasPrevious,
+            hasNext = finalHasNext
         )
         FrontPorchMediaService.instance?.attachPlayer(exoPlayer, title, channelName)
         startForegroundService(context)
@@ -173,7 +200,9 @@ object PlaybackSessionHolder {
         channelName: String,
         kind: PlaybackKind,
         isLiked: Boolean = false,
-        isDisliked: Boolean = false
+        isDisliked: Boolean = false,
+        hasPrevious: Boolean = false,
+        hasNext: Boolean = false
     ) {
         _nowPlaying.value = NowPlayingMeta(
             videoId = videoId,
@@ -182,7 +211,9 @@ object PlaybackSessionHolder {
             isPlaying = true,
             kind = kind,
             isLiked = isLiked,
-            isDisliked = isDisliked
+            isDisliked = isDisliked,
+            hasPrevious = hasPrevious,
+            hasNext = hasNext
         )
     }
 
@@ -280,6 +311,12 @@ object PlaybackSessionHolder {
         _nowPlaying.value = null
         releaseWebViewOnly()
         stopExoPlayerOnly()
+        standbyExoPlayer?.let { standby ->
+            runCatching { standby.stop() }
+            runCatching { standby.clearMediaItems() }
+        }
+        standbyExoPlayer = null
+        standbyVideoId = null
     }
 
     /**

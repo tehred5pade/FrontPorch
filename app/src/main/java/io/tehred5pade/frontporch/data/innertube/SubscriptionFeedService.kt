@@ -602,6 +602,25 @@ class SubscriptionFeedService(
                 parseVideoRenderer(node.optJSONObject("playlistVideoRenderer"), sub, out, seen, shortsOnly)
                 parseVideoRenderer(node.optJSONObject("videoRenderer"), sub, out, seen, shortsOnly)
                 parseVideoRenderer(node.optJSONObject("gridVideoRenderer"), sub, out, seen, shortsOnly)
+                // Newer browse responses replace the renderers above with
+                // elementRenderer.newElement...videoWithContextModel lockups
+                // (e.g. Kyle Hill's Shorts playlist returns ONLY these), which
+                // the legacy parsing extracted as zero items.
+                node.optJSONObject("elementRenderer")?.let {
+                    parseElementRenderer(it, sub, out, seen, shortsOnly)
+                }
+                // Defensive: some surfaces place the newElement object directly.
+                if (node.has("newElement")) {
+                    parseElementRenderer(node, sub, out, seen, shortsOnly)
+                }
+                if (shortsOnly) {
+                    node.optJSONObject("shortsLockupViewModel")?.let {
+                        parseLockupShort(it, sub, out, seen)
+                    }
+                    node.optJSONObject("lockupViewModel")?.let {
+                        parseLockupShort(it, sub, out, seen)
+                    }
+                }
 
                 val keys = node.keys()
                 while (keys.hasNext()) {
@@ -686,6 +705,147 @@ class SubscriptionFeedService(
                 durationSeconds = lengthSeconds
             )
         )
+    }
+
+    /**
+     * Parses the new browse element format:
+     * `elementRenderer.newElement.type.componentType.model.videoWithContextModel
+     * .videoWithContextData` carrying `videoData` (thumbnail, dragAndDropUrl,
+     * lockupMetadata with title + metadata rows) and an accessibilityText of
+     * the form "<title> - <duration> - <channel> - <views> - <age> - play video".
+     */
+    private fun parseElementRenderer(
+        elementRenderer: JSONObject,
+        sub: SubscriptionEntity,
+        out: MutableList<FeedVideoItem>,
+        seen: MutableSet<String>,
+        shortsOnly: Boolean
+    ) {
+        val model = elementRenderer.optJSONObject("newElement")
+            ?.optJSONObject("type")?.optJSONObject("componentType")
+            ?.optJSONObject("model")?.optJSONObject("videoWithContextModel")
+            ?: return
+        val ctxData = model.optJSONObject("videoWithContextData") ?: return
+        val videoData = ctxData.optJSONObject("videoData") ?: return
+
+        var videoId = ctxData.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+            ?.optJSONObject("watchEndpoint")
+            ?.optString("videoId")
+            .orEmpty()
+        if (videoId.length != 11) {
+            videoId = videoData.optString("dragAndDropUrl").substringAfter("v=", "").take(11)
+        }
+        if (videoId.length != 11 || !seen.add(videoId)) return
+
+        val lockup = videoData.optJSONObject("lockupMetadata")
+            ?.optJSONObject("lockupMetadataViewModel")
+        val accessibilityText = ctxData.optString("accessibilityText")
+        val title = lockup?.optJSONObject("title")?.optString("content")
+            ?.takeIf { it.isNotBlank() }
+            ?: accessibilityText.substringBefore(" - ").takeIf { it.isNotBlank() }
+            ?: "${sub.name} Video"
+
+        val durationSeconds = parseAccessibilityDuration(accessibilityText)
+        if (shortsOnly) {
+            if (durationSeconds > MAX_SHORT_DURATION_SECONDS) return
+        } else if (durationSeconds in 1..MAX_SHORT_DURATION_SECONDS) {
+            return
+        }
+
+        var views = 0L
+        var ageText = ""
+        val rows = lockup?.optJSONObject("metadata")
+            ?.optJSONObject("contentMetadataViewModel")
+            ?.optJSONArray("metadataRows")
+        if (rows != null) {
+            for (i in 0 until rows.length()) {
+                val parts = rows.optJSONObject(i)?.optJSONArray("metadataParts") ?: continue
+                for (j in 0 until parts.length()) {
+                    val text = parts.optJSONObject(j)?.optJSONObject("text")
+                        ?.optString("content").orEmpty()
+                    if (text.contains("view", ignoreCase = true)) {
+                        views = parseViewCountText(text)
+                    }
+                    val ageCandidate = text.substringAfter("·", "").trim()
+                    if (ageCandidate.endsWith("ago")) ageText = ageCandidate
+                }
+            }
+        }
+        if (ageText.isBlank()) {
+            ageText = accessibilityText.split(" - ")
+                .firstOrNull { it.trim().endsWith("ago") }?.trim().orEmpty()
+        }
+        if (views == 0L) views = parseViewCountText(accessibilityText)
+
+        out.add(
+            FeedVideoItem(
+                videoId = videoId,
+                title = title,
+                channelId = sub.channelId,
+                channelName = sub.name,
+                publishedIso = "",
+                publishedEpochMs = parseRelativeAgeToEpochMs(ageText) ?: 0L,
+                thumbnailUrl = "https://img.youtube.com/vi/$videoId/0.jpg",
+                isShort = shortsOnly,
+                views = views,
+                durationSeconds = durationSeconds
+            )
+        )
+    }
+
+    /** Legacy lockup formats (`shortsLockupViewModel` / `lockupViewModel`) in a Shorts playlist. */
+    private fun parseLockupShort(
+        lockup: JSONObject,
+        sub: SubscriptionEntity,
+        out: MutableList<FeedVideoItem>,
+        seen: MutableSet<String>
+    ) {
+        val videoId = lockup.optJSONObject("onTap")
+            ?.optJSONObject("innertubeCommand")
+            ?.optJSONObject("reelWatchEndpoint")
+            ?.optString("videoId")
+            ?.takeIf { it.length == 11 }
+            ?: lockup.optString("contentId").takeIf { it.length == 11 }
+            ?: return
+        if (!seen.add(videoId)) return
+
+        val accessibilityText = lockup.optString("accessibilityText")
+        val title = lockup.optJSONObject("overlayMetadata")
+            ?.optJSONObject("primaryText")?.optString("content")
+            ?.takeIf { it.isNotBlank() }
+            ?: accessibilityText.substringBefore(", ").takeIf { it.isNotBlank() }
+            ?: "${sub.name} Video"
+
+        out.add(
+            FeedVideoItem(
+                videoId = videoId,
+                title = title,
+                channelId = sub.channelId,
+                channelName = sub.name,
+                publishedIso = "",
+                publishedEpochMs = 0L,
+                thumbnailUrl = "https://img.youtube.com/vi/$videoId/0.jpg",
+                isShort = true,
+                views = parseViewCountText(accessibilityText),
+                durationSeconds = 0
+            )
+        )
+    }
+
+    /** Sums "1 hour 2 minutes 3 seconds"-style durations from lockup accessibility text. */
+    private fun parseAccessibilityDuration(accessibilityText: String): Int {
+        if (accessibilityText.isBlank()) return 0
+        var total = 0
+        for (match in Regex("""(\d+)\s*(hours?|minutes?|seconds?)""").findAll(accessibilityText)) {
+            val value = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
+            total += when (match.groupValues[2]) {
+                "hour", "hours" -> value * 3600
+                "minute", "minutes" -> value * 60
+                else -> value
+            }
+        }
+        return total
     }
 
     /**

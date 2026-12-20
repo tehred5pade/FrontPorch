@@ -30,29 +30,19 @@ data class RadioTrack(
 }
 
 object GeminiRadioService {
-    // Prefer the models named in Settings, then fall back to widely available Gemini models.
-    // Model IDs vary by API version/account, so we try several candidates.
     private val MODEL_CANDIDATES = listOf(
-        "gemini-3.5-flash-lite",
-        "gemini-3.5-flash-lite-preview",
-        "gemini-3.1-flash-lite",
-        "gemini-3.1-flash-lite-preview",
-        "gemini-2.5-flash-lite",
+        "gemini-4-helium-minimal",
+        "gemini-helium",
         "gemini-2.5-flash",
-        "gemini-2.0-flash-lite",
+        "gemini-2.5-flash-lite",
         "gemini-2.0-flash",
+        "gemini-2.0-flash-lite",
         "gemini-1.5-flash",
         "gemini-1.5-flash-latest",
-        "gemini-1.5-flash-8b",
         "gemini-1.5-pro"
     )
     @Volatile private var lastWorkingModel: String? = null
 
-    /**
-     * Gemini model IDs change often, so the service walks a short candidate list. Without a
-     * total budget, a stalled connection could multiply a per-request timeout by every model
-     * and leave AI Radio blank for minutes. Stop cycling once this much wall time is spent.
-     */
     private const val MODEL_TRY_DEADLINE_MS = 18_000L
 
     suspend fun generateRadioStation(
@@ -69,31 +59,84 @@ object GeminiRadioService {
         val liked = likedSongs.take(40)
         val disliked = dislikedSongs.take(40)
         val recent = recentSongs.take(40)
+
         val prompt = buildString {
-            append("You are an expert music radio curator for YouTube Music.\n")
-            append("Build a personalized AI radio station for this specific user.\n")
+            append("Recommend ${count.coerceIn(1, 40)} real songs I will probably like.\n\n")
             if (liked.isNotEmpty()) {
-                append("User LIKED these songs (main taste signal): ${liked.joinToString(", ")}\n")
-                append("Recommend songs with similar artists, genres, mood, era, and energy to the liked songs.\n")
+                append("LIKED:\n")
+                liked.forEach { append("- $it\n") }
+                append("\n")
             }
             if (disliked.isNotEmpty()) {
-                append("User DISLIKED these songs (do NOT recommend these or very similar songs/artists/styles): ${disliked.joinToString(", ")}\n")
+                append("DISLIKED (avoid similar vibes/artists):\n")
+                disliked.forEach { append("- $it\n") }
+                append("\n")
             }
             if (recent.isNotEmpty()) {
-                append("Recently played (avoid repeats): ${recent.joinToString(", ")}\n")
+                append("ALREADY HEARD (do not suggest):\n")
+                recent.forEach { append("- $it\n") }
+                append("\n")
             }
             if (liked.isEmpty() && recent.isEmpty()) {
                 append("No likes yet; pick a varied popular starter mix.\n")
-            } else if (liked.isEmpty()) {
-                append("No likes yet; use recently played as the taste signal.\n")
             }
-            append("Generate exactly ${count.coerceIn(1, 40)} recommended songs for the next radio batch.\n")
-            append("Do not repeat any liked/disliked/recent song.\n")
-            append("Return ONLY a valid JSON array of objects with keys: title, artist, reason, searchQuery, thumbnailUrl.\n")
-            append("searchQuery must be a good YouTube Music search query like \"<title> <artist> official audio\".\n")
-            append("thumbnailUrl must be an empty string. Return pure JSON only.")
+            append("Return a list of recommended songs with title, artist, reason, and searchQuery (\"<title> <artist> official audio\").")
         }
 
+        // Try /v1beta/interactions endpoint first with structured response schema
+        val interactionsBody = JSONObject().apply {
+            put("model", lastWorkingModel ?: "gemini-4-helium-minimal")
+            put("input", prompt)
+            put("generation_config", JSONObject().apply {
+                put("thinking_level", "minimal")
+            })
+            put("response_format", JSONObject().apply {
+                put("type", "text")
+                put("mime_type", "application/json")
+                put("schema", JSONObject().apply {
+                    put("type", "object")
+                    put("properties", JSONObject().apply {
+                        put("songs", JSONObject().apply {
+                            put("type", "array")
+                            put("items", JSONObject().apply {
+                                put("type", "object")
+                                put("properties", JSONObject().apply {
+                                    put("title", JSONObject().put("type", "string"))
+                                    put("artist", JSONObject().put("type", "string"))
+                                    put("reason", JSONObject().put("type", "string"))
+                                    put("searchQuery", JSONObject().put("type", "string"))
+                                })
+                                put("required", JSONArray().put("title").put("artist").put("reason").put("searchQuery"))
+                            })
+                        })
+                    })
+                    put("required", JSONArray().put("songs"))
+                })
+            })
+        }
+
+        val interactionsRequest = Request.Builder()
+            .url("https://generativelanguage.googleapis.com/v1beta/interactions")
+            .header("x-goog-api-key", apiKey.trim())
+            .post(interactionsBody.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+
+        val interactionsResult = runCatching {
+            okHttpClient.newCall(interactionsRequest).execute().use { response ->
+                val bodyText = response.body?.string().orEmpty()
+                if (response.isSuccessful) {
+                    parseTracks(bodyText)
+                } else {
+                    null
+                }
+            }
+        }.getOrNull()
+
+        if (!interactionsResult.isNullOrEmpty()) {
+            return@withContext Result.success(interactionsResult)
+        }
+
+        // Fallback to /v1beta/models/$model:generateContent endpoint
         val jsonBody = JSONObject().apply {
             put("contents", JSONArray().put(
                 JSONObject().put("parts", JSONArray().put(
@@ -141,35 +184,55 @@ object GeminiRadioService {
                 msg.contains("PERMISSION_DENIED", ignoreCase = true) ||
                 msg.contains("RESOURCE_EXHAUSTED", ignoreCase = true)
             if (authOrQuota) return@withContext Result.failure(err)
-            // For 400/404/model-mismatch, try the next model candidate.
         }
         val msg = lastError?.message ?: "Gemini request failed"
         Result.failure(RuntimeException("$msg (tried: ${tried.joinToString()})"))
-
     }
 
     private fun parseTracks(responseString: String): List<RadioTrack> {
         val jsonResponse = JSONObject(responseString)
-        val candidates = jsonResponse.optJSONArray("candidates") ?: throw RuntimeException("No candidates returned")
-        if (candidates.length() == 0) throw RuntimeException("Empty candidates")
-        val content = candidates.getJSONObject(0).optJSONObject("content")
-        val parts = content?.optJSONArray("parts") ?: throw RuntimeException("No parts returned")
-        if (parts.length() == 0) throw RuntimeException("Empty parts")
-        var rawText = parts.getJSONObject(0).optString("text", "[]").trim()
 
-        // Clean markdown code blocks if present
-        if (rawText.startsWith("```json")) {
-            rawText = rawText.removePrefix("```json").removeSuffix("```").trim()
-        } else if (rawText.startsWith("```")) {
-            rawText = rawText.removePrefix("```").removeSuffix("```").trim()
+        val rawText = when {
+            jsonResponse.has("candidates") -> {
+                val candidates = jsonResponse.optJSONArray("candidates") ?: throw RuntimeException("No candidates returned")
+                if (candidates.length() == 0) throw RuntimeException("Empty candidates")
+                val content = candidates.getJSONObject(0).optJSONObject("content")
+                val parts = content?.optJSONArray("parts") ?: throw RuntimeException("No parts returned")
+                if (parts.length() == 0) throw RuntimeException("Empty parts")
+                parts.getJSONObject(0).optString("text", "[]").trim()
+            }
+            jsonResponse.has("outputs") -> {
+                val outputs = jsonResponse.optJSONArray("outputs") ?: throw RuntimeException("No outputs returned")
+                if (outputs.length() == 0) throw RuntimeException("Empty outputs")
+                outputs.getJSONObject(0).optString("text", "[]").trim()
+            }
+            jsonResponse.has("songs") -> {
+                jsonResponse.toString()
+            }
+            else -> responseString.trim()
         }
 
-        val jsonArray = JSONArray(rawText)
+        var cleanText = rawText
+        if (cleanText.startsWith("```json")) {
+            cleanText = cleanText.removePrefix("```json").removeSuffix("```").trim()
+        } else if (cleanText.startsWith("```")) {
+            cleanText = cleanText.removePrefix("```").removeSuffix("```").trim()
+        }
+
+        val jsonArray = if (cleanText.startsWith("[")) {
+            JSONArray(cleanText)
+        } else if (cleanText.startsWith("{")) {
+            val obj = JSONObject(cleanText)
+            obj.optJSONArray("songs") ?: obj.optJSONArray("tracks") ?: JSONArray()
+        } else {
+            JSONArray()
+        }
+
         val tracks = mutableListOf<RadioTrack>()
         for (i in 0 until jsonArray.length()) {
             val obj = jsonArray.getJSONObject(i)
-            val title = obj.optString("title", "").trim()
-            val artist = obj.optString("artist", "").trim()
+            val title = obj.optString("title", "").ifBlank { obj.optString("trackName", "") }.trim()
+            val artist = obj.optString("artist", "").ifBlank { obj.optString("artistName", "") }.trim()
             if (title.isBlank() && artist.isBlank()) continue
             val reason = obj.optString("reason", "Curated by AI Radio")
             val searchQuery = obj.optString("searchQuery", "$title $artist").trim().ifBlank { "$title $artist" }

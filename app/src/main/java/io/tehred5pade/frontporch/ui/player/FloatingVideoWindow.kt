@@ -3,7 +3,7 @@ package io.tehred5pade.frontporch.ui.player
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.combinedClickable
-import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.WindowInsets
@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -23,8 +24,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -39,12 +43,14 @@ import io.tehred5pade.frontporch.data.local.WatchProgressRepository
 import okhttp3.OkHttpClient
 import kotlin.math.roundToInt
 
-private val FloatingWidth = 244.dp
-private val FloatingHeight = FloatingWidth * (9f / 16f)
+private val DefaultFloatingWidth = 244.dp
+private val MinFloatingWidth = 180.dp
+private val MaxFloatingWidth = 380.dp
 
 /**
- * Compact draggable video surface. Tapping it promotes the same video to the normal
- * player (with comments in portrait, fullscreen in landscape).
+ * Compact, resizable floating video surface. Tapping it promotes the same video to the normal
+ * player (with comments in portrait, fullscreen in landscape). Pinching or double-tapping
+ * resizes the floating window.
  */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -74,8 +80,14 @@ fun FloatingVideoWindow(
     BackHandler { onClose() }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val widthPx = with(density) { FloatingWidth.toPx() }
-        val heightPx = with(density) { FloatingHeight.toPx() }
+        var currentWidthDp by remember { mutableStateOf(DefaultFloatingWidth) }
+        val currentHeightDp = currentWidthDp * (9f / 16f)
+
+        val widthPx = with(density) { currentWidthDp.toPx() }
+        val heightPx = with(density) { currentHeightDp.toPx() }
+        val minWidthPx = with(density) { MinFloatingWidth.toPx() }
+        val maxWidthPx = with(density) { MaxFloatingWidth.toPx() }
+
         val topInsetPx = with(density) {
             WindowInsets.statusBars.asPaddingValues().calculateTopPadding().toPx()
         }
@@ -102,14 +114,21 @@ fun FloatingVideoWindow(
                         y = offsetY.floatValue.roundToInt()
                     )
                 }
-                .size(FloatingWidth, FloatingHeight)
+                .size(currentWidthDp, currentHeightDp)
                 .shadow(12.dp, RoundedCornerShape(14.dp))
                 .clip(RoundedCornerShape(14.dp))
                 .pointerInput(Unit) {
-                    detectDragGestures { _, dragAmount ->
-                        offsetX.floatValue = (offsetX.floatValue + dragAmount.x).coerceIn(0f, maxX)
-                        offsetY.floatValue = (offsetY.floatValue + dragAmount.y)
-                            .coerceIn(topInsetPx, maxY)
+                    detectTransformGestures { _, pan, zoom, _ ->
+                        // Pinch to resize
+                        if (zoom != 1f) {
+                            val newWidthPx = (widthPx * zoom).coerceIn(minWidthPx, maxWidthPx)
+                            currentWidthDp = with(density) { newWidthPx.toDp() }
+                        }
+                        // Drag to reposition
+                        if (pan.x != 0f || pan.y != 0f) {
+                            offsetX.floatValue = (offsetX.floatValue + pan.x).coerceIn(0f, maxX)
+                            offsetY.floatValue = (offsetY.floatValue + pan.y).coerceIn(topInsetPx, maxY)
+                        }
                     }
                 }
         ) {
@@ -133,7 +152,6 @@ fun FloatingVideoWindow(
                     fallbackChannel = channelName,
                     embeddedMode = true,
                     showExpandedControls = false,
-                    // The floating mini window has no gesture controls.
                     playerGesturesEnabled = false,
                     hasPreviousVideo = hasPreviousVideo,
                     hasNextVideo = hasNextVideo,
@@ -144,16 +162,20 @@ fun FloatingVideoWindow(
                 )
             }
 
-            // The WebView consumes its own touches, so a transparent layer above it
-            // owns the tap-to-expand gesture. The close button below stays on top.
+            // Transparent overlay for tap-to-expand and double-tap to toggle size
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .combinedClickable(onClick = onOpenFullPlayer, onLongClick = {})
+                    .combinedClickable(
+                        onClick = onOpenFullPlayer,
+                        onDoubleClick = {
+                            currentWidthDp = if (currentWidthDp < 300.dp) 340.dp else DefaultFloatingWidth
+                        },
+                        onLongClick = {}
+                    )
             )
 
-            // Small label makes the tap-to-expand behavior discoverable without
-            // covering the video itself.
+            // Small title label
             Text(
                 text = title,
                 color = Color.White,
@@ -162,21 +184,41 @@ fun FloatingVideoWindow(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier
                     .align(Alignment.BottomStart)
-                    .padding(start = 8.dp, end = 40.dp, bottom = 5.dp)
+                    .padding(start = 8.dp, end = 64.dp, bottom = 5.dp)
             )
 
-            IconButton(
-                onClick = onClose,
+            // Action buttons: Expand & Close
+            Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
                     .padding(2.dp)
-                    .size(32.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = "Close pop-up player",
-                    tint = Color.White
-                )
+                IconButton(
+                    onClick = onOpenFullPlayer,
+                    modifier = Modifier.size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.OpenInFull,
+                        contentDescription = "Expand to full player",
+                        tint = Color.White,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+
+                IconButton(
+                    onClick = onClose,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(start = 28.dp)
+                        .size(28.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Close,
+                        contentDescription = "Close pop-up player",
+                        tint = Color.White,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
             }
         }
     }

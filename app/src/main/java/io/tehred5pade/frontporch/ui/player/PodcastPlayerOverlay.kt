@@ -10,8 +10,12 @@ import androidx.compose.animation.core.spring
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
@@ -32,13 +36,17 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.lerp
+import androidx.compose.ui.unit.sp
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -62,6 +70,10 @@ import dev.chrisbanes.haze.HazeStyle
 import dev.chrisbanes.haze.hazeEffect
 import io.tehred5pade.frontporch.ui.common.frostedGlass
 import io.tehred5pade.frontporch.data.local.WatchProgressRepository
+import io.tehred5pade.frontporch.data.lyrics.LrcLibLyricsClient
+import io.tehred5pade.frontporch.data.lyrics.SyncedLyricLine
+import io.tehred5pade.frontporch.data.lyrics.SyncedLyrics
+import io.tehred5pade.frontporch.data.lyrics.SyncedLyricsParser
 import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import io.tehred5pade.frontporch.player.ResolveResult
@@ -147,6 +159,7 @@ val preloadLoadControl: DefaultLoadControl
  * through the preloaded section while the rest streams. Only the phone player
  * path uses it; the car service's resolving factory is left uncached.
  */
+@OptIn(androidx.media3.common.util.UnstableApi::class)
 private object MusicStreamCache {
     @Volatile
     private var instance: SimpleCache? = null
@@ -654,7 +667,11 @@ fun buildMusicastExoPlayer(
     okHttpClient: OkHttpClient = sharedMusicHttpClient,
     extractorUserAgent: String = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     dataSourceFactoryOverride: DataSource.Factory? = null,
-    loadControl: LoadControl = musicLoadControl
+    loadControl: LoadControl = musicLoadControl,
+    // Standby (next-track) players pass false so starting them for a crossfade
+    // does not steal audio focus from — and pause — the outgoing player. Focus
+    // handling is enabled on the standby at adoption time instead.
+    handleAudioFocus: Boolean = true
 ): ExoPlayer {
     // The override (car service's resolving factory) is used as-is; the phone
     // players go through the shared disk cache so preloads can be reused.
@@ -674,72 +691,12 @@ fun buildMusicastExoPlayer(
                 .setUsage(C.USAGE_MEDIA)
                 .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
                 .build(),
-            /* handleAudioFocus = */ true
+            handleAudioFocus
         )
         .setHandleAudioBecomingNoisy(true)
+        .setWakeMode(C.WAKE_MODE_NETWORK)
         .build()
 }
-
-/** Fetches plain lyrics from LRCLIB; returns null when the service has no match. */
-private fun cleanLyricsField(value: String): String {
-    return value
-        .replace(Regex("\\s*\\((?i)(official|lyrics?|audio|video|hd|hq|remaster(ed)?|visualizer|music video|live|feat\\.?[^)]*)\\)"), "")
-        .replace(Regex("\\s*\\[(?i)(official|lyrics?|audio|video|hd|hq|remaster(ed)?|visualizer|music video|live|feat\\.?[^\\]]*)\\]"), "")
-        .replace(Regex("(?i)\\s*(official|lyrics?|audio|music)\\s+video\\s*$"), "")
-        .replace(Regex("(?i)\\s+feat\\.?\\s+.*$"), "")
-        .replace(Regex("\\s+"), " ")
-        .trim()
-        .trim('-', '|', ':')
-        .trim()
-}
-
-private fun parseLyricsBody(body: JSONObject): String? {
-    return body.optString("plainLyrics").takeIf { it.isNotBlank() }
-        ?: body.optString("syncedLyrics").takeIf { it.isNotBlank() }
-            ?.lines()
-            ?.joinToString("\n") { line -> line.substringAfterLast("]").trim() }
-            ?.takeIf { it.isNotBlank() }
-}
-
-private fun fetchLyrics(title: String, artist: String, client: OkHttpClient): String? = runCatching {
-    val cleanTitle = cleanLyricsField(title).ifBlank { title.trim() }
-    val cleanArtist = cleanLyricsField(artist).ifBlank { artist.trim() }
-    val variants = linkedSetOf(
-        cleanTitle to cleanArtist,
-        title.trim() to artist.trim(),
-        cleanTitle to ""
-    ).filter { it.first.isNotBlank() }
-
-    // 1) Exact match endpoint.
-    for ((t, a) in variants) {
-        val url = "https://lrclib.net/api/get?track_name=${Uri.encode(t)}&artist_name=${Uri.encode(a)}"
-        val request = Request.Builder().url(url).header("User-Agent", "FrontPorch/1.0 (https://github.com/)").build()
-        client.newCall(request).execute().use { response ->
-            if (response.isSuccessful) {
-                val body = JSONObject(response.body?.string().orEmpty())
-                parseLyricsBody(body)?.let { return@runCatching it }
-            }
-        }
-    }
-
-    // 2) Search fallback (handles slight title/artist mismatches).
-    for ((t, a) in variants) {
-        val q = listOf(t, a).filter { it.isNotBlank() }.joinToString(" ")
-        val url = "https://lrclib.net/api/search?q=${Uri.encode(q)}"
-        val request = Request.Builder().url(url).header("User-Agent", "FrontPorch/1.0 (https://github.com/)").build()
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) return@use
-            val arr = org.json.JSONArray(response.body?.string().orEmpty())
-            for (i in 0 until minOf(arr.length(), 5)) {
-                val item = arr.optJSONObject(i) ?: continue
-                val lyrics = parseLyricsBody(item) ?: continue
-                return@runCatching lyrics
-            }
-        }
-    }
-
-    null
-}.getOrNull()
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable
@@ -761,6 +718,9 @@ fun PodcastPlayerOverlay(
     okHttpClient: OkHttpClient? = null,
     preferredAudioLanguage: String = "auto",
     musicQuality: MusicQuality = MusicQuality.HIGH,
+    gaplessPlaybackEnabled: Boolean = true,
+    crossfadeEnabled: Boolean = true,
+    crossfadeDurationMs: Long = 2_000L,
     isMusicTrack: Boolean = false,
     isMinimized: Boolean = false,
     onMinimizedChange: (Boolean) -> Unit,
@@ -768,9 +728,7 @@ fun PodcastPlayerOverlay(
     onExitPlayback: (positionMs: Long, durationMs: Long) -> Unit = { _, _ -> },
     onClosePlayer: () -> Unit,
     isLiked: Boolean = false,
-    isDisliked: Boolean = false,
     onLikeChanged: (Boolean) -> Unit = {},
-    onDislikeChanged: (Boolean) -> Unit = {},
     onDownloadTrack: (() -> Unit)? = null,
     onPreviousTrack: () -> Unit = {},
     onNextTrack: () -> Unit = {},
@@ -782,8 +740,11 @@ fun PodcastPlayerOverlay(
     // share the same URL (and therefore the same disk-cache entry).
     nextTrackVideoId: String? = null,
     nextTrackMediaUrl: String? = null,
+    nextTrackStartAtMs: Long = 0L,
     onPlaybackEnded: () -> Unit = {},
-    onStartRadio: (String) -> Unit = {}
+    onStartRadio: (String) -> Unit = {},
+    onOpenListenTogether: (() -> Unit)? = null,
+    listenTogetherActive: Boolean = false
 ) {
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
@@ -810,7 +771,8 @@ fun PodcastPlayerOverlay(
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
     var showLyrics by remember(videoId) { mutableStateOf(false) }
-    var lyrics by remember(videoId) { mutableStateOf<String?>(null) }
+    var syncedLyrics by remember(videoId) { mutableStateOf<SyncedLyrics?>(null) }
+    var lyricsMessage by remember(videoId) { mutableStateOf<String?>(null) }
     var isFetchingLyrics by remember(videoId) { mutableStateOf(false) }
     val lyricsClient = remember(okHttpClient) {
         (okHttpClient ?: sharedMusicHttpClient).newBuilder()
@@ -819,6 +781,7 @@ fun PodcastPlayerOverlay(
             .callTimeout(12, java.util.concurrent.TimeUnit.SECONDS)
             .build()
     }
+    val lrcLibLyricsClient = remember(lyricsClient) { LrcLibLyricsClient(lyricsClient) }
     // Resolving the stream URL is a metadata call and must not inherit the long streaming
     // read timeout; ExoPlayer itself keeps the original media client below.
     val metadataClient = remember(okHttpClient) {
@@ -829,13 +792,14 @@ fun PodcastPlayerOverlay(
             .build()
     }
 
-    LaunchedEffect(showLyrics, videoId, title, channelName) {
-        if (!showLyrics) return@LaunchedEffect
+    val lyricsDurationSeconds = (durationMs / 1_000L).toInt().takeIf { it in 1..3600 }
+    LaunchedEffect(showLyrics, videoId, title, channelName, lyricsDurationSeconds) {
+        if (!showLyrics || !isMusicTrack) return@LaunchedEffect
         val offlineNotice = "This is downloaded audio. Connect to the internet to view lyrics."
-        if (lyrics == offlineNotice) {
-            lyrics = null
+        if (lyricsMessage == offlineNotice) {
+            lyricsMessage = null
         }
-        if (lyrics != null || isFetchingLyrics) return@LaunchedEffect
+        if (syncedLyrics != null || isFetchingLyrics) return@LaunchedEffect
 
         val cm = context.getSystemService(android.net.ConnectivityManager::class.java)
         val net = cm?.activeNetwork
@@ -843,15 +807,28 @@ fun PodcastPlayerOverlay(
         val hasNetwork = caps != null && caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
 
         if (!hasNetwork) {
-            lyrics = offlineNotice
+            lyricsMessage = offlineNotice
             return@LaunchedEffect
         }
 
         isFetchingLyrics = true
-        lyrics = withContext(Dispatchers.IO) {
-            fetchLyrics(title, channelName, lyricsClient)
+        try {
+            syncedLyrics = withContext(Dispatchers.IO) {
+                try {
+                    lrcLibLyricsClient.fetch(
+                        title = title,
+                        artist = channelName,
+                        durationSeconds = lyricsDurationSeconds
+                    )
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } finally {
+            isFetchingLyrics = false
         }
-        isFetchingLyrics = false
     }
 
     val onPlaybackEndedRef = rememberUpdatedState(onPlaybackEnded)
@@ -860,6 +837,10 @@ fun PodcastPlayerOverlay(
     val trackIdentityRef = rememberUpdatedState(videoId to isMusicTrack)
     val nextTrackIdRef = rememberUpdatedState(nextTrackVideoId)
     val nextTrackUrlRef = rememberUpdatedState(nextTrackMediaUrl)
+    val nextTrackStartAtRef = rememberUpdatedState(nextTrackStartAtMs)
+    val gaplessEnabledRef = rememberUpdatedState(gaplessPlaybackEnabled)
+    val crossfadeEnabledRef = rememberUpdatedState(crossfadeEnabled)
+    val crossfadeDurationRef = rememberUpdatedState(crossfadeDurationMs)
     var consecutiveErrors by remember { mutableIntStateOf(0) }
 
     // Prefetched innertube URLs can go stale before a queued track actually starts. Give a
@@ -881,17 +862,99 @@ fun PodcastPlayerOverlay(
     // so the 200ms progress loop can't pile up duplicate preload attempts.
     var preloadPlayer by remember { mutableStateOf<ExoPlayer?>(null) }
     var preloadForId by remember { mutableStateOf<String?>(null) }
+    // Gapless/crossfade transition state. preloadPlayer doubles as the standby
+    // player for nextTrackVideoId when gapless/crossfade is enabled for music.
+    var standbyResumeMs by remember { mutableLongStateOf(0L) }
+    var crossfadeOutId by remember { mutableStateOf<String?>(null) }
+    var crossfadeStandbyStartMs by remember { mutableLongStateOf(0L) }
+    fun createMainPlayerListener(player: ExoPlayer): Player.Listener =
+        object : Player.Listener {
+            override fun onPlaybackStateChanged(playbackState: Int) {
+                if (playbackState == Player.STATE_ENDED) {
+                    player.pause()
+                    player.playWhenReady = false
+                    onPlaybackEndedRef.value.invoke()
+                }
+            }
+
+            override fun onIsPlayingChanged(playing: Boolean) {
+                PlaybackSessionHolder.updatePlayState(playing)
+                if (playing) {
+                    consecutiveErrors = 0
+                    retriedThisTrack = false
+                    recreatedThisTrack = false
+                }
+            }
+
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                android.util.Log.e("PodcastPlayerOverlay", "Player error: ${error.errorCodeName} (${error.errorCode})", error)
+                PlaybackSessionHolder.updatePlayState(false)
+
+                val (currentId, musicTrack) = trackIdentityRef.value
+                if (musicTrack && !retriedThisTrack && currentId.isNotBlank()) {
+                    retriedThisTrack = true
+                    forceFreshResolution = true
+                    resolveNonce++
+                    return
+                }
+
+                consecutiveErrors++
+                if (consecutiveErrors <= 5 && hasNextTrackState.value) {
+                    onPlaybackEndedRef.value.invoke()
+                }
+            }
+        }
+
+    var activeExoPlayerState by remember(context, playerGeneration) {
+        mutableStateOf<ExoPlayer?>(null)
+    }
+
+    if (activeExoPlayerState == null) {
+        val initialPlayer = buildMusicastExoPlayer(context, okHttpClient ?: sharedMusicHttpClient)
+        initialPlayer.addListener(createMainPlayerListener(initialPlayer))
+        activeExoPlayerState = initialPlayer
+    }
+
+    val exoPlayer: ExoPlayer = activeExoPlayerState!!
+
     LaunchedEffect(videoId) {
         forceFreshResolution = false
         retriedThisTrack = false
         recreatedThisTrack = false
         consecutiveErrors = 0
-        // Progress state is shared across tracks; clear the previous song's values. The
-        // progress loop repopulates them from the player within one tick.
+        // Progress state is shared across tracks; clear the previous song's values.
         positionMs = 0L
         durationMs = 0L
         isScrubbing = false
         scrubFraction = 0f
+
+        // Adopt standby player if available for gapless/crossfade
+        val standby = preloadPlayer
+        if (standby != null && preloadForId == videoId) {
+            preloadPlayer = null
+            preloadForId = null
+            crossfadeOutId = null
+            standby.volume = 1f
+            val oldPlayer = activeExoPlayerState
+            activeExoPlayerState = standby
+            PlaybackSessionHolder.clearStandbyPlayer(standby)
+            PlaybackSessionHolder.attachOfflinePlayer(
+                context = context,
+                exoPlayer = standby,
+                videoId = videoId,
+                title = title,
+                channelName = channelName,
+                kind = if (isMusicTrack) PlaybackSessionHolder.PlaybackKind.MUSIC else PlaybackSessionHolder.PlaybackKind.PODCAST,
+                isLiked = isLiked,
+            )
+            if (!standby.isPlaying) {
+                standby.play()
+            }
+            if (oldPlayer != null && oldPlayer !== standby) {
+                runCatching { oldPlayer.stop() }
+                runCatching { oldPlayer.release() }
+            }
+        }
     }
 
     // Drop a preload once it no longer targets the upcoming track (normal
@@ -899,74 +962,14 @@ fun PodcastPlayerOverlay(
     // target). The buffered bytes stay in the disk cache either way.
     LaunchedEffect(videoId, nextTrackVideoId) {
         val target = preloadForId
-        if (target != null && target != nextTrackVideoId) {
+        // Keep a standby whose target just became current: the load effect below
+        // adopts it for gapless/crossfade playback before anything releases it.
+        if (target != null && target != nextTrackVideoId && target != videoId) {
+            PlaybackSessionHolder.clearStandbyPlayer(preloadPlayer)
             preloadPlayer?.release()
             preloadPlayer = null
             preloadForId = null
-        }
-    }
-
-    // Reuse one player for every track in the queue. Recreating it per videoId meant the
-    // background auto-advance path had to wait for a recomposition that never arrives while
-    // the activity is stopped.
-    val exoPlayer = remember(context, playerGeneration) {
-        val client = okHttpClient ?: sharedMusicHttpClient
-        val player = buildMusicastExoPlayer(context, client)
-        player.also { p ->
-            p.setWakeMode(C.WAKE_MODE_NETWORK)
-            p.playWhenReady = true
-            p.repeatMode = Player.REPEAT_MODE_OFF
-            p.addListener(object : Player.Listener {
-                override fun onPlaybackStateChanged(playbackState: Int) {
-                    if (playbackState == Player.STATE_ENDED) {
-                        p.pause()
-                        p.playWhenReady = false
-                        onPlaybackEndedRef.value.invoke()
-                    }
-                }
-
-                override fun onIsPlayingChanged(playing: Boolean) {
-                    PlaybackSessionHolder.updatePlayState(playing)
-                    if (playing) {
-                        consecutiveErrors = 0
-                        // A track that actually plays earns a fresh stream retry for a
-                        // later mid-stream failure. This also covers background-swapped
-                        // tracks, whose LaunchedEffect(videoId) reset never runs while
-                        // the activity is stopped.
-                        retriedThisTrack = false
-                        recreatedThisTrack = false
-                    }
-                }
-
-                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
-                    android.util.Log.e("PodcastPlayerOverlay", "Player error: ${error.errorCodeName} (${error.errorCode})", error)
-                    PlaybackSessionHolder.updatePlayState(false)
-
-                    // First failure of a music track: resolve the stream again instead of
-                    // skipping. This covers stale prefetched URLs and transient failures.
-                    val (currentId, musicTrack) = trackIdentityRef.value
-                    if (musicTrack && !retriedThisTrack && currentId.isNotBlank()) {
-                        retriedThisTrack = true
-                        if (!PlaybackSessionHolder.isAppForeground) {
-                            // Background: composition is frozen, so the fresh-resolution
-                            // effect below cannot rerun for this (stale) track. Let the
-                            // queue advance instead; MainActivity swaps the next track
-                            // onto the live player directly. Setting forceFresh here
-                            // used to leak into whatever track was current on return.
-                            onPlaybackEndedRef.value.invoke()
-                        } else {
-                            forceFreshResolution = true
-                            resolveNonce++
-                        }
-                        return
-                    }
-
-                    consecutiveErrors++
-                    if (consecutiveErrors <= 5 && hasNextTrackState.value) {
-                        onPlaybackEndedRef.value.invoke()
-                    }
-                }
-            })
+            crossfadeOutId = null
         }
     }
 
@@ -975,7 +978,10 @@ fun PodcastPlayerOverlay(
     // play button can always recover the current track instead of staying silent.
     val togglePlayPause: () -> Unit = {
         when {
-            exoPlayer.isPlaying -> exoPlayer.pause()
+            exoPlayer.isPlaying -> {
+                exoPlayer.pause()
+                preloadPlayer?.let { if (it.isPlaying) it.pause() }
+            }
             exoPlayer.playbackState == Player.STATE_ENDED &&
                 exoPlayer.currentMediaItem?.mediaId == videoId -> {
                 exoPlayer.seekTo(0)
@@ -988,7 +994,10 @@ fun PodcastPlayerOverlay(
                 forceFreshResolution = true
                 resolveNonce++
             }
-            else -> exoPlayer.play()
+            else -> {
+                exoPlayer.play()
+                preloadPlayer?.let { if (crossfadeOutId != null && !it.isPlaying) it.play() }
+            }
         }
     }
 
@@ -1217,7 +1226,6 @@ fun PodcastPlayerOverlay(
                 PlaybackSessionHolder.PlaybackKind.PODCAST
             },
             isLiked = isLiked,
-            isDisliked = isDisliked
         )
       } catch (e: CancellationException) {
         throw e
@@ -1276,36 +1284,53 @@ fun PodcastPlayerOverlay(
                 val player = buildMusicastExoPlayer(
                     context,
                     okHttpClient ?: sharedMusicHttpClient,
-                    loadControl = preloadLoadControl
+                    loadControl = preloadLoadControl,
+                    handleAudioFocus = true
                 )
+                player.addListener(createMainPlayerListener(player))
                 player.setMediaItem(
                     MediaItem.Builder().setMediaId(nextId).setUri(Uri.parse(url)).build()
                 )
                 player.prepare()
                 preloadPlayer = player
+                PlaybackSessionHolder.setStandbyPlayer(player, nextId)
             }
         }
     }
 
     // Once the preload player has its ~30s (or a short track's entirety), its
-    // job is done: release it so it holds no codec/resources. The bytes remain
-    // in the disk cache for the main player to pick up.
+    // job is done. Retain standby player in memory for background auto-advance / track transitions.
     fun checkPreloadComplete() {
-        val player = preloadPlayer ?: return
-        val targetDuration = player.duration
-        val buffered = player.bufferedPosition
-        if (buffered < 0L) return
-        val done = buffered >= NEXT_TRACK_PRELOAD_MS ||
-            (targetDuration > 0L && buffered >= targetDuration - 1_000L)
-        if (done) {
-            player.release()
-            preloadPlayer = null
+        // Retain preloaded standby player in memory so lockscreen / background track transitions start instantly.
+    }
+
+    val handleNextTrack: () -> Unit = {
+        val standby = preloadPlayer
+        val nextId = nextTrackVideoId
+        if (isMusicTrack && crossfadeEnabled && crossfadeDurationMs > 0 && standby != null && preloadForId == nextId) {
+            scope.launch {
+                val duration = 1000L
+                val startTime = System.currentTimeMillis()
+                while (true) {
+                    val elapsed = System.currentTimeMillis() - startTime
+                    val progress = (elapsed.toFloat() / duration.toFloat()).coerceIn(0f, 1f)
+                    val (outGain, inGain) = crossfadeGains(progress)
+                    exoPlayer.volume = outGain
+                    standby.volume = inGain
+                    if (!standby.isPlaying) standby.play()
+                    if (progress >= 1f) break
+                    delay(50L)
+                }
+                onNextTrack()
+            }
+        } else {
+            onNextTrack()
         }
     }
 
     LaunchedEffect(exoPlayer) {
         while (true) {
-            delay(200L)
+            delay(100L)
             if (!isScrubbing) {
                 val duration = exoPlayer.duration
                 val current = exoPlayer.currentPosition.coerceAtLeast(0L)
@@ -1323,12 +1348,37 @@ fun PodcastPlayerOverlay(
                     hasPrevious = hasPreviousTrackState.value,
                     bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 )
-                // Whole-song buffering means "current fully buffered" happens
-                // well before the song ends, which is when next-track preload
-                // kicks in; checkPreloadComplete retires the preload player
-                // once its 30s are safely in the disk cache.
+
                 maybePreloadNextTrack()
                 checkPreloadComplete()
+
+                if (isMusicTrack && (gaplessEnabledRef.value || crossfadeEnabledRef.value)) {
+                    val requestedFadeMs = crossfadeDurationRef.value
+                    val fadeMs = effectiveCrossfadeMs(
+                        enabled = crossfadeEnabledRef.value,
+                        requestedFadeMs = requestedFadeMs,
+                        durationMs = duration
+                    )
+                    val nextId = nextTrackIdRef.value
+                    val standby = preloadPlayer
+
+                    if (fadeMs > 0L && duration > 0L && current >= (duration - fadeMs) && standby != null && preloadForId == nextId) {
+                        val progress = crossfadeProgress(current, duration, fadeMs)
+                        val (outGain, inGain) = crossfadeGains(progress)
+                        exoPlayer.volume = outGain
+                        standby.volume = inGain
+                        if (!standby.isPlaying && progress < 1.0f) {
+                            standby.play()
+                            crossfadeOutId = trackIdentityRef.value.first
+                            PlaybackSessionHolder.setStandbyPlayer(standby, nextId)
+                        }
+                        if (progress >= 1.0f || exoPlayer.playbackState == Player.STATE_ENDED) {
+                            onPlaybackEndedRef.value.invoke()
+                        }
+                    } else if (crossfadeOutId == null && !isScrubbing) {
+                        exoPlayer.volume = 1f
+                    }
+                }
             }
         }
     }
@@ -1450,11 +1500,9 @@ fun PodcastPlayerOverlay(
                 glassStyle = glassStyle,
                 isMusicTrack = isMusicTrack,
                 isLiked = isLiked,
-                isDisliked = isDisliked,
                 onLikeChanged = onLikeChanged,
-                onDislikeChanged = onDislikeChanged,
                 onPreviousTrack = onPreviousTrack,
-                onNextTrack = onNextTrack,
+                onNextTrack = handleNextTrack,
                 onClick = { settleCollapse(0f) },
                 onPlayPauseClick = {
                     togglePlayPause()
@@ -1507,17 +1555,28 @@ fun PodcastPlayerOverlay(
                     isScrubbing = isScrubbing,
                     scrubFraction = scrubFraction,
                     isLiked = isLiked,
-                    isDisliked = isDisliked,
                     isMusicTrack = isMusicTrack,
                     showLyrics = showLyrics,
-                    lyrics = lyrics,
+                    lyrics = syncedLyrics,
+                    lyricsMessage = lyricsMessage,
                     isFetchingLyrics = isFetchingLyrics,
+                    lyricsPositionMsProvider = {
+                        if (isScrubbing) {
+                            (scrubFraction * durationMs).toLong()
+                        } else {
+                            exoPlayer.currentPosition.coerceAtLeast(0L)
+                        }
+                    },
+                    onSeekToLyricsPosition = { targetMs ->
+                        val target = targetMs.coerceAtLeast(0L)
+                        exoPlayer.seekTo(target)
+                        positionMs = target
+                    },
                     onToggleLyrics = { showLyrics = !showLyrics },
                     onLikeChanged = onLikeChanged,
-                    onDislikeChanged = onDislikeChanged,
                     onDownloadTrack = onDownloadTrack,
                     onPreviousTrack = onPreviousTrack,
-                    onNextTrack = onNextTrack,
+                    onNextTrack = handleNextTrack,
                     onStartRadio = onStartRadio,
                     onPlayPauseClick = {
                         togglePlayPause()
@@ -1542,7 +1601,9 @@ fun PodcastPlayerOverlay(
                     onClose = onClosePlayer,
                     onStopPlayback = onClosePlayer,
                     showCloseButton = false,
-                    isLandscapeLayout = true
+                    isLandscapeLayout = true,
+                    onOpenListenTogether = onOpenListenTogether,
+                    listenTogetherActive = listenTogetherActive
                 )
             }
         }
@@ -1643,17 +1704,28 @@ fun PodcastPlayerOverlay(
                             isScrubbing = isScrubbing,
                             scrubFraction = scrubFraction,
                             isLiked = isLiked,
-                            isDisliked = isDisliked,
                             isMusicTrack = isMusicTrack,
                             showLyrics = showLyrics,
-                            lyrics = lyrics,
+                            lyrics = syncedLyrics,
+                            lyricsMessage = lyricsMessage,
                             isFetchingLyrics = isFetchingLyrics,
+                            lyricsPositionMsProvider = {
+                                if (isScrubbing) {
+                                    (scrubFraction * durationMs).toLong()
+                                } else {
+                                    exoPlayer.currentPosition.coerceAtLeast(0L)
+                                }
+                            },
+                            onSeekToLyricsPosition = { targetMs ->
+                                val target = targetMs.coerceAtLeast(0L)
+                                exoPlayer.seekTo(target)
+                                positionMs = target
+                            },
                             onToggleLyrics = { showLyrics = !showLyrics },
                             onLikeChanged = onLikeChanged,
-                            onDislikeChanged = onDislikeChanged,
                             onDownloadTrack = onDownloadTrack,
                             onPreviousTrack = onPreviousTrack,
-                            onNextTrack = onNextTrack,
+                            onNextTrack = handleNextTrack,
                             onStartRadio = onStartRadio,
                             onPlayPauseClick = {
                                 togglePlayPause()
@@ -1676,7 +1748,9 @@ fun PodcastPlayerOverlay(
                                 isScrubbing = false
                             },
                             onClose = { settleCollapse(1f) },
-                            onStopPlayback = onClosePlayer
+                            onStopPlayback = onClosePlayer,
+                            onOpenListenTogether = onOpenListenTogether,
+                            listenTogetherActive = listenTogetherActive
                     )
                 }
             }
@@ -1699,11 +1773,9 @@ fun PodcastPlayerOverlay(
                         glassStyle = glassStyle,
                         isMusicTrack = isMusicTrack,
                         isLiked = isLiked,
-                        isDisliked = isDisliked,
                         onLikeChanged = onLikeChanged,
-                        onDislikeChanged = onDislikeChanged,
                         onPreviousTrack = onPreviousTrack,
-                        onNextTrack = onNextTrack,
+                        onNextTrack = handleNextTrack,
                         onClick = { settleCollapse(0f) },
                         onPlayPauseClick = {
                             togglePlayPause()
@@ -1728,14 +1800,15 @@ fun ExpandedPodcastContent(
     isScrubbing: Boolean,
     scrubFraction: Float,
     isLiked: Boolean,
-    isDisliked: Boolean,
     isMusicTrack: Boolean = false,
     showLyrics: Boolean,
-    lyrics: String?,
+    lyrics: SyncedLyrics?,
+    lyricsMessage: String? = null,
     isFetchingLyrics: Boolean,
+    lyricsPositionMsProvider: () -> Long = { positionMs },
+    onSeekToLyricsPosition: (Long) -> Unit = {},
     onToggleLyrics: () -> Unit,
     onLikeChanged: (Boolean) -> Unit,
-    onDislikeChanged: (Boolean) -> Unit,
     onDownloadTrack: (() -> Unit)? = null,
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
@@ -1749,9 +1822,9 @@ fun ExpandedPodcastContent(
     onClose: () -> Unit,
     onStopPlayback: () -> Unit,
     showCloseButton: Boolean = true,
-    // Landscape panel has more vertical room (full height, single-line title
-    // row): tighter padding and a bigger artwork cap give the space to the art.
-    isLandscapeLayout: Boolean = false
+    isLandscapeLayout: Boolean = false,
+    onOpenListenTogether: (() -> Unit)? = null,
+    listenTogetherActive: Boolean = false
 ) {
     Column(
         modifier = Modifier
@@ -1788,22 +1861,17 @@ fun ExpandedPodcastContent(
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.surfaceVariant
                 ) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        if (isFetchingLyrics) {
-                            CircularProgressIndicator(modifier = Modifier.size(32.dp))
-                        } else {
-                            Text(
-                                text = lyrics ?: "Lyrics are not available for this song.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .verticalScroll(rememberScrollState())
-                                    .padding(16.dp)
-                            )
-                        }
-                    }
+                    SyncedLyricsView(
+                        lyrics = lyrics,
+                        unavailableMessage = lyricsMessage
+                            ?: "Lyrics are not available for this song.",
+                        isFetching = isFetchingLyrics,
+                        positionMs = positionMs,
+                        isPlaying = isPlaying,
+                        positionMsProvider = lyricsPositionMsProvider,
+                        onSeekToPosition = onSeekToLyricsPosition,
+                        modifier = Modifier.fillMaxSize()
+                    )
                 }
             } else {
                 PodcastArtwork(
@@ -1841,6 +1909,22 @@ fun ExpandedPodcastContent(
                         imageVector = Icons.Default.Lyrics,
                         contentDescription = if (showLyrics) "Show album artwork" else "Show lyrics",
                         tint = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+            }
+
+            if (onOpenListenTogether != null) {
+                IconButton(
+                    onClick = onOpenListenTogether,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(end = if (isMusicTrack) 48.dp else 4.dp, top = 4.dp)
+                        .background(if (listenTogetherActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface.copy(alpha = 0.7f), CircleShape)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Group,
+                        contentDescription = "Listen Together",
+                        tint = if (listenTogetherActive) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface
                     )
                 }
             }
@@ -1987,18 +2071,9 @@ fun ExpandedPodcastContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (isMusicTrack) {
-                IconButton(onClick = { onDislikeChanged(!isDisliked) }, modifier = Modifier.size(44.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.ThumbDown,
-                        contentDescription = "Dislike",
-                        tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(22.dp)
-                    )
-                }
-            } else {
-                Spacer(modifier = Modifier.size(44.dp))
-            }
+            // Spacer keeps the transport row centered; the single heart
+            // toggle lives on the right (music tracks only).
+            Spacer(modifier = Modifier.size(44.dp))
             Row(verticalAlignment = Alignment.CenterVertically) {
                 IconButton(onClick = onPreviousTrack, modifier = Modifier.size(44.dp)) {
                     Icon(imageVector = Icons.Default.SkipPrevious, contentDescription = "Previous track", tint = MaterialTheme.colorScheme.onSurface, modifier = Modifier.size(26.dp))
@@ -2032,10 +2107,10 @@ fun ExpandedPodcastContent(
             if (isMusicTrack) {
                 IconButton(onClick = { onLikeChanged(!isLiked) }, modifier = Modifier.size(44.dp)) {
                     Icon(
-                        imageVector = Icons.Default.ThumbUp,
-                        contentDescription = "Like",
-                        tint = if (isLiked) Color(0xFF4CAF50) else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(28.dp)
+                        imageVector = Icons.Default.Favorite,
+                        contentDescription = if (isLiked) "Unlike" else "Like",
+                        tint = if (isLiked) Color(0xFFFA243C) else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(24.dp)
                     )
                 }
             } else {
@@ -2057,9 +2132,7 @@ fun MiniPodcastBar(
     glassStyle: HazeStyle,
     isMusicTrack: Boolean,
     isLiked: Boolean,
-    isDisliked: Boolean,
     onLikeChanged: (Boolean) -> Unit,
-    onDislikeChanged: (Boolean) -> Unit,
     onPreviousTrack: () -> Unit,
     onNextTrack: () -> Unit,
     onClick: () -> Unit,
@@ -2144,22 +2217,7 @@ fun MiniPodcastBar(
                     )
                 }
 
-                // 2. Thumbs Down (YouTube Music only)
-                if (isMusicTrack) {
-                    IconButton(
-                        onClick = { onDislikeChanged(!isDisliked) },
-                        modifier = Modifier.size(36.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.ThumbDown,
-                            contentDescription = "Dislike",
-                            tint = if (isDisliked) scheme.error else scheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
-                        )
-                    }
-                }
-
-                // 3. Previous Track
+                // 2. Previous Track
                 IconButton(onClick = onPreviousTrack, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Default.SkipPrevious,
@@ -2169,7 +2227,7 @@ fun MiniPodcastBar(
                     )
                 }
 
-                // 4. Play / Pause
+                // 3. Play / Pause
                 IconButton(onClick = onPlayPauseClick, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = if (isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
@@ -2179,7 +2237,7 @@ fun MiniPodcastBar(
                     )
                 }
 
-                // 5. Next Track
+                // 4. Next Track
                 IconButton(onClick = onNextTrack, modifier = Modifier.size(36.dp)) {
                     Icon(
                         imageVector = Icons.Default.SkipNext,
@@ -2189,17 +2247,17 @@ fun MiniPodcastBar(
                     )
                 }
 
-                // 6. Thumbs Up (YouTube Music only)
+                // 5. Heart (YouTube Music only): red = liked, gray = neutral.
                 if (isMusicTrack) {
                     IconButton(
                         onClick = { onLikeChanged(!isLiked) },
                         modifier = Modifier.size(36.dp)
                     ) {
                         Icon(
-                            imageVector = Icons.Default.ThumbUp,
-                            contentDescription = "Like",
-                            tint = if (isLiked) Color(0xFF4CAF50) else scheme.onSurfaceVariant,
-                            modifier = Modifier.size(16.dp)
+                            imageVector = Icons.Default.Favorite,
+                            contentDescription = if (isLiked) "Unlike" else "Like",
+                            tint = if (isLiked) Color(0xFFFA243C) else scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
                         )
                     }
                 }
@@ -2272,5 +2330,248 @@ private fun formatPodcastTime(ms: Long): String {
         String.format(Locale.US, "%d:%02d:%02d", hours, minutes, seconds)
     } else {
         String.format(Locale.US, "%d:%02d", minutes, seconds)
+    }
+}
+
+@Composable
+private fun SyncedLyricsView(
+    lyrics: SyncedLyrics?,
+    unavailableMessage: String,
+    isFetching: Boolean,
+    positionMs: Long,
+    isPlaying: Boolean,
+    positionMsProvider: () -> Long,
+    onSeekToPosition: (Long) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+
+    if (isFetching) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(modifier = Modifier.size(32.dp))
+        }
+        return
+    }
+
+    val currentLyrics = lyrics
+    if (currentLyrics == null) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Text(
+                text = unavailableMessage,
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+                textAlign = TextAlign.Center,
+                modifier = Modifier.padding(20.dp)
+            )
+        }
+        return
+    }
+
+    if (currentLyrics.instrumental) {
+        Box(modifier = modifier, contentAlignment = Alignment.Center) {
+            Text(
+                text = "Instrumental",
+                style = MaterialTheme.typography.titleMedium,
+                color = scheme.onSurfaceVariant
+            )
+        }
+        return
+    }
+
+    val syncedLines = currentLyrics.lines.filter { line ->
+        line.text.isNotBlank() || line.words.isNotEmpty()
+    }
+    if (syncedLines.isEmpty()) {
+        val plainLyrics = currentLyrics.plainText
+        if (plainLyrics.isBlank()) {
+            Box(modifier = modifier, contentAlignment = Alignment.Center) {
+                Text(
+                    text = unavailableMessage,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = scheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(20.dp)
+                )
+            }
+        } else {
+            Text(
+                text = plainLyrics,
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurface,
+                textAlign = TextAlign.Center,
+                modifier = modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(16.dp)
+            )
+        }
+        return
+    }
+
+    val updatedPositionProvider = rememberUpdatedState(positionMsProvider)
+    var renderedPositionMs by remember(currentLyrics) { mutableLongStateOf(positionMs) }
+    LaunchedEffect(isPlaying, updatedPositionProvider) {
+        if (!isPlaying) return@LaunchedEffect
+        while (true) {
+            renderedPositionMs = updatedPositionProvider.value()
+                .coerceAtLeast(0L)
+            delay(50L)
+        }
+    }
+    LaunchedEffect(positionMs, isPlaying) {
+        if (!isPlaying) {
+            renderedPositionMs = positionMs.coerceAtLeast(0L)
+        }
+    }
+
+    val activeIndex = SyncedLyricsParser.activeLineIndex(syncedLines, renderedPositionMs)
+    val lyricsKey = "${currentLyrics.trackName}|${currentLyrics.artistName}|${currentLyrics.durationSeconds}"
+    var wordByWord by remember(lyricsKey) { mutableStateOf(true) }
+    var followLyrics by remember(lyricsKey) { mutableStateOf(true) }
+    val listState = rememberLazyListState()
+    val density = LocalDensity.current
+
+    LaunchedEffect(listState, lyricsKey) {
+        listState.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                followLyrics = false
+            }
+        }
+    }
+    LaunchedEffect(activeIndex, followLyrics, lyricsKey) {
+        if (!followLyrics || activeIndex < 0) return@LaunchedEffect
+        // The LazyColumn already has half-viewport content padding, so the
+        // active item starts near the middle at offset 0. A small positive
+        // offset nudges it up by roughly half a line, centering the text.
+        val scrollOffsetPx = with(density) { 48.dp.roundToPx() }
+        listState.animateScrollToItem(activeIndex, scrollOffsetPx)
+    }
+
+    BoxWithConstraints(modifier = modifier) {
+        val edgePadding = maxHeight / 2
+        LazyColumn(
+            state = listState,
+            modifier = Modifier.fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = edgePadding),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            itemsIndexed(
+                items = syncedLines,
+                key = { index, line -> "${line.startMs}_$index" }
+            ) { index, line ->
+                val isActive = index == activeIndex
+                val isPast = activeIndex >= 0 && index < activeIndex
+                val lineColor = when {
+                    isActive -> scheme.primary
+                    isPast -> scheme.onSurfaceVariant.copy(alpha = 0.62f)
+                    else -> scheme.onSurfaceVariant.copy(alpha = 0.78f)
+                }
+                Text(
+                    text = syncedLyricLineText(
+                        line = line,
+                        currentMs = renderedPositionMs,
+                        isActive = isActive,
+                        isPast = isPast,
+                        wordByWord = wordByWord
+                    ),
+                    style = MaterialTheme.typography.bodyLarge.copy(
+                        fontSize = if (isActive) 20.sp else 15.sp,
+                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Medium
+                    ),
+                    color = lineColor,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onSeekToPosition(line.startMs) }
+                        .padding(vertical = 2.dp)
+                )
+            }
+        }
+
+        Row(
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .padding(top = 8.dp)
+        ) {
+            LyricsControlChip(
+                label = "Words",
+                selected = wordByWord,
+                onClick = { wordByWord = !wordByWord }
+            )
+            if (!followLyrics) {
+                LyricsControlChip(
+                    label = "Resume sync",
+                    selected = true,
+                    onClick = { followLyrics = true }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun LyricsControlChip(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Surface(
+        shape = RoundedCornerShape(50),
+        color = if (selected) scheme.primary else scheme.surface.copy(alpha = 0.78f),
+        modifier = Modifier.clickable(onClick = onClick)
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (selected) scheme.onPrimary else scheme.onSurface,
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+        )
+    }
+}
+
+@Composable
+private fun syncedLyricLineText(
+    line: SyncedLyricLine,
+    currentMs: Long,
+    isActive: Boolean,
+    isPast: Boolean,
+    wordByWord: Boolean
+): androidx.compose.ui.text.AnnotatedString {
+    if (!wordByWord || line.text.isBlank()) {
+        return androidx.compose.ui.text.AnnotatedString(line.text)
+    }
+
+    // Real LRCLIB word timings win; estimatedWords falls back to proportional
+    // timing for ordinary line-synced LRC records.
+    val words = SyncedLyricsParser.estimatedWords(line)
+    if (words.isEmpty()) {
+        return androidx.compose.ui.text.AnnotatedString(line.text)
+    }
+
+    val scheme = MaterialTheme.colorScheme
+    val activeWordIndex = when {
+        isPast -> words.lastIndex
+        !isActive -> -1
+        else -> SyncedLyricsParser.activeWordIndex(words, currentMs)
+    }
+    return buildAnnotatedString {
+        words.forEachIndexed { index, word ->
+            val spanStyle = when {
+                isPast -> SpanStyle(color = scheme.onSurfaceVariant.copy(alpha = 0.62f))
+                !isActive -> SpanStyle(color = scheme.onSurfaceVariant.copy(alpha = 0.48f))
+                index < activeWordIndex -> SpanStyle(color = scheme.primary)
+                index == activeWordIndex -> SpanStyle(
+                    color = scheme.primary,
+                    background = scheme.primaryContainer
+                )
+                else -> SpanStyle(color = scheme.onSurfaceVariant.copy(alpha = 0.45f))
+            }
+            withStyle(spanStyle) {
+                append(word.text)
+            }
+        }
     }
 }

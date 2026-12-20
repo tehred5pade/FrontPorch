@@ -118,11 +118,25 @@ suspend fun resolveShortStreamForPlayback(
     forceInvidious: Boolean = false
 ): Result<ResolvedShortStream> = withContext(Dispatchers.IO) {
     val startedMs = System.currentTimeMillis()
-    fun logResolve(path: String) {
+    fun logResolve(path: String, kind: String = "") {
         android.util.Log.d(
             "FRONTPORCH_SHORTS",
-            "shorts resolve $videoId ${System.currentTimeMillis() - startedMs}ms path=$path"
+            "shorts resolve $videoId ${System.currentTimeMillis() - startedMs}ms path=$path$kind"
         )
+    }
+    fun streamKind(result: Result<ResolvedShortStream>): String {
+        val resolved = result.getOrNull() ?: return ""
+        val kind = when (resolved.stream) {
+            is ResolvedStream.Single -> "single"
+            is ResolvedStream.Adaptive -> "adaptive"
+        }
+        val client = when {
+            resolved.userAgent.contains("oculus") -> "vr"
+            resolved.userAgent.contains("ios.youtube") -> "ios"
+            resolved.userAgent.contains("Cobalt") -> "tv"
+            else -> "android"
+        }
+        return "/$kind-$client"
     }
     suspend fun tryDirect(): Result<ResolvedShortStream>? {
         val direct = resolveShortStream(
@@ -134,10 +148,17 @@ suspend fun resolveShortStreamForPlayback(
             targetFps
         )
         val stream = direct.getOrNull()
-        // A resolved URL can still 403 on the device (IP/session bound). Verify with a cheap
-        // 1-byte probe before handing it to ExoPlayer; that avoids a failed playback plus a
-        // slow re-resolve after the player reports the error.
-        return if (stream != null && directStreamIsPlayable(stream, app.apiHttpClient)) {
+        // A resolved URL can still 403 on the device (IP/session bound). Verify
+        // single streams with a cheap 1-byte probe before handing them to
+        // ExoPlayer; that avoids a failed playback plus a slow re-resolve after
+        // the player reports the error. Adaptive pairs skip the probe: the
+        // player error recovery already covers dead pairs, and the probe's
+        // extra round trips were pure latency on the common success path
+        // (probes also passed URLs that then 403'd in playback).
+        val playable = stream != null &&
+            (stream.stream is ResolvedStream.Adaptive ||
+                directStreamIsPlayable(stream, app.apiHttpClient))
+        return if (playable) {
             recordDirectSuccess()
             direct
         } else {
@@ -150,7 +171,7 @@ suspend fun resolveShortStreamForPlayback(
     if (!forceInvidious && !directCoolingDown) {
         val directResult = tryDirect()
         if (directResult != null) {
-            logResolve("direct")
+            logResolve("direct", streamKind(directResult))
             return@withContext directResult
         }
         // Direct cascade failed (typically bot-gate on stale clients): refresh
@@ -160,7 +181,7 @@ suspend fun resolveShortStreamForPlayback(
 
     val proxied = resolveShortStreamViaInvidious(app.apiHttpClient, videoId, maxHeight, targetFps, preferredAudioLanguage)
     if (proxied.isSuccess) {
-        logResolve(if (directCoolingDown) "invidious(cooldown)" else "invidious")
+        logResolve(if (directCoolingDown) "invidious(cooldown)" else "invidious", streamKind(proxied))
         return@withContext proxied
     }
 
@@ -168,7 +189,7 @@ suspend fun resolveShortStreamForPlayback(
     // attempt as a last resort before giving up on this Short.
     if (directCoolingDown) {
         tryDirect()?.let {
-            logResolve("directRetry")
+            logResolve("directRetry", streamKind(it))
             return@withContext it
         }
         launchFallbackVersionCheck(app)
@@ -401,11 +422,15 @@ private fun streamFromInvidiousResponse(
     val preferSpecificAudio = !AudioLanguageMatcher.isAuto(preferredAudioLanguage)
 
     // Progressive formats are already muxed and start faster than a merged adaptive pair,
-    // but they only carry the original audio, so they are skipped for a specific dub.
+    // but they only carry the original audio. The fast return happens after the
+    // adaptive scan below: safe for a specific dub only when no labeled audio
+    // track contradicts the selected language.
     var bestProgressiveUrl: String? = null
+    var bestHeight = 0
+    var hasLabeledMatchingAudio = false
+    var hasLabeledNonMatchingAudio = false
     val progressive = root.optJSONArray("formatStreams")
     if (progressive != null) {
-        var bestHeight = 0
         var bestFpsScore = -1
         for (i in 0 until progressive.length()) {
             val format = progressive.optJSONObject(i) ?: continue
@@ -419,9 +444,6 @@ private fun streamFromInvidiousResponse(
                 bestFpsScore = fpsScore
                 bestProgressiveUrl = url
             }
-        }
-        if (bestProgressiveUrl != null && !preferSpecificAudio) {
-            return ResolvedShortStream(ResolvedStream.Single(bestProgressiveUrl), captions, channelId, channelTitle, INVIDIOUS_UA, hasPreferredAudio = true)
         }
     }
 
@@ -473,6 +495,11 @@ private fun streamFromInvidiousResponse(
                 isOriginalType = isDefault,
                 isDefault = isDefault
             )
+            val labeled = !audioTrack?.optString("id").isNullOrBlank() ||
+                !audioTrack?.optString("displayName").isNullOrBlank()
+            if (labeled) {
+                if (languageScore >= 3) hasLabeledMatchingAudio = true else hasLabeledNonMatchingAudio = true
+            }
             val codecBonus = if (type.startsWith("audio/mp4") && type.contains("mp4a")) 100_000 else 0
             val audioScore = languageScore * 1_000_000 + codecBonus + bitrate
             if (audioScore > bestAudioScore) {
@@ -485,6 +512,23 @@ private fun streamFromInvidiousResponse(
                     audioTrack?.optString("displayName").isNullOrBlank()
             }
         }
+    }
+
+    // Muxed fast path (see the matching check in the direct resolver): one
+    // loader instead of a merged pair, when no labeled track contradicts the
+    // selected language and the muxed rendition is at least 720p.
+    if (bestProgressiveUrl != null && bestHeight >= 720 &&
+        (!preferSpecificAudio || !hasLabeledNonMatchingAudio)
+    ) {
+        return ResolvedShortStream(
+            ResolvedStream.Single(bestProgressiveUrl),
+            captions,
+            channelId,
+            channelTitle,
+            INVIDIOUS_UA,
+            hasPreferredAudio = true,
+            audioLanguageKnown = !preferSpecificAudio || hasLabeledMatchingAudio
+        )
     }
 
     val videoUrl = bestVideoUrl ?: smallestVideoUrl

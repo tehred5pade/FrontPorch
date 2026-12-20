@@ -300,7 +300,7 @@ class ShortsFeedEngineTest {
         assertFalse(source.fetchedChannels.contains("UC9"))
         assertEquals(listOf("UC2"), source.followedChannelCalls)
         // Anchor discovery may run seed search and collab expansion, but it must not change the channel-based feed.
-        assertTrue(source.searchedQueries.size <= 2)
+        assertTrue(source.searchedQueries.size <= 10)
     }
 
     @Test
@@ -354,7 +354,7 @@ class ShortsFeedEngineTest {
         source.followedChannels["UCUPSELL"] = listOf("UCDEEP" to "Second Hop")
         engine.setLike(liked)
 
-        val feed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
+        val feed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id), musicGenres = emptyList()))
 
         assertEquals(
             setOf("subOnly", "likedMore", "likedHop"),

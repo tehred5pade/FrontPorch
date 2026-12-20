@@ -1,11 +1,7 @@
 package io.tehred5pade.frontporch.ui.search
 
-import androidx.compose.foundation.background
-import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.padding
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.Dp
@@ -52,32 +48,15 @@ fun SearchScreen(
     ) -> Unit,
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit,
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit,
-    onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> }
+    onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> },
+    onFilterBarStateChanged: (SearchFilterBarState?) -> Unit = {}
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-    ) {
-        FrostedTopSearchBar(
-            query = query,
-            // This tab owns the search field, but opening the tab must not pop
-            // the keyboard: only user taps focus the field (like the other tabs'
-            // pinned search fields).
-            isSearchActive = false,
-            showBackButton = false,
-            hazeState = hazeState,
-            glassStyle = glassStyle,
-            onQueryChange = onQueryChange,
-            onActivateSearch = {},
-            onCloseSearch = { onQueryChange("") },
-            onSubmitSearch = {},
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding)
-                .padding(top = topContentPadding)
-        )
-
+    // The search bar floats over the results (transparent surround) instead of
+    // sitting in a Column slot on an opaque background: in a slot, scrolling
+    // thumbnails were hard-clipped in a straight line at the bar's bottom edge.
+    // The results screen reserves the bar's height in its top padding, so at
+    // rest everything sits where it did before.
+    Box(modifier = Modifier.fillMaxSize()) {
         YouTubeSearchResultsScreen(
             query = query,
             searchRepo = searchRepo,
@@ -86,7 +65,8 @@ fun SearchScreen(
             subscribedChannelIds = subscribedChannelIds,
             hazeState = hazeState,
             glassStyle = glassStyle,
-            topContentPadding = 8.dp,
+            // 52.dp search bar + the original 8.dp gap below it.
+            topContentPadding = topContentPadding + 52.dp + 8.dp,
             bottomContentPadding = bottomContentPadding,
             startContentPadding = startContentPadding,
             endContentPadding = endContentPadding,
@@ -98,8 +78,12 @@ fun SearchScreen(
             onOpenChannel = onOpenChannel,
             onToggleSubscribe = onToggleSubscribe,
             onBackOverlayChanged = onBackOverlayChanged,
+            onFilterBarStateChanged = onFilterBarStateChanged,
             onDismiss = { onQueryChange("") },
             handleBack = isPageActive && query.isNotBlank()
         )
+        // The search field itself is drawn by MainActivity as a sibling of the
+        // haze source (like the tab bar) so its frosted blur/color match; this
+        // tab only provides the results list that runs underneath it.
     }
 }

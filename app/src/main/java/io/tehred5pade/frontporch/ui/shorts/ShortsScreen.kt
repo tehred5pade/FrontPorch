@@ -34,8 +34,7 @@ import androidx.compose.material.icons.filled.ClosedCaption
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -431,7 +430,7 @@ fun ShortsScreen(
     // backgrounded, when no surface can paint regardless of stream health.
     val lifecycle = LocalView.current.findViewTreeLifecycleOwner()?.lifecycle
 
-    val slotBuffering = remember { mutableStateListOf(false, false) }
+    val slotBuffering = remember { mutableStateListOf(false, false, false) }
     var isResolvingCurrent by remember { mutableStateOf(false) }
     // Player listeners are created once, so they must read the live tab state rather than
     // capturing the initial isPageActive value.
@@ -440,24 +439,24 @@ fun ShortsScreen(
 
     // The videoId currently loaded into each player slot. Declared before the player pool so
     // the error listener can map a failing slot back to the Short that caused it.
-    val preparedVideoIds = remember { mutableStateListOf<String?>(null, null) }
+    val preparedVideoIds = remember { mutableStateListOf<String?>(null, null, null) }
 
     // A 403 means a URL/UA pair went stale. Give that Short one fresh resolve before hiding it;
     // otherwise a single throttled response skips it and cascades through the whole feed.
     val recoveredShortIds = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
     // Player listeners are created once; hold the recovery callback in a stable State holder so
     // later recompositions can replace it without rebuilding the players.
-    val errorHandlerRef = remember { mutableStateOf<((Int, String, PlaybackException) -> Unit)?>(null) }
+    val errorHandlerRef = remember { mutableStateOf<((Int, String, PlaybackException, Boolean) -> Unit)?>(null) }
 
     // Set once a slot actually paints a frame. A Short that resolves but never reaches this
     // point is the blank-black-screen case the watchdog blocks.
-    val renderedFirstFrame = remember { mutableStateListOf(false, false) }
-    val slotReady = remember { mutableStateListOf(false, false) }
+    val renderedFirstFrame = remember { mutableStateListOf(false, false, false) }
+    val slotReady = remember { mutableStateListOf(false, false, false) }
     // Prepare timestamps per slot, for first-frame latency logging.
-    val slotPreparedAt = remember { LongArray(2) }
+    val slotPreparedAt = remember { LongArray(3) }
     // Page-settle timestamps per slot (set when a page becomes current), for
     // settle->first-frame latency logging.
-    val slotSettledAt = remember { LongArray(2) }
+    val slotSettledAt = remember { LongArray(3) }
     val slotLooped = remember { mutableStateMapOf<Int, Boolean>() }
 
     val defaultShortsUserAgent =
@@ -486,15 +485,22 @@ fun ShortsScreen(
         )
     }
 
-    // Strictly 2 ExoPlayer instances
+    // 3 pooled ExoPlayers: current + next two prerolled.
     val playerPool = remember {
-        List(2) { slotIndex ->
+        List(3) { slotIndex ->
             val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                // Start playback after only 250ms buffered (was 500ms): Shorts
+                // Start playback after only 150ms buffered (was 500ms): Shorts
                 // are short and the standby preload keeps filling ahead while
                 // playing, so the lower start threshold wins first-frame time
                 // without meaningfully raising mid-play rebuffer risk.
-                .setBufferDurationsMs(1000, 15000, 250, 1000)
+                // minBuffer is also the download target for PAUSED standby
+                // players, so 5s here means the next shorts are buffered
+                // ~5s deep before you swipe instead of stopping at ~1s;
+                // maxBuffer 30s lets the playing short fill well ahead too.
+                // (10s standby targets measured worse: two standby downloads
+                // plus the playing short saturate the link and slow each
+                // other's first-frames.)
+                .setBufferDurationsMs(5000, 30000, 150, 1000)
                 .build()
             ExoPlayer.Builder(context)
                 .setMediaSourceFactory(defaultMediaSourceFactory)
@@ -515,11 +521,17 @@ fun ShortsScreen(
                     addListener(object : Player.Listener {
                         override fun onPlaybackStateChanged(playbackState: Int) {
                             slotBuffering[slotIndex] = (playbackState == Player.STATE_BUFFERING)
+                            if (playbackState == Player.STATE_BUFFERING) {
+                                android.util.Log.d(
+                                    "FRONTPORCH_SHORTS",
+                                    "shorts buffering slot=$slotIndex id=${preparedVideoIds.getOrNull(slotIndex)} ahead=${(bufferedPosition - currentPosition).coerceAtLeast(0L)}ms"
+                                )
+                            }
                             if (playbackState == Player.STATE_READY) {
                                 slotReady[slotIndex] = true
                             }
                             if (playbackState == Player.STATE_ENDED &&
-                                pageActiveForPlayer && slotIndex == pagerState.currentPage % 2
+                                pageActiveForPlayer && slotIndex == pagerState.currentPage % 3
                             ) {
                                 slotLooped[slotIndex] = true
                                 val activeIndex = pagerState.currentPage
@@ -567,15 +579,20 @@ fun ShortsScreen(
                         }
 
                         override fun onPlayerError(error: PlaybackException) {
-                            // A standby player can report an error from the video it held before
-                            // being reassigned. Blocking that id hides a Short that never failed.
-                            // Only the Short actually on screen is treated as broken; failures in
-                            // a preloaded player will surface again when it becomes active.
-                            if (slotIndex != pagerState.currentPage % 2) return
+                            // Forward standby errors too: a prerolled player that
+                            // 403s during buffering can be repaired (re-resolve +
+                            // re-prepare) BEFORE it settles, instead of surfacing
+                            // the failure mid-swipe. Hiding/failing remains
+                            // current-page-only in the handler below.
                             val videoId = preparedVideoIds[slotIndex] ?: return
+                            val isCurrent = slotIndex == pagerState.currentPage % 3
+                            android.util.Log.w(
+                                "FRONTPORCH_SHORTS",
+                                "shorts player-error slot=$slotIndex id=$videoId code=${error.errorCodeName} cause=${error.cause?.javaClass?.simpleName}"
+                            )
                             val handler = errorHandlerRef.value
                             if (handler != null) {
-                                handler(slotIndex, videoId, error)
+                                handler(slotIndex, videoId, error, isCurrent)
                             } else {
                                 // Handler is assigned later in the same composition;
                                 // a player error before that (pool just built) has
@@ -636,7 +653,7 @@ fun ShortsScreen(
         streamCache.remove(id)
         val index = shorts.indexOfFirst { it.id == id }
         if (index >= 0) {
-            val slot = index % 2
+            val slot = index % 3
             if (preparedVideoIds.getOrNull(slot) == id) {
                 preparedVideoIds[slot] = null
                 renderedFirstFrame[slot] = false
@@ -741,7 +758,7 @@ fun ShortsScreen(
         if (!isPageActive) return@LaunchedEffect
         val request = activeRequest ?: return@LaunchedEffect
         if (currentShortId != request.videoId) return@LaunchedEffect
-        val slot = pagerState.currentPage % 2
+        val slot = pagerState.currentPage % 3
         var waited = 0L
         fun isRequestedFrameReady(): Boolean =
             preparedVideoIds[slot] == request.videoId && renderedFirstFrame[slot]
@@ -793,7 +810,7 @@ fun ShortsScreen(
 
         while (true) {
             delay(120L)
-            val activeSlot = pagerState.currentPage % 2
+            val activeSlot = pagerState.currentPage % 3
             val activePlayer = playerPool.getOrNull(activeSlot) ?: continue
             if (!activePlayer.isPlaying || activePlayer.playbackState != Player.STATE_READY) continue
 
@@ -844,7 +861,7 @@ fun ShortsScreen(
     // HorizontalPager keeps adjacent pages mounted, so pause Shorts as soon as the
     // user swipes away and resume only when this tab is visible again.
     // Only bind ExoPlayer to the settled page to prevent surface conflicts between
-    // adjacent PlayerViews. playerPool slot = pagerState.currentPage % 2.
+    // adjacent PlayerViews. playerPool slot = pagerState.currentPage % 3 (3 slots: current + next two prerolled).
     LaunchedEffect(pagerState.currentPage, isPageActive) {
         val currentIndex = pagerState.currentPage
         val isCurrentTab = isPageActive && currentIndex in shorts.indices
@@ -856,7 +873,7 @@ fun ShortsScreen(
                 player.pause()
             }
         } else {
-            val activeSlot = currentIndex % 2
+            val activeSlot = currentIndex % 3
             val shortId = shorts.getOrNull(currentIndex)?.id
             playerPool.forEachIndexed { slot, player ->
                 val shouldPlay = slot == activeSlot && shortId != null && preparedVideoIds.getOrNull(slot) == shortId
@@ -991,43 +1008,47 @@ fun ShortsScreen(
         player.prepare()
     }
 
-    // Prepare (but don't play) the next Short in the standby slot. Runs in
-    // prefetchScope so a quick swipe cannot cancel preparation mid-flight;
-    // the Main-thread re-checks drop launches whose Short is no longer next.
+    // Prepare (but don't play) the next TWO Shorts in the standby slots.
+    // Runs in prefetchScope so a quick swipe cannot cancel preparation
+    // mid-flight; the Main-thread re-checks drop launches whose target is no
+    // longer next. Prerolling +2 as well gives fast swipes a second dwell of
+    // head start for resolve+buffer instead of one.
     LaunchedEffect(shorts, pagerState.currentPage, isPageActive) {
         if (!isPageActive) return@LaunchedEffect
         val currentIndex = pagerState.currentPage
-        val nextShort = shorts.getOrNull(currentIndex + 1) ?: return@LaunchedEffect
-        if (nextShort.id.isBlank()) return@LaunchedEffect
-        val preloadSlot = (currentIndex + 1) % 2
-        if (preparedVideoIds[preloadSlot] == nextShort.id) return@LaunchedEffect
-        prefetchScope.launch {
-            if (!pageActiveForPlayer) return@launch
-            val nextResolved = nextShort.resolvedStream?.let {
-                ResolvedShortStream(it, nextShort.resolvedCaptions)
-            }
-                ?: streamCache[nextShort.id]
-                ?: if (System.currentTimeMillis() < resolvePausedUntil) {
-                    // Bot-gate pause suppresses new resolves, but an already
-                    // cached URL above still prepares.
-                    null
-                } else {
-                    resolveShortSingleFlight(nextShort.id).await().getOrNull()?.also {
-                        cacheResolvedShort(nextShort.id, it)
-                    }
+        for (offset in 1..2) {
+            val targetShort = shorts.getOrNull(currentIndex + offset) ?: continue
+            if (targetShort.id.isBlank()) continue
+            val targetSlot = (currentIndex + offset) % 3
+            if (preparedVideoIds[targetSlot] == targetShort.id) continue
+            prefetchScope.launch {
+                if (!pageActiveForPlayer) return@launch
+                val nextResolved = targetShort.resolvedStream?.let {
+                    ResolvedShortStream(it, targetShort.resolvedCaptions)
                 }
-            if (nextResolved == null) return@launch
-            withContext(Dispatchers.Main) {
-                if (!pageActiveForPlayer) return@withContext
-                if (pagerState.currentPage != currentIndex) return@withContext
-                if (preparedVideoIds[preloadSlot] == nextShort.id) return@withContext
-                if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !audioLanguageOk(nextShort, nextResolved)) {
-                    streamCache.remove(nextShort.id)
-                    failShort(nextShort.id, "no $preferredAudioLanguage audio track")
-                } else {
-                    val preloadPlayer = playerPool[preloadSlot]
-                    preloadPlayer.stop()
-                    prepareStreamOnPlayer(preloadSlot, nextShort.id, nextResolved, autoPlay = false)
+                    ?: streamCache[targetShort.id]
+                    ?: if (System.currentTimeMillis() < resolvePausedUntil) {
+                        // Bot-gate pause suppresses new resolves, but an already
+                        // cached URL above still prepares.
+                        null
+                    } else {
+                        resolveShortSingleFlight(targetShort.id).await().getOrNull()?.also {
+                            cacheResolvedShort(targetShort.id, it)
+                        }
+                    }
+                if (nextResolved == null) return@launch
+                withContext(Dispatchers.Main) {
+                    if (!pageActiveForPlayer) return@withContext
+                    if (pagerState.currentPage != currentIndex) return@withContext
+                    if (preparedVideoIds[targetSlot] == targetShort.id) return@withContext
+                    if (!AudioLanguageMatcher.isAuto(preferredAudioLanguage) && !audioLanguageOk(targetShort, nextResolved)) {
+                        streamCache.remove(targetShort.id)
+                        failShort(targetShort.id, "no $preferredAudioLanguage audio track")
+                    } else {
+                        val preloadPlayer = playerPool[targetSlot]
+                        preloadPlayer.stop()
+                        prepareStreamOnPlayer(targetSlot, targetShort.id, nextResolved, autoPlay = false)
+                    }
                 }
             }
         }
@@ -1035,13 +1056,8 @@ fun ShortsScreen(
 
     // A throttled direct stream can fail even after a successful resolve. Retry once through the
     // Invidious proxy before treating the Short as broken and moving to the next one.
-    errorHandlerRef.value = recover@{ slot, videoId, error ->
-        if (slot != pagerState.currentPage % 2 || !pageActiveForPlayer) {
-            // Not the on-screen Short (standby slot, or tab inactive): its error
-            // says nothing about the Short itself. It surfaces again if/when the
-            // Short becomes current; hiding it here skipped valid Shorts.
-            return@recover
-        }
+    errorHandlerRef.value = recover@{ slot, videoId, error, isCurrent ->
+        if (!pageActiveForPlayer) return@recover
         val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
         // Recoverable = the stream/network failed, not the Short itself: stale
         // IP-bound URLs (403), throttling (429), server errors (5xx), expired
@@ -1053,11 +1069,13 @@ fun ShortsScreen(
             error.errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
             error.cause is java.io.IOException
         if (!retryable) {
-            failShort(videoId, "player-error-${error.errorCodeName}")
+            // Only hide from the on-screen slot: a standby error may belong to
+            // the video the slot held before reassignment, not this Short.
+            if (isCurrent) failShort(videoId, "player-error-${error.errorCodeName}")
             return@recover
         }
         if (!recoveredShortIds.add(videoId)) {
-            failShort(videoId, "player-error-${httpCode ?: error.errorCodeName}")
+            if (isCurrent) failShort(videoId, "player-error-${httpCode ?: error.errorCodeName}")
             return@recover
         }
         streamCache.remove(videoId)
@@ -1073,15 +1091,21 @@ fun ShortsScreen(
             }.getOrNull()
             withContext(Dispatchers.Main) {
                 if (fresh != null && preparedVideoIds[slot] == videoId) {
+                    // Repair in place: for a standby slot this re-prepares during
+                    // preroll so the upcoming settle is instant instead of
+                    // discovering the dead URL mid-swipe.
                     prepareStreamOnPlayer(
                         slot,
                         videoId,
                         fresh,
-                        autoPlay = slot == pagerState.currentPage % 2 && pageActiveForPlayer
+                        autoPlay = slot == pagerState.currentPage % 3 && pageActiveForPlayer
                     )
-                } else {
+                } else if (isCurrent) {
                     failShort(videoId, "player-error-${httpCode ?: error.errorCodeName}")
                 }
+                // Standby + no fresh stream: leave the slot alone; when the
+                // Short becomes current the playback effect re-resolves cold
+                // (the previous behavior).
             }
         }
     }
@@ -1102,7 +1126,7 @@ fun ShortsScreen(
 
         if (lastActiveIndex in shorts.indices && lastActiveIndex != currentIndex) {
             val prevShort = shorts[lastActiveIndex]
-            val prevSlot = lastActiveIndex % 2
+            val prevSlot = lastActiveIndex % 3
             val prevPlayer = playerPool.getOrNull(prevSlot)
             val durationMs = prevPlayer?.duration ?: 0L
             val positionMs = prevPlayer?.currentPosition ?: 0L
@@ -1118,21 +1142,23 @@ fun ShortsScreen(
         lastActiveIndex = currentIndex
         lastActiveStartTime = System.currentTimeMillis()
 
-        val activeSlot = currentIndex % 2
-        val preloadSlot = (currentIndex + 1) % 2
+        val activeSlot = currentIndex % 3
         val activePlayer = playerPool[activeSlot]
-        val preloadPlayer = playerPool[preloadSlot]
         slotSettledAt[activeSlot] = android.os.SystemClock.uptimeMillis()
 
-        // Pause standby player immediately
-        preloadPlayer.playWhenReady = false
-        preloadPlayer.pause()
+        // Pause both standby players immediately (next-two preroll slots).
+        for (slot in playerPool.indices) {
+            if (slot != activeSlot) {
+                playerPool[slot].playWhenReady = false
+                playerPool[slot].pause()
+            }
+        }
 
         if (preparedVideoIds[activeSlot] == currentShort.id && activePlayer.playbackState != Player.STATE_IDLE) {
             if (renderedFirstFrame[activeSlot]) {
                 android.util.Log.d(
                     "FRONTPORCH_SHORTS",
-                    "shorts settled prerolled slot=$activeSlot (frame already rendered)"
+                    "shorts settled prerolled slot=$activeSlot buffered=${(activePlayer.bufferedPosition - activePlayer.currentPosition).coerceAtLeast(0L)}ms (frame already rendered)"
                 )
                 slotSettledAt[activeSlot] = 0L
                 slotPreparedAt[activeSlot] = 0L
@@ -1146,6 +1172,10 @@ fun ShortsScreen(
                 activePlayer.pause()
             }
         } else {
+            android.util.Log.d(
+                "FRONTPORCH_SHORTS",
+                "shorts settle-cold id=${currentShort.id} slot=$activeSlot cached=${currentShort.id in streamCache}"
+            )
             activePlayer.stop()
             isResolvingCurrent = true
             var resolveError: String? = null
@@ -1192,7 +1222,7 @@ fun ShortsScreen(
         if (!isPageActive) return@LaunchedEffect
         val index = pagerState.currentPage
         val short = shorts.getOrNull(index) ?: return@LaunchedEffect
-        val slot = index % 2
+        val slot = index % 3
         val player = playerPool[slot]
 
         // Wait until the playback effect has handed this Short to its player slot.
@@ -1285,14 +1315,14 @@ fun ShortsScreen(
 
     VerticalPager(
         state = pagerState,
-        beyondViewportPageCount = 1,
+        beyondViewportPageCount = 2,
         modifier = Modifier
             .fillMaxSize()
             .background(Color.Black)
             .nestedScroll(topBounceConnection)
             .graphicsLayer { translationY = overscrollY.value }
     ) { page ->
-        val activeSlot = page % 2
+        val activeSlot = page % 3
         val slotPlayer = playerPool[activeSlot]
         val isCurrentPage = (page == pagerState.currentPage)
         val pageShort = shorts.getOrNull(page)
@@ -1336,7 +1366,7 @@ fun ShortsScreen(
             // player can preroll its first frame while paused; on settle it just
             // plays instead of paying surface-attach + decoder start at swipe time.
             val isSettledPage = page == pagerState.currentPage
-            val isPreloadPage = page == pagerState.currentPage + 1
+            val isPreloadPage = page == pagerState.currentPage + 1 || page == pagerState.currentPage + 2
             if ((isCurrentPage || isPreloadPage) && isPageActive) {
                 AndroidView(
                     factory = { ctx ->
@@ -1556,7 +1586,6 @@ fun ShortsScreen(
                 var captionMenuExpanded by remember { mutableStateOf(false) }
                 var moreOptionsExpanded by remember { mutableStateOf(false) }
                 val isLiked = pageShort.id in likedShortIds
-                val isDisliked = pageShort.id in dislikedShortIds
 
                 // Like / dislike sit directly above the CC and More options button on the right edge.
                 Column(
@@ -1574,24 +1603,9 @@ fun ShortsScreen(
                             .background(Color.Black.copy(alpha = 0.45f))
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.ThumbUp,
+                            imageVector = Icons.Filled.Favorite,
                             contentDescription = if (isLiked) "Unlike Short" else "Like Short",
-                            tint = if (isLiked) MaterialTheme.colorScheme.primary else Color.White,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-
-                    IconButton(
-                        onClick = { onDislikeShort(pageShort) },
-                        modifier = Modifier
-                            .size(40.dp)
-                            .clip(CircleShape)
-                            .background(Color.Black.copy(alpha = 0.45f))
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.ThumbDown,
-                            contentDescription = if (isDisliked) "Remove Dislike" else "Dislike Short",
-                            tint = if (isDisliked) MaterialTheme.colorScheme.primary else Color.White,
+                            tint = if (isLiked) Color(0xFFFA243C) else Color.White,
                             modifier = Modifier.size(22.dp)
                         )
                     }

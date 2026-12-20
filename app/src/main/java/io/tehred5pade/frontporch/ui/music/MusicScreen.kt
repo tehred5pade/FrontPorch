@@ -7,6 +7,7 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -21,6 +22,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.painter.ColorPainter
@@ -31,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
 import coil3.compose.AsyncImage
 import dev.chrisbanes.haze.HazeState
@@ -38,6 +41,8 @@ import dev.chrisbanes.haze.HazeStyle
 import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.ui.common.frostedGlass
+import io.tehred5pade.frontporch.ui.theme.AppBackgroundTheme
+import io.tehred5pade.frontporch.ui.theme.LocalEffectiveBackgroundTheme
 import io.tehred5pade.frontporch.data.ai.GeminiRadioService
 import io.tehred5pade.frontporch.data.ai.RadioTrack
 import io.tehred5pade.frontporch.data.playlist.Playlist
@@ -49,9 +54,9 @@ import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.data.prefs.decodeTracks
 import io.tehred5pade.frontporch.data.prefs.encodeTracks
 import io.tehred5pade.frontporch.data.search.SongArtworkResolver
+import io.tehred5pade.frontporch.data.search.iTunesGenreRepository
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.search.YouTubeSearchResult
-import io.tehred5pade.frontporch.ui.search.FrostedTopSearchBar
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
@@ -66,8 +71,14 @@ private data class ContinueListening(
     val sourceId: String = ""
 )
 
-private fun isDislikedTrack(track: RadioTrack, disliked: Set<String>): Boolean =
-    SongFeedback.isDisliked(disliked, track.title, track.artist, track.videoId)
+/**
+ * Reported up to MainActivity, which renders the Music search bar as a sibling
+ * of the haze source (like the tab bar) so its frosted blur/color match. The
+ * trailing icons stay owned by MusicScreen, where their state/handlers live.
+ */
+data class MusicSearchBarState(
+    val trailingAction: @Composable () -> Unit
+)
 
 /** Last played song first, followed by the rest of its playlist or genre. */
 private fun buildContinueListening(
@@ -75,13 +86,11 @@ private fun buildContinueListening(
     playlists: List<Playlist>,
     baseSongs: List<RadioTrack>
 ): ContinueListening {
-    val disliked = settings.dislikedSongIds
     val lastTitle = settings.lastPlayedSongTitle?.takeIf { it.isNotBlank() }
     val sourceType = settings.lastPlayedSourceType.orEmpty()
     val sourceId = settings.lastPlayedSourceId.orEmpty()
     val stored = decodeTracks(settings.continueListeningTracksJson)
         .filter { it.title.isNotBlank() || !it.videoId.isNullOrBlank() }
-        .filterNot { isDislikedTrack(it, disliked) }
 
     fun rotatedStored(): ContinueListening? {
         if (stored.isEmpty() || lastTitle.isNullOrBlank()) return null
@@ -144,9 +153,9 @@ private fun buildContinueListening(
                 videoId = entry.videoId
             )
         }
-        sourceType == "genre" -> getRealSongsForGenre(sourceId)
+        sourceType == "genre" -> getFallbackSongsForGenre(sourceId)
         else -> emptyList()
-    }.filterNot { isDislikedTrack(it, disliked) }
+    }
 
     val resolvedSourceId = if (sourceType == "playlist") (playlist?.id ?: sourceId) else sourceId
 
@@ -170,14 +179,12 @@ private fun buildContinueListening(
     var idx = 0
     while (tracks.size < CONTINUE_LISTENING_SIZE && idx < pool.size * 2) {
         val candidate = pool[(startIndex + idx).mod(pool.size)]
-        if (!isDislikedTrack(candidate, disliked)) {
-            val isDuplicate = tracks.any { existing ->
-                (existing.videoId?.isNotBlank() == true && existing.videoId == candidate.videoId) ||
-                    existing.title.equals(candidate.title, ignoreCase = true)
-            }
-            if (!isDuplicate) {
-                tracks.add(candidate)
-            }
+        val isDuplicate = tracks.any { existing ->
+            (existing.videoId?.isNotBlank() == true && existing.videoId == candidate.videoId) ||
+                existing.title.equals(candidate.title, ignoreCase = true)
+        }
+        if (!isDuplicate) {
+            tracks.add(candidate)
         }
         idx++
     }
@@ -185,9 +192,7 @@ private fun buildContinueListening(
     while (tracks.size < CONTINUE_LISTENING_SIZE && pool.isNotEmpty()) {
         for (candidate in pool) {
             if (tracks.size >= CONTINUE_LISTENING_SIZE) break
-            if (!isDislikedTrack(candidate, disliked)) {
-                tracks.add(candidate)
-            }
+            tracks.add(candidate)
         }
         if (tracks.size < CONTINUE_LISTENING_SIZE) {
             tracks.add(tracks.first())
@@ -235,7 +240,13 @@ fun MusicScreen(
     onPlayQueue: (List<RadioTrack>) -> Unit = {},
     onPlayNormalQueue: (List<RadioTrack>, Int) -> Unit = { _, _ -> },
     onDownloadSong: (RadioTrack) -> Unit = {},
-    onOpenDownloads: () -> Unit = {}
+    onOpenDownloads: () -> Unit = {},
+    onOpenListenTogether: (() -> Unit)? = null,
+    listenTogetherActive: Boolean = false,
+    // Owned by MainActivity, which draws the search bar as a haze-source sibling.
+    searchQuery: String = "",
+    onSearchQueryChange: (String) -> Unit = {},
+    onMusicSearchBarStateChanged: (MusicSearchBarState?) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
@@ -267,7 +278,6 @@ fun MusicScreen(
     var showSortMenu by remember { mutableStateOf(false) }
 
     val playlists by (playlistStore?.playlists ?: flowOf(emptyList())).collectAsState(initial = emptyList())
-    var searchQuery by remember { mutableStateOf("") }
     var baseSongs by remember { mutableStateOf<List<RadioTrack>>(emptyList()) }
     var continueListeningSongs by remember { mutableStateOf<List<RadioTrack>>(emptyList()) }
     var continueSourceSize by remember { mutableStateOf(0) }
@@ -276,6 +286,10 @@ fun MusicScreen(
     var showEditGenresDialog by remember { mutableStateOf(false) }
     var genresList by remember { mutableStateOf(userSettings.musicGenres) }
     var newGenreInput by remember { mutableStateOf("") }
+
+    LaunchedEffect(userSettings.musicGenres) {
+        iTunesGenreRepository.preloadGenres(okHttpClient, userSettings.musicGenres)
+    }
 
     var isGeneratingRadio by remember { mutableStateOf(false) }
     // AI Radio is only useful with a Gemini key; hide the star until one is configured.
@@ -308,6 +322,53 @@ fun MusicScreen(
                 )
             }.orEmpty()
         isSearching = false
+    }
+
+    val continueListeningUi = remember(continueListeningSongs) {
+        continueListeningSongs.map { track ->
+            MusicTrackUi(
+                id = track.videoId ?: track.title,
+                title = track.title,
+                artist = track.artist,
+                artworkUrl = track.thumbnailUrl,
+                subtitle = track.reason
+            )
+        }
+    }
+
+    val likedSongsUi = remember(baseSongs, userSettings.likedSongIds) {
+        baseSongs.filter { SongFeedback.isLiked(userSettings.likedSongIds, it.title, it.artist, it.videoId) }
+            .map { track ->
+                MusicTrackUi(
+                    id = track.videoId ?: track.title,
+                    title = track.title,
+                    artist = track.artist,
+                    artworkUrl = track.thumbnailUrl
+                )
+            }
+    }
+
+    val genreGradients = remember {
+        listOf(
+            Color(0xFFFA243C) to Color(0xFFFF5E62),
+            Color(0xFF8E2DE2) to Color(0xFF4A00E0),
+            Color(0xFF00C6FF) to Color(0xFF0072FF),
+            Color(0xFFF857A6) to Color(0xFFFF5858),
+            Color(0xFF11998E) to Color(0xFF38EF7D),
+            Color(0xFFFF8008) to Color(0xFFFFC837)
+        )
+    }
+
+    val genresUi = remember(userSettings.musicGenres) {
+        userSettings.musicGenres.mapIndexed { index, genre ->
+            val (start, end) = genreGradients[index % genreGradients.size]
+            MusicGenreUi(
+                id = genre,
+                name = genre,
+                accentStart = start,
+                accentEnd = end
+            )
+        }
     }
 
     // Resolves the video, records where playback came from, and starts the podcast player.
@@ -411,373 +472,114 @@ fun MusicScreen(
             )
         } else {
             val context = LocalContext.current
+            val palette = rememberMusicThemePalette()
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
+            .background(palette.backgroundBrush)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
+        // The search bar floats over the list (transparent surround, like the
+        // bottom tab bar and Play All pill) instead of occupying a Column slot:
+        // in a slot the list viewport starts below the bar, so scrolling artwork
+        // was hard-clipped in a straight line at the bar's bottom edge. The bar
+        // itself is drawn by MainActivity as a haze-source sibling (like the
+        // tab bar) so its blur/color match; MusicScreen only reports the
+        // trailing icons, whose state and handlers live here.
+        val musicSearchBarState = remember(
+            showDownloadedMusicView, isGeneratingRadio, listenTogetherActive,
+            hasGeminiKey, userSettings, baseSongs, continueListeningSongs, palette
         ) {
-            FrostedTopSearchBar(
-                query = searchQuery,
-                isSearchActive = false,
-                showBackButton = false,
-                hazeState = hazeState,
-                glassStyle = glassStyle,
-                onQueryChange = { searchQuery = it },
-                onActivateSearch = {},
-                onCloseSearch = { searchQuery = "" },
-                onSubmitSearch = {},
-                trailingAction = {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
+            MusicSearchBarState(trailingAction = {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    onOpenListenTogether?.let { onOpen ->
                         IconButton(
-                            onClick = { showDownloadedMusicView = !showDownloadedMusicView },
+                            onClick = onOpen,
                             modifier = Modifier.size(32.dp)
                         ) {
                             Icon(
-                                imageVector = Icons.Default.Folder,
-                                contentDescription = "Music Downloads",
-                                tint = if (showDownloadedMusicView) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                imageVector = Icons.Default.Group,
+                                contentDescription = "Listen Together",
+                                tint = if (listenTogetherActive) palette.accentRed else palette.textPrimary,
                                 modifier = Modifier.size(20.dp)
                             )
                         }
-                        if (hasGeminiKey) {
-                            IconButton(
-                                onClick = {
-                                    if (isGeneratingRadio) return@IconButton
-
-                                    val likedSet = userSettings.likedSongIds
-                                    val dislikedSet = userSettings.dislikedSongIds
-                                    val lastGenreId = if (userSettings.lastPlayedSourceType == "genre" && !userSettings.lastPlayedSourceId.isNullOrBlank()) {
-                                        userSettings.lastPlayedSourceId
-                                    } else null
-                                    val genreSongs = lastGenreId?.let { getRealSongsForGenre(it) } ?: emptyList()
-                                    fun isTrackLiked(track: RadioTrack): Boolean =
-                                        SongFeedback.isLiked(likedSet, track.title, track.artist, track.videoId)
-                                    fun isNotDisliked(track: RadioTrack): Boolean =
-                                        !SongFeedback.isDisliked(dislikedSet, track.title, track.artist, track.videoId)
-                                    val likedGenreSongs = genreSongs.filter { isNotDisliked(it) && isTrackLiked(it) }
-                                    val likedAnySongs = baseSongs.filter { isNotDisliked(it) && isTrackLiked(it) }
-                                    val genreNoDisliked = genreSongs.filter { isNotDisliked(it) }
-                                    val continueFiltered = continueListeningSongs.filter { isNotDisliked(it) }
-                                    val baseFiltered = baseSongs.filter { isNotDisliked(it) }
-                                    val seedPool: List<RadioTrack> = when {
-                                        likedGenreSongs.isNotEmpty() -> likedGenreSongs
-                                        likedAnySongs.isNotEmpty() -> likedAnySongs
-                                        genreNoDisliked.isNotEmpty() -> genreNoDisliked
-                                        continueFiltered.isNotEmpty() -> continueFiltered
-                                        else -> baseFiltered
-                                    }
-                                    val seed = if (seedPool.isNotEmpty()) seedPool.random() else null
-                                    val seedTrack = seed ?: RadioTrack("Blinding Lights", "The Weeknd", "Starter", "Blinding Lights The Weeknd official audio", "https://i.ytimg.com/vi/4NRXx6U8ABQ/mqdefault.jpg")
-                                    onPlayQueue(listOf(seedTrack))
-                                },
-                                modifier = Modifier.size(32.dp)
-                            ) {
-                                if (isGeneratingRadio) {
-                                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
-                                } else {
-                                    Icon(
-                                        imageVector = Icons.Default.AutoAwesome,
-                                        contentDescription = "AI Radio Station",
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(20.dp)
-                                    )
-                                }
-                            }
-                        }
                     }
-                },
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding)
-                    .padding(top = topContentPadding)
-            )
-
-            // Bottom clearance lives in contentPadding, NOT in the LazyColumn's
-            // own modifier padding: modifier padding shrinks the viewport itself,
-            // clipping cards above the bottom edge and exposing a dark strip
-            // (hidden by the tab bar in portrait, visible in landscape).
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(start = 16.dp + startContentPadding, end = 16.dp + endContentPadding, top = 10.dp, bottom = bottomContentPadding + 56.dp + 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                if (showDownloadedMusicView) {
-                    item {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = "Downloaded Music (${downloadedMusicTracks.size})",
-                                style = MaterialTheme.typography.titleLarge,
-                                color = MaterialTheme.colorScheme.onBackground,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Box {
-                                IconButton(onClick = { showSortMenu = true }) {
-                                    Icon(
-                                        imageVector = Icons.AutoMirrored.Filled.Sort,
-                                        contentDescription = "Sort Music",
-                                        tint = MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                                DropdownMenu(
-                                    expanded = showSortMenu,
-                                    onDismissRequest = { showSortMenu = false }
-                                ) {
-                                    MusicSortMode.entries.forEach { mode ->
-                                        DropdownMenuItem(
-                                            text = { Text(mode.label) },
-                                            onClick = {
-                                                sortMode = mode
-                                                showSortMenu = false
-                                            }
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    val sortedList = sortMusicTracks(downloadedMusicTracks, sortMode)
-                    if (sortedList.isEmpty()) {
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 32.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "No downloaded music songs yet.\nLong press any song to download it for offline playback.",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-                            }
-                        }
-                    } else {
-                        itemsIndexed(sortedList, key = { _, song -> song.videoId ?: song.title }) { index, song ->
-                            SongRowItem(
-                                song = song,
-                                isLiked = SongFeedback.isLiked(userSettings.likedSongIds, song.title, song.artist, song.videoId),
-                                isDisliked = SongFeedback.isDisliked(userSettings.dislikedSongIds, song.title, song.artist, song.videoId),
-                                onLikeChanged = { liked ->
-                                    scope.launch { settingsRepository.setSongLiked(song.title, song.artist, song.videoId, liked) }
-                                },
-                                onDislikeChanged = { disliked ->
-                                    scope.launch { settingsRepository.setSongDisliked(song.title, song.artist, song.videoId, disliked) }
-                                },
-                                onDownloadClick = null,
-                                okHttpClient = okHttpClient,
-                                onClick = { onPlayNormalQueue(sortedList, index) }
-                            )
-                        }
-                    }
-                } else if (searchQuery.isNotBlank()) {
-                    item {
-                        Text(
-                            text = "Search Results",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
-                            fontWeight = FontWeight.Bold
+                    IconButton(
+                        onClick = { showDownloadedMusicView = !showDownloadedMusicView },
+                        modifier = Modifier.size(32.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Folder,
+                            contentDescription = "Music Downloads",
+                            tint = if (showDownloadedMusicView) palette.accentRed else palette.textPrimary,
+                            modifier = Modifier.size(20.dp)
                         )
                     }
-                    if (isSearching) {
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 48.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                CircularProgressIndicator()
-                            }
-                        }
-                    } else if (searchResults.isEmpty()) {
-                        item {
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(vertical = 48.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "No songs found for \"$searchQuery\"",
-                                    style = MaterialTheme.typography.bodyLarge,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (hasGeminiKey) {
+                        IconButton(
+                            onClick = {
+                                if (isGeneratingRadio) return@IconButton
+
+                                val likedSet = userSettings.likedSongIds
+                                val lastGenreId = if (userSettings.lastPlayedSourceType == "genre" && !userSettings.lastPlayedSourceId.isNullOrBlank()) {
+                                    userSettings.lastPlayedSourceId
+                                } else null
+                                val genreSongs = lastGenreId?.let { iTunesGenreRepository.getPreloadedSongsForGenre(it).ifEmpty { getFallbackSongsForGenre(it) } } ?: emptyList()
+                                fun isTrackLiked(track: RadioTrack): Boolean =
+                                    SongFeedback.isLiked(likedSet, track.title, track.artist, track.videoId)
+                                // Hearts only: red (liked) songs seed first, everything
+                                // else is neutral fallback — dislikes are ignored.
+                                val likedGenreSongs = genreSongs.filter { isTrackLiked(it) }
+                                val likedAnySongs = baseSongs.filter { isTrackLiked(it) }
+                                val seedPool: List<RadioTrack> = when {
+                                    likedGenreSongs.isNotEmpty() -> likedGenreSongs
+                                    likedAnySongs.isNotEmpty() -> likedAnySongs
+                                    genreSongs.isNotEmpty() -> genreSongs
+                                    continueListeningSongs.isNotEmpty() -> continueListeningSongs
+                                    else -> baseSongs
+                                }
+                                val seed = if (seedPool.isNotEmpty()) seedPool.random() else null
+                                val seedTrack = seed ?: RadioTrack("Blinding Lights", "The Weeknd", "Starter", "Blinding Lights The Weeknd official audio", "https://i.ytimg.com/vi/4NRXx6U8ABQ/mqdefault.jpg")
+                                onPlayQueue(listOf(seedTrack))
+                            },
+                            modifier = Modifier.size(32.dp)
+                        ) {
+                            if (isGeneratingRadio) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.accentRed)
+                            } else {
+                                Icon(
+                                    imageVector = Icons.Default.AutoAwesome,
+                                    contentDescription = "AI Radio Station",
+                                    tint = palette.accentRed,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
                         }
-                    } else {
-                        items(searchResults.chunked(2)) { rowSongs ->
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                rowSongs.forEachIndexed { idx, song ->
-                                    val songIndex = searchResults.indexOf(song).takeIf { it >= 0 } ?: idx
-                                    SongGridCard(
-                                        song = song,
-                                        isLastPlayed = false,
-                                        modifier = Modifier.weight(1f),
-                                        okHttpClient = okHttpClient,
-                                        onDownloadClick = { onDownloadSong(song) },
-                                        onClick = {
-                                            scope.launch {
-                                                settingsRepository.recordMusicPlayback(
-                                                    title = song.title,
-                                                    artist = song.artist,
-                                                    videoId = song.resolvedVideoId.ifBlank { song.videoId.orEmpty() },
-                                                    thumbnailUrl = song.thumbnailUrl,
-                                                    sourceType = "search",
-                                                    sourceId = searchQuery,
-                                                    position = songIndex
-                                                )
-                                            }
-                                            onPlayNormalQueue(searchResults, songIndex)
-                                        }
-                                    )
-                                }
-                                if (rowSongs.size == 1) {
-                                    Spacer(modifier = Modifier.weight(1f))
-                                }
-                            }
-                        }
-                    }
-                } else {
-                // Continue Listening: fixed 10 slots so the section keeps its height
-                // while songs and artwork load. Top-left is the last song played.
-                item {
-                    val displaySongs = continueListeningSongs.take(CONTINUE_LISTENING_SIZE)
-                    if (displaySongs.isEmpty()) {
-                        // Only genre/playlist sources drive Continue Listening; anything else
-                        // (search, radio, etc.) would otherwise look like it is loading forever.
-                        val hasContinueSource = !userSettings.lastPlayedSongTitle.isNullOrBlank() &&
-                            (userSettings.lastPlayedSourceType == "genre" ||
-                                userSettings.lastPlayedSourceType == "playlist") &&
-                            !userSettings.lastPlayedSourceId.isNullOrBlank()
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 24.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = if (hasContinueSource) {
-                                    "Loading your last playlist/genre..."
-                                } else {
-                                    "Play a song from a genre or playlist to build Continue Listening"
-                                },
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    } else {
-                        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                            displaySongs.chunked(2).forEachIndexed { rowIndex, rowSongs ->
-                                Row(
-                                    modifier = Modifier.fillMaxWidth(),
-                                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                ) {
-                                    rowSongs.forEachIndexed { columnIndex, song ->
-                                        val songIndex = rowIndex * 2 + columnIndex
-                                        val storedPosition = userSettings.lastPlayedSongPosition
-                                        val position = if (storedPosition < 0 || continueSourceSize <= 0) {
-                                            -1
-                                        } else if (songIndex == 0) {
-                                            storedPosition
-                                        } else {
-                                            (storedPosition + songIndex) % continueSourceSize
-                                        }
-                                        SongGridCard(
-                                            song = song,
-                                            isLastPlayed = songIndex == 0 && !userSettings.lastPlayedSongTitle.isNullOrBlank(),
-                                            modifier = Modifier.weight(1f),
-                                            okHttpClient = okHttpClient,
-                                            onDownloadClick = { onDownloadSong(song) },
-                                            onClick = {
-                                                scope.launch {
-                                                    settingsRepository.recordMusicPlayback(
-                                                        title = song.title,
-                                                        artist = song.artist,
-                                                        videoId = song.resolvedVideoId.ifBlank { song.videoId.orEmpty() },
-                                                        thumbnailUrl = song.thumbnailUrl,
-                                                        sourceType = userSettings.lastPlayedSourceType.orEmpty(),
-                                                        sourceId = userSettings.lastPlayedSourceId,
-                                                        position = position
-                                                    )
-                                                }
-                                                val sourceType = userSettings.lastPlayedSourceType.orEmpty()
-                                                val sourceId = userSettings.lastPlayedSourceId.orEmpty()
-                                                val queue = when {
-                                                    sourceType == "genre" && sourceId.isNotBlank() -> {
-                                                        val genrePool = getRealSongsForGenre(sourceId)
-                                                        if (genrePool.isNotEmpty()) {
-                                                            val matchIdx = genrePool.indexOfFirst {
-                                                                it.title.equals(song.title, ignoreCase = true) ||
-                                                                    (!song.videoId.isNullOrBlank() && it.videoId == song.videoId)
-                                                            }
-                                                            if (matchIdx >= 0) {
-                                                                genrePool.drop(matchIdx) + genrePool.take(matchIdx)
-                                                            } else {
-                                                                listOf(song) + genrePool.filter { !it.title.equals(song.title, ignoreCase = true) }
-                                                            }
-                                                        } else {
-                                                            displaySongs
-                                                        }
-                                                    }
-                                                    sourceType == "playlist" && sourceId.isNotBlank() -> {
-                                                        val playlist = playlists.firstOrNull { it.id == sourceId }
-                                                        val pool = playlist?.entries?.map { entry ->
-                                                            RadioTrack(
-                                                                title = entry.title,
-                                                                artist = entry.channelName,
-                                                                reason = "From ${playlist.name}",
-                                                                searchQuery = listOf(entry.title, entry.channelName).filter { it.isNotBlank() }.joinToString(" "),
-                                                                thumbnailUrl = entry.thumbnailUrl,
-                                                                videoId = entry.videoId
-                                                            )
-                                                        }.orEmpty()
-                                                        if (pool.isNotEmpty()) {
-                                                            val matchIdx = pool.indexOfFirst {
-                                                                it.title.equals(song.title, ignoreCase = true) ||
-                                                                    (!song.videoId.isNullOrBlank() && it.videoId == song.videoId)
-                                                            }
-                                                            if (matchIdx >= 0) {
-                                                                pool.drop(matchIdx) + pool.take(matchIdx)
-                                                            } else {
-                                                                listOf(song) + pool.filter { !it.title.equals(song.title, ignoreCase = true) }
-                                                            }
-                                                        } else {
-                                                            displaySongs
-                                                        }
-                                                    }
-                                                    else -> displaySongs
-                                                }
-                                                onPlayNormalQueue(queue, 0)
-                                            }
-                                        )
-                                    }
-                                    if (rowSongs.size == 1) {
-                                        Spacer(modifier = Modifier.weight(1f))
-                                    }
-                                }
-                            }
-                        }
                     }
                 }
-                }
+            })
+        }
+        LaunchedEffect(musicSearchBarState) { onMusicSearchBarStateChanged(musicSearchBarState) }
+        DisposableEffect(Unit) { onDispose { onMusicSearchBarStateChanged(null) } }
 
-                // Genres Section Header with Edit
+        LazyColumn(
+            modifier = Modifier.fillMaxSize(),
+            // Reserve the floating bar's height (52.dp) plus its top inset
+            // and the original 16.dp gap, so the first item rests exactly
+            // where it did in the old Column layout.
+            contentPadding = PaddingValues(
+                start = 20.dp + startContentPadding,
+                end = 20.dp + endContentPadding,
+                top = topContentPadding + 52.dp + 16.dp,
+                bottom = bottomContentPadding + 110.dp
+            ),
+            verticalArrangement = Arrangement.spacedBy(28.dp)
+        ) {
+            if (showDownloadedMusicView) {
                 item {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -785,40 +587,340 @@ fun MusicScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Text(
-                            text = "Genres",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground,
+                            text = "Downloaded Music (${downloadedMusicTracks.size})",
+                            color = palette.textPrimary,
+                            fontSize = 28.sp,
                             fontWeight = FontWeight.Bold
                         )
-                        TextButton(
-                            onClick = { showEditGenresDialog = true },
-                            colors = ButtonDefaults.textButtonColors(contentColor = MaterialTheme.colorScheme.onSurfaceVariant)
+                        Box {
+                            IconButton(onClick = { showSortMenu = true }) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Sort,
+                                    contentDescription = "Sort Music",
+                                    tint = palette.textPrimary
+                                )
+                            }
+                            DropdownMenu(
+                                expanded = showSortMenu,
+                                onDismissRequest = { showSortMenu = false }
+                            ) {
+                                MusicSortMode.entries.forEach { mode ->
+                                    DropdownMenuItem(
+                                        text = { Text(mode.label) },
+                                        onClick = {
+                                            sortMode = mode
+                                            showSortMenu = false
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                val sortedList = sortMusicTracks(downloadedMusicTracks, sortMode)
+                if (sortedList.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Icon(imageVector = Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text("Edit")
+                            Text(
+                                text = "No downloaded music songs yet.\nLong press any song to download it for offline playback.",
+                                color = palette.textSecondary,
+                                fontSize = 14.sp,
+                                textAlign = TextAlign.Center
+                            )
+                        }
+                    }
+                } else {
+                    itemsIndexed(sortedList, key = { _, song -> song.videoId ?: song.title }) { index, song ->
+                        SongRowItem(
+                            song = song,
+                            isLiked = SongFeedback.isLiked(userSettings.likedSongIds, song.title, song.artist, song.videoId),
+                            onLikeChanged = { liked ->
+                                scope.launch { settingsRepository.setSongLiked(song.title, song.artist, song.videoId, liked) }
+                            },
+                            onDownloadClick = null,
+                            okHttpClient = okHttpClient,
+                            onClick = { onPlayNormalQueue(sortedList, index) }
+                        )
+                    }
+                }
+            } else if (searchQuery.isNotBlank()) {
+                item {
+                    Text(
+                        text = "Search Results",
+                        color = palette.textPrimary,
+                        fontSize = 28.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                if (isSearching) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(color = palette.accentRed)
+                        }
+                    }
+                } else if (searchResults.isEmpty()) {
+                    item {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "No songs found for \"$searchQuery\"",
+                                color = palette.textSecondary,
+                                fontSize = 15.sp
+                            )
+                        }
+                    }
+                } else {
+                    items(searchResults.chunked(2)) { rowSongs ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            rowSongs.forEachIndexed { idx, song ->
+                                val songIndex = searchResults.indexOf(song).takeIf { it >= 0 } ?: idx
+                                SongGridCard(
+                                    song = song,
+                                    isLastPlayed = false,
+                                    modifier = Modifier.weight(1f),
+                                    okHttpClient = okHttpClient,
+                                    onDownloadClick = { onDownloadSong(song) },
+                                    onClick = {
+                                        scope.launch {
+                                            settingsRepository.recordMusicPlayback(
+                                                title = song.title,
+                                                artist = song.artist,
+                                                videoId = song.resolvedVideoId.ifBlank { song.videoId.orEmpty() },
+                                                thumbnailUrl = song.thumbnailUrl,
+                                                sourceType = "search",
+                                                sourceId = searchQuery,
+                                                position = songIndex
+                                            )
+                                        }
+                                        onPlayNormalQueue(searchResults, songIndex)
+                                    }
+                                )
+                            }
+                            if (rowSongs.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Top bold editorial header
+                item {
+                    Text(
+                        text = "Listen Now",
+                        color = palette.textPrimary,
+                        fontSize = 34.sp,
+                        fontWeight = FontWeight.Bold,
+                        letterSpacing = (-0.5).sp
+                    )
+                }
+
+                // 1. Continue Listening: 2 songs side-by-side fitting the display
+                item {
+                    val displaySongs = continueListeningSongs.take(2)
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        SectionHeader(title = "Continue Listening", palette = palette)
+                        if (displaySongs.isEmpty()) {
+                            val hasContinueSource = !userSettings.lastPlayedSongTitle.isNullOrBlank() &&
+                                (userSettings.lastPlayedSourceType == "genre" ||
+                                    userSettings.lastPlayedSourceType == "playlist") &&
+                                !userSettings.lastPlayedSourceId.isNullOrBlank()
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(vertical = 24.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (hasContinueSource) {
+                                        "Loading your last playlist/genre..."
+                                    } else {
+                                        "Play a song from a genre or playlist to build Continue Listening"
+                                    },
+                                    color = palette.textSecondary,
+                                    fontSize = 14.sp
+                                )
+                            }
+                        } else {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(14.dp)
+                            ) {
+                                displaySongs.forEachIndexed { index, song ->
+                                    val trackUi = MusicTrackUi(
+                                        id = song.videoId ?: song.title,
+                                        title = song.title,
+                                        artist = song.artist,
+                                        artworkUrl = song.thumbnailUrl,
+                                        subtitle = song.reason
+                                    )
+                                    ContinueListeningCard(
+                                        track = trackUi,
+                                        modifier = Modifier.weight(1f),
+                                        palette = palette,
+                                        onClick = {
+                                            val storedPosition = userSettings.lastPlayedSongPosition
+                                            val position = if (storedPosition < 0 || continueSourceSize <= 0) {
+                                                -1
+                                            } else if (index == 0) {
+                                                storedPosition
+                                            } else {
+                                                (storedPosition + index) % continueSourceSize
+                                            }
+                                            scope.launch {
+                                                settingsRepository.recordMusicPlayback(
+                                                    title = song.title,
+                                                    artist = song.artist,
+                                                    videoId = song.resolvedVideoId.ifBlank { song.videoId.orEmpty() },
+                                                    thumbnailUrl = song.thumbnailUrl,
+                                                    sourceType = userSettings.lastPlayedSourceType.orEmpty(),
+                                                    sourceId = userSettings.lastPlayedSourceId,
+                                                    position = position
+                                                )
+                                            }
+                                            onPlayNormalQueue(displaySongs, index)
+                                        }
+                                    )
+                                }
+                                if (displaySongs.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
                         }
                     }
                 }
 
-                // Genres 3-Column Compact Grid
+                // 2. Liked Songs: Single rounded card container holding up to 5 compact rows
                 item {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        userSettings.musicGenres.chunked(3).forEach { rowGenres ->
+                    val likedList = remember(baseSongs, continueListeningSongs, userSettings.likedSongIds) {
+                        val pool = (baseSongs + continueListeningSongs).distinctBy { it.videoId ?: it.title }
+                        pool.filter { SongFeedback.isLiked(userSettings.likedSongIds, it.title, it.artist, it.videoId) }
+                            .take(5)
+                    }
+                    if (likedList.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            SectionHeader(
+                                title = "Liked Songs",
+                                onActionClick = {
+                                    if (likedList.isNotEmpty()) {
+                                        onPlayNormalQueue(likedList, 0)
+                                    }
+                                },
+                                palette = palette
+                            )
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(14.dp))
+                                    .background(palette.surface)
+                            ) {
+                                likedList.forEachIndexed { index, song ->
+                                    val trackUi = MusicTrackUi(
+                                        id = song.videoId ?: song.title,
+                                        title = song.title,
+                                        artist = song.artist,
+                                        artworkUrl = song.thumbnailUrl
+                                    )
+                                    LikedSongRow(
+                                        track = trackUi,
+                                        palette = palette,
+                                        onClick = {
+                                            val matchIdx = likedList.indexOf(song).coerceAtLeast(0)
+                                            onPlayNormalQueue(likedList, matchIdx)
+                                        }
+                                    )
+                                    if (index < likedList.lastIndex) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(start = 76.dp, end = 16.dp),
+                                            thickness = 0.5.dp,
+                                            color = palette.divider
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Genres: 2-column grid of rounded gradient tiles
+                item {
+                    val genreGradients = remember {
+                        listOf(
+                            Color(0xFFFA243C) to Color(0xFFFF5E62),
+                            Color(0xFF8E2DE2) to Color(0xFF4A00E0),
+                            Color(0xFF00C6FF) to Color(0xFF0072FF),
+                            Color(0xFFF857A6) to Color(0xFFFF5858),
+                            Color(0xFF11998E) to Color(0xFF38EF7D),
+                            Color(0xFFFF8008) to Color(0xFFFFC837)
+                        )
+                    }
+                    val genresUi = remember(userSettings.musicGenres) {
+                        userSettings.musicGenres.mapIndexed { index, genre ->
+                            val (start, end) = genreGradients[index % genreGradients.size]
+                            MusicGenreUi(
+                                id = genre,
+                                name = genre,
+                                accentStart = start,
+                                accentEnd = end
+                            )
+                        }
+                    }
+                    if (genresUi.isNotEmpty()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                rowGenres.forEach { genre ->
-                                    GenreCard(
-                                        genre = genre,
-                                        isSelected = false,
-                                        modifier = Modifier.weight(1f),
-                                        onClick = { activeDetailGenre = genre }
-                                    )
+                                Text(
+                                    text = "Genres",
+                                    color = palette.textPrimary,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    letterSpacing = (-0.3).sp
+                                )
+                                TextButton(
+                                    onClick = { showEditGenresDialog = true },
+                                    colors = ButtonDefaults.textButtonColors(contentColor = palette.textSecondary)
+                                ) {
+                                    Icon(imageVector = Icons.Default.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text("Edit")
                                 }
-                                repeat(3 - rowGenres.size) {
-                                    Spacer(modifier = Modifier.weight(1f))
+                            }
+                            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                                genresUi.chunked(2).forEach { rowItems ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        rowItems.forEach { genreUi ->
+                                            GenreTile(
+                                                genre = genreUi,
+                                                onClick = { activeDetailGenre = genreUi.name },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        if (rowItems.size == 1) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -854,23 +956,24 @@ fun MusicScreen(
             Surface(
                 modifier = Modifier
                     .zIndex(5f)
-                    .frostedGlass(
-                        hazeState = hazeState,
-                        glassStyle = glassStyle,
-                        shape = RoundedCornerShape(50),
-                        elevation = 8.dp
-                    ),
-                color = Color.Transparent
+                    .shadow(8.dp, RoundedCornerShape(50))
+                    .clip(RoundedCornerShape(50)),
+                color = palette.surface,
+                tonalElevation = 4.dp
             ) {
                 Row(
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Button(
                         onClick = { onPlayNormalQueue(currentPlayableTracks, 0) },
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
-                        shape = RoundedCornerShape(50)
+                        shape = RoundedCornerShape(50),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = palette.accentRed,
+                            contentColor = Color.White
+                        )
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
                             Icon(
@@ -887,7 +990,7 @@ fun MusicScreen(
                         modifier = Modifier
                             .width(1.dp)
                             .height(24.dp),
-                        color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.2f)
+                        color = palette.divider
                     ) {}
 
                     Button(
@@ -895,8 +998,8 @@ fun MusicScreen(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                         shape = RoundedCornerShape(50),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-                            contentColor = MaterialTheme.colorScheme.onSecondaryContainer
+                            containerColor = palette.surfaceElevated,
+                            contentColor = palette.textPrimary
                         )
                     ) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -1008,7 +1111,7 @@ fun GenreDetailScreen(
     // Remember the genre and position so Continue Listening can resume this list.
     fun playGenreSong(track: RadioTrack, index: Int) {
         scope.launch {
-            val genreSongs = getRealSongsForGenre(genre)
+            val songsForRecord = genreSongs.ifEmpty { iTunesGenreRepository.getPreloadedSongsForGenre(genre) }
             settingsRepository.recordMusicPlayback(
                 title = track.title,
                 artist = track.artist,
@@ -1024,52 +1127,26 @@ fun GenreDetailScreen(
         onPlayNormalQueue(queue, start)
     }
 
-    // Initial instant load: real curated songs with pre-mapped thumbnails cyclically expanded to 50 items
+    // Load preloaded top iTunes songs for genre instantly
     LaunchedEffect(genre) {
-        val baseSongs = getRealSongsForGenre(genre)
-        val fullList = if (baseSongs.isNotEmpty()) {
-            List(50) { i ->
-                val template = baseSongs[i % baseSongs.size]
-                RadioTrack(
-                    title = template.title,
-                    artist = template.artist,
-                    reason = template.reason,
-                    searchQuery = "${template.title} ${template.artist}",
-                    thumbnailUrl = template.thumbnailUrl
-                )
-            }
+        val songs = iTunesGenreRepository.getSongsForGenre(okHttpClient, genre, limit = 50)
+        if (songs.isNotEmpty()) {
+            genreSongs = songs
         } else {
-            List(50) { i ->
-                RadioTrack(
-                    title = "$genre Hit Track #${i + 1}",
-                    artist = "Featured Artist ${('A' + (i % 26))}",
-                    reason = "Top $genre song",
-                    searchQuery = "$genre Hit Track ${i + 1}",
-                    thumbnailUrl = "https://i.ytimg.com/vi/34Na4j8AVgA/mqdefault.jpg"
-                )
-            }
+            genreSongs = getFallbackSongsForGenre(genre)
         }
-        genreSongs = fullList
     }
 
-    // Load another 50 real songs cyclically when 10 songs from bottom
+    // Load additional iTunes top songs for genre on scroll
     val loadMoreSongs: () -> Unit = {
         if (!isLoadingMore) {
             isLoadingMore = true
             scope.launch {
-                val baseMore = getRealSongsForGenre(genre)
-                val nextBatch = List(50) { i ->
-                    val idx = genreSongs.size + i + 1
-                    val template = if (baseMore.isNotEmpty()) baseMore[i % baseMore.size] else null
-                    RadioTrack(
-                        title = template?.title ?: "$genre Track #$idx",
-                        artist = template?.artist ?: "Artist ${('A' + (idx % 26))}",
-                        reason = template?.reason ?: "More $genre recommendations",
-                        searchQuery = if (template != null) "${template.title} ${template.artist}" else "$genre Track $idx",
-                        thumbnailUrl = template?.thumbnailUrl ?: "https://i.ytimg.com/vi/34Na4j8AVgA/mqdefault.jpg"
-                    )
+                val currentSize = genreSongs.size
+                val more = iTunesGenreRepository.getSongsForGenre(okHttpClient, genre, limit = currentSize + 50)
+                if (more.size > currentSize) {
+                    genreSongs = more
                 }
-                genreSongs = genreSongs + nextBatch
                 isLoadingMore = false
             }
         }
@@ -1082,6 +1159,20 @@ fun GenreDetailScreen(
                 navigationIcon = {
                     IconButton(onClick = onBack) {
                         Icon(imageVector = Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                    }
+                },
+                actions = {
+                    IconButton(
+                        onClick = {
+                            if (genreSongs.isNotEmpty()) {
+                                playGenreSong(genreSongs.first(), 0)
+                            }
+                        }
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = "Play $genre"
+                        )
                     }
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
@@ -1119,20 +1210,9 @@ fun GenreDetailScreen(
                             song.artist,
                             song.videoId
                         ),
-                        isDisliked = SongFeedback.isDisliked(
-                            userSettings.dislikedSongIds,
-                            song.title,
-                            song.artist,
-                            song.videoId
-                        ),
                         onLikeChanged = { liked ->
                             scope.launch {
                                 settingsRepository.setSongLiked(song.title, song.artist, song.videoId, liked)
-                            }
-                        },
-                        onDislikeChanged = { disliked ->
-                            scope.launch {
-                                settingsRepository.setSongDisliked(song.title, song.artist, song.videoId, disliked)
                             }
                         },
                         onDownloadClick = { onDownloadSong(song) },
@@ -1331,9 +1411,7 @@ fun GenreCard(
 fun SongRowItem(
     song: RadioTrack,
     isLiked: Boolean,
-    isDisliked: Boolean,
     onLikeChanged: (Boolean) -> Unit,
-    onDislikeChanged: (Boolean) -> Unit,
     onDownloadClick: (() -> Unit)? = null,
     okHttpClient: OkHttpClient? = null,
     onClick: () -> Unit
@@ -1388,29 +1466,21 @@ fun SongRowItem(
                     )
                 }
             }
-            Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                IconButton(onClick = { onLikeChanged(!isLiked) }, modifier = Modifier.size(28.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.ThumbUp,
-                        contentDescription = "Like",
-                        tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-                IconButton(onClick = { onDislikeChanged(!isDisliked) }, modifier = Modifier.size(28.dp)) {
-                    Icon(
-                        imageVector = Icons.Default.ThumbDown,
-                        contentDescription = "Dislike",
-                        tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
+            // Single heart toggle (same icon as the Liked Songs rows): red
+            // means liked, gray means neutral — there is no dislike anymore.
+            IconButton(onClick = { onLikeChanged(!isLiked) }, modifier = Modifier.size(32.dp)) {
+                Icon(
+                    imageVector = Icons.Default.Favorite,
+                    contentDescription = if (isLiked) "Unlike" else "Like",
+                    tint = if (isLiked) Color(0xFFFA243C) else MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
             }
         }
     }
 }
 
-fun getRealSongsForGenre(genre: String): List<RadioTrack> {
+fun getFallbackSongsForGenre(genre: String): List<RadioTrack> {
     return when (genre.lowercase()) {
         "christian" -> listOf(
             RadioTrack("Way Maker", "Sinach", "Powerful worship anthem", "Way Maker Sinach", "https://i.ytimg.com/vi/QM8jQHE5AAk/mqdefault.jpg"),
@@ -1557,6 +1627,411 @@ fun getRealSongsForGenre(genre: String): List<RadioTrack> {
         else -> listOf(
             RadioTrack("Top Hit Song 1", "Artist One", "Top track", "Top Hit Song 1", "https://i.ytimg.com/vi/34Na4j8AVgA/mqdefault.jpg"),
             RadioTrack("Top Hit Song 2", "Artist Two", "Hit song", "Top Hit Song 2", "https://i.ytimg.com/vi/5NV6Rdv1a3I/mqdefault.jpg")
+        )
+    }
+}
+
+data class MusicThemePalette(
+    val isLight: Boolean,
+    val backgroundBrush: Brush,
+    val surface: Color,
+    val surfaceElevated: Color,
+    val textPrimary: Color,
+    val textSecondary: Color,
+    val divider: Color,
+    val accentRed: Color = Color(0xFFFA243C)
+)
+
+@Composable
+fun rememberMusicThemePalette(): MusicThemePalette {
+    val effectiveTheme = LocalEffectiveBackgroundTheme.current
+    return remember(effectiveTheme) {
+        when (effectiveTheme) {
+            AppBackgroundTheme.AMOLED -> MusicThemePalette(
+                isLight = false,
+                backgroundBrush = Brush.verticalGradient(
+                    colorStops = arrayOf(
+                        0.0f to Color(0xFF1F121C),
+                        0.25f to Color(0xFF100A10),
+                        0.55f to Color(0xFF000000),
+                        1.0f to Color(0xFF000000)
+                    )
+                ),
+                surface = Color(0xFF161618),
+                surfaceElevated = Color(0xFF212124),
+                textPrimary = Color(0xFFFFFFFF),
+                textSecondary = Color(0xFFA1A1A6),
+                divider = Color(0xFF2C2C2E)
+            )
+            AppBackgroundTheme.DARK -> MusicThemePalette(
+                isLight = false,
+                backgroundBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFF221422),
+                        Color(0xFF161218),
+                        Color(0xFF0F0F12)
+                    )
+                ),
+                surface = Color(0xFF1C1C22),
+                surfaceElevated = Color(0xFF262630),
+                textPrimary = Color(0xFFFFFFFF),
+                textSecondary = Color(0xFFA1A1A6),
+                divider = Color(0xFF2C2C2E)
+            )
+            AppBackgroundTheme.SOFT_IVORY -> MusicThemePalette(
+                isLight = true,
+                backgroundBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFFFFF8EE),
+                        Color(0xFFFAF3EA),
+                        Color(0xFFF7EFE4)
+                    )
+                ),
+                surface = Color(0xFFEFE8DD),
+                surfaceElevated = Color(0xFFE4DBCF),
+                textPrimary = Color(0xFF1A140E),
+                textSecondary = Color(0xFF5C5246),
+                divider = Color(0xFFD6CBC0)
+            )
+            else -> MusicThemePalette(
+                isLight = true,
+                backgroundBrush = Brush.verticalGradient(
+                    colors = listOf(
+                        Color(0xFFFFFFFF),
+                        Color(0xFFF8F9FC),
+                        Color(0xFFF2F4F8)
+                    )
+                ),
+                surface = Color(0xFFFFFFFF),
+                surfaceElevated = Color(0xFFEAEFF5),
+                textPrimary = Color(0xFF111115),
+                textSecondary = Color(0xFF555562),
+                divider = Color(0xFFE0E2E8)
+            )
+        }
+    }
+}
+
+data class MusicTrackUi(
+    val id: String,
+    val title: String,
+    val artist: String,
+    val artworkUrl: String?,
+    val subtitle: String? = null
+)
+
+data class MusicGenreUi(
+    val id: String,
+    val name: String,
+    val accentStart: Color,
+    val accentEnd: Color
+)
+
+@Composable
+fun AppleStyleMusicTab(
+    continueListening: List<MusicTrackUi>,
+    likedSongs: List<MusicTrackUi>,
+    genres: List<MusicGenreUi>,
+    onTrackClick: (MusicTrackUi) -> Unit,
+    onSeeAllLikedClick: () -> Unit,
+    onGenreClick: (MusicGenreUi) -> Unit,
+    modifier: Modifier = Modifier,
+    palette: MusicThemePalette = rememberMusicThemePalette()
+) {
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .background(palette.backgroundBrush),
+        contentPadding = PaddingValues(top = 16.dp, bottom = 110.dp),
+        verticalArrangement = Arrangement.spacedBy(28.dp)
+    ) {
+        // Large editorial Apple Music-style title
+        item {
+            Text(
+                text = "Listen Now",
+                color = palette.textPrimary,
+                fontSize = 34.sp,
+                fontWeight = FontWeight.Bold,
+                letterSpacing = (-0.5).sp,
+                modifier = Modifier.padding(horizontal = 20.dp)
+            )
+        }
+
+        // 1. Continue Listening (2 songs side-by-side fitting the display)
+        if (continueListening.isNotEmpty()) {
+            item {
+                val displayList = continueListening.take(2)
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(title = "Continue Listening", palette = palette)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 20.dp),
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        displayList.forEach { track ->
+                            ContinueListeningCard(
+                                track = track,
+                                modifier = Modifier.weight(1f),
+                                palette = palette,
+                                onClick = { onTrackClick(track) }
+                            )
+                        }
+                        if (displayList.size == 1) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Liked Songs (Compact Apple Music-style grouped card with rows)
+        if (likedSongs.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(
+                        title = "Liked Songs",
+                        onActionClick = onSeeAllLikedClick,
+                        palette = palette
+                    )
+                    Column(
+                        modifier = Modifier
+                            .padding(horizontal = 20.dp)
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(palette.surface)
+                    ) {
+                        likedSongs.take(5).forEachIndexed { index, track ->
+                            LikedSongRow(
+                                track = track,
+                                palette = palette,
+                                onClick = { onTrackClick(track) }
+                            )
+                            if (index < likedSongs.take(5).lastIndex) {
+                                HorizontalDivider(
+                                    modifier = Modifier.padding(start = 76.dp, end = 16.dp),
+                                    thickness = 0.5.dp,
+                                    color = palette.divider
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 3. Genres (2-column Apple Music Browse-style gradient tiles)
+        if (genres.isNotEmpty()) {
+            item {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    SectionHeader(title = "Genres", palette = palette)
+                    Column(
+                        modifier = Modifier.padding(horizontal = 20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        genres.chunked(2).forEach { rowItems ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                rowItems.forEach { genre ->
+                                    GenreTile(
+                                        genre = genre,
+                                        onClick = { onGenreClick(genre) },
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                }
+                                if (rowItems.size == 1) {
+                                    Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SectionHeader(
+    title: String,
+    onActionClick: (() -> Unit)? = null,
+    palette: MusicThemePalette = rememberMusicThemePalette()
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 20.dp)
+            .then(
+                if (onActionClick != null) Modifier.clickable(onClick = onActionClick) else Modifier
+            ),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(
+            text = title,
+            color = palette.textPrimary,
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = (-0.3).sp
+        )
+        if (onActionClick != null) {
+            Icon(
+                imageVector = Icons.Default.ChevronRight,
+                contentDescription = "See all $title",
+                tint = palette.textSecondary,
+                modifier = Modifier.size(22.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ContinueListeningCard(
+    track: MusicTrackUi,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    palette: MusicThemePalette = rememberMusicThemePalette()
+) {
+    Column(
+        modifier = modifier
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(1f)
+                .clip(RoundedCornerShape(12.dp))
+                .background(palette.surfaceElevated)
+        ) {
+            AsyncImage(
+                model = track.artworkUrl,
+                contentDescription = track.title,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+            // Subtle bottom-right play badge
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(10.dp)
+                    .size(32.dp)
+                    .clip(RoundedCornerShape(50))
+                    .background(Color.Black.copy(alpha = 0.6f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.PlayArrow,
+                    contentDescription = "Play",
+                    tint = Color.White,
+                    modifier = Modifier.size(20.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        Text(
+            text = track.title,
+            color = palette.textPrimary,
+            fontSize = 15.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            text = track.subtitle ?: track.artist,
+            color = palette.textSecondary,
+            fontSize = 13.sp,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun LikedSongRow(
+    track: MusicTrackUi,
+    onClick: () -> Unit,
+    palette: MusicThemePalette = rememberMusicThemePalette()
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        AsyncImage(
+            model = track.artworkUrl,
+            contentDescription = track.title,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier
+                .size(52.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(palette.surfaceElevated)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = track.title,
+                color = palette.textPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = track.artist,
+                color = palette.textSecondary,
+                fontSize = 14.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.Favorite,
+            contentDescription = "Liked",
+            tint = palette.accentRed,
+            modifier = Modifier
+                .padding(start = 8.dp, end = 4.dp)
+                .size(18.dp)
+        )
+    }
+}
+
+@Composable
+private fun GenreTile(
+    genre: MusicGenreUi,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Box(
+        modifier = modifier
+            .height(92.dp)
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                Brush.linearGradient(
+                    colors = listOf(genre.accentStart, genre.accentEnd)
+                )
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.BottomStart
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(
+                    Brush.verticalGradient(
+                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f))
+                    )
+                )
+        )
+        Text(
+            text = genre.name,
+            color = Color.White,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(14.dp)
         )
     }
 }

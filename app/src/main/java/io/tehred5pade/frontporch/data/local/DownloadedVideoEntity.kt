@@ -28,6 +28,9 @@ interface DownloadedVideoDao {
     @Query("SELECT * FROM downloaded_videos ORDER BY downloadedAtMs DESC")
     fun observeAll(): Flow<List<DownloadedVideoEntity>>
 
+    @Query("SELECT * FROM downloaded_videos ORDER BY downloadedAtMs DESC")
+    suspend fun getAllDownloadedVideosOnce(): List<DownloadedVideoEntity>
+
     @Query("SELECT videoId FROM downloaded_videos")
     suspend fun getAllDownloadedVideoIds(): List<String>
 

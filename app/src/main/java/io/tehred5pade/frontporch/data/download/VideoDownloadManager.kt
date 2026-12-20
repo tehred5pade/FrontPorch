@@ -28,6 +28,7 @@ import kotlinx.coroutines.flow.first
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.muxer.MediaMuxerCompat
 import io.tehred5pade.frontporch.data.innertube.FeedVideoItem
+import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.DownloadedVideoDao
 import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
 import io.tehred5pade.frontporch.data.search.SongArtworkResolver
@@ -377,9 +378,8 @@ class VideoDownloadManager(
         private const val TAG = "VideoDownloadManager"
     }
 
-    // Each video can use several parallel connections. Limit simultaneous videos so a
-    // large batch does not saturate the disk/TLS layer and slow every transfer down.
-    private val videoDownloadSlots = Semaphore(3)
+    // Simultaneous video download slots configurable in DownloadSettingsStore.
+    private val videoDownloadSlots = Semaphore(settingsStore.getConcurrentDownloads())
 
     @Volatile
     private var newPipeReady = false
@@ -1077,9 +1077,22 @@ class VideoDownloadManager(
             }
             cancellation.ensureActive()
             validateMediaFile(rawAudioFile, audioOnly = true)
-            updateProgress(video, quality.label, 0.92f, "Downloading artwork from Apple...")
+            updateProgress(video, quality.label, 0.92f, "Downloading artwork & embedding metadata...")
             val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
             cancellation.ensureActive()
+            if (settingsStore.getEmbedMetadataEnabled()) {
+                val artworkBytes = thumbFile?.takeIf { it.exists() }?.readBytes()
+                MediaMetadataEmbedder.embed(
+                    file = rawAudioFile,
+                    title = displayTitle,
+                    artist = displayChannel,
+                    album = "FrontPorch Downloads",
+                    artworkBytes = artworkBytes
+                )
+            }
+            if (settingsStore.getDownloadCaptionsEnabled()) {
+                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+            }
             val saved = saveToChosenFolder(rawAudioFile, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
                 DownloadedVideoEntity(
@@ -1184,9 +1197,22 @@ class VideoDownloadManager(
 
         cancellation.ensureActive()
         validateMediaFile(finalTempFile)
-        updateProgress(video, quality.label, 0.95f, "Generating thumbnail...")
+        updateProgress(video, quality.label, 0.95f, "Generating thumbnail & embedding metadata...")
         val thumbFile = extractFrameFromVideo(finalTempFile, video.videoId)
         cancellation.ensureActive()
+        if (settingsStore.getEmbedMetadataEnabled()) {
+            val artworkBytes = thumbFile?.takeIf { it.exists() }?.readBytes()
+            MediaMetadataEmbedder.embed(
+                file = finalTempFile,
+                title = displayTitle,
+                artist = displayChannel,
+                album = "FrontPorch Downloads",
+                artworkBytes = artworkBytes
+            )
+        }
+        if (settingsStore.getDownloadCaptionsEnabled()) {
+            downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+        }
         val ext = if (isWebmResult) "webm" else "mp4"
         val mime = if (isWebmResult) "video/webm" else "video/mp4"
         val saved = saveToChosenFolder(finalTempFile, sanitizeFileName(displayTitle), ext, mime)
@@ -1213,7 +1239,8 @@ class VideoDownloadManager(
         rawAudioStream: File,
         tempMuxed: File,
         cancellation: DownloadCancellation,
-        resume: Boolean
+        resume: Boolean,
+        preferredAudioLanguage: String = "en"
     ) {
         val displayTitle = hlsInfo.title.ifBlank { video.title }
         val displayChannel = hlsInfo.channelName.ifBlank { video.channelName }
@@ -1232,9 +1259,22 @@ class VideoDownloadManager(
             remuxTracksToMp4(videoRaw = null, audioRaw = rawAudioStream, outMp4 = tempMuxed, cancellation = cancellation)
             cancellation.ensureActive()
             validateMediaFile(tempMuxed, audioOnly = true)
-            updateProgress(video, quality.label, 0.94f, "Downloading artwork from Apple...")
+            updateProgress(video, quality.label, 0.94f, "Downloading artwork & embedding metadata...")
             val thumbFile = downloadAudioThumbnail(video, displayTitle, displayChannel)
             cancellation.ensureActive()
+            if (settingsStore.getEmbedMetadataEnabled()) {
+                val artworkBytes = thumbFile?.takeIf { it.exists() }?.readBytes()
+                MediaMetadataEmbedder.embed(
+                    file = tempMuxed,
+                    title = displayTitle,
+                    artist = displayChannel,
+                    album = "FrontPorch Downloads",
+                    artworkBytes = artworkBytes
+                )
+            }
+            if (settingsStore.getDownloadCaptionsEnabled()) {
+                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+            }
             val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
                 DownloadedVideoEntity(
@@ -1275,10 +1315,22 @@ class VideoDownloadManager(
 
         cancellation.ensureActive()
         validateMediaFile(tempMuxed)
-        updateProgress(video, quality.label, 0.95f, "Generating thumbnail...")
+        updateProgress(video, quality.label, 0.95f, "Generating thumbnail & embedding metadata...")
         val thumbFile = extractFrameFromVideo(tempMuxed, video.videoId)
         cancellation.ensureActive()
-
+        if (settingsStore.getEmbedMetadataEnabled()) {
+            val artworkBytes = thumbFile?.takeIf { it.exists() }?.readBytes()
+            MediaMetadataEmbedder.embed(
+                file = tempMuxed,
+                title = displayTitle,
+                artist = displayChannel,
+                album = "FrontPorch Downloads",
+                artworkBytes = artworkBytes
+            )
+        }
+        if (settingsStore.getDownloadCaptionsEnabled()) {
+            downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+        }
         val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "mp4", "video/mp4")
         dao.upsert(
             DownloadedVideoEntity(
@@ -1292,6 +1344,49 @@ class VideoDownloadManager(
                 isShort = video.isShort
             )
         )
+    }
+
+    private suspend fun downloadSubtitles(
+        videoId: String,
+        displayTitle: String,
+        preferredAudioLanguage: String,
+        cancellation: DownloadCancellation
+    ) {
+        runCatching {
+            val playerUrl = "https://www.youtube.com/youtubei/v1/player"
+            val body = """{"videoId":"$videoId","context":{"client":{"clientName":"ANDROID","clientVersion":"19.29.37"}}}"""
+            val req = Request.Builder()
+                .url(playerUrl)
+                .post(body.toRequestBody("application/json".toMediaType()))
+                .header("User-Agent", "com.google.android.youtube/19.29.37 (Linux; U; Android 11)")
+                .build()
+            okHttpClient.newCall(req).execute().use { resp ->
+                val jsonText = resp.body?.string().orEmpty()
+                if (jsonText.isNotBlank()) {
+                    val root = JSONObject(jsonText)
+                    val tracks = parseCaptionTracks(root)
+                    val targetTrack = tracks.firstOrNull { it.languageCode.equals(preferredAudioLanguage, ignoreCase = true) }
+                        ?: tracks.firstOrNull { it.languageCode.startsWith("en", ignoreCase = true) }
+                        ?: tracks.firstOrNull()
+                    if (targetTrack != null) {
+                        val vttReq = Request.Builder().url(targetTrack.url).build()
+                        okHttpClient.newCall(vttReq).execute().use { vttResp ->
+                            val vttContent = vttResp.body?.string().orEmpty()
+                            if (vttContent.isNotBlank()) {
+                                val vttFile = File(tempWorkDir, "${videoId}_sub.vtt")
+                                vttFile.writeText(vttContent)
+                                saveToChosenFolder(
+                                    vttFile,
+                                    "${sanitizeFileName(displayTitle)}.${targetTrack.languageCode}",
+                                    "vtt",
+                                    "text/vtt"
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private suspend fun downloadAudioThumbnail(

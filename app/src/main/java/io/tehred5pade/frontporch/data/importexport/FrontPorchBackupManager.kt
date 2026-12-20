@@ -1,6 +1,5 @@
 package io.tehred5pade.frontporch.data.importexport
 
-
 import android.content.Context
 import androidx.datastore.preferences.core.booleanPreferencesKey
 import androidx.datastore.preferences.core.doublePreferencesKey
@@ -17,28 +16,38 @@ import io.tehred5pade.frontporch.data.local.AffinityScoreEntity
 import io.tehred5pade.frontporch.data.local.BlockedShortChannelEntity
 import io.tehred5pade.frontporch.data.local.ChannelAffinityEntity
 import io.tehred5pade.frontporch.data.local.ChannelWeightEntity
+import io.tehred5pade.frontporch.data.local.DownloadedVideoEntity
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
+import io.tehred5pade.frontporch.data.local.SeedTopicExpansionEntity
 import io.tehred5pade.frontporch.data.local.SeedTopicWeightEntity
 import io.tehred5pade.frontporch.data.local.SeenShortEntity
 import io.tehred5pade.frontporch.data.local.ShortFeedbackEntity
 import io.tehred5pade.frontporch.data.local.TagAffinityEntity
+import io.tehred5pade.frontporch.data.local.WatchHistoryEntity
 import io.tehred5pade.frontporch.data.playlist.Playlist
 import io.tehred5pade.frontporch.data.playlist.PlaylistEntry
 import io.tehred5pade.frontporch.data.playlist.PlaylistStore
 import io.tehred5pade.frontporch.data.prefs.UserSettingsDataStore
 import io.tehred5pade.frontporch.data.sponsorblock.SponsorBlockPreferences
+import io.tehred5pade.frontporch.shorts.PoolChannelEntity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipInputStream
+import java.util.zip.ZipOutputStream
 
 data class ImportSummary(
     val channelsImported: Int,
     val podcastsImported: Int,
     val playlistsImported: Int,
     val algorithmEntriesImported: Int,
+    val historyEntriesImported: Int,
     val settingsRestored: Boolean
 )
 
@@ -51,7 +60,7 @@ object FrontPorchBackupManager {
         playlistStore: PlaylistStore
     ): String = withContext(Dispatchers.IO) {
         val root = JSONObject()
-        root.put("version", 3)
+        root.put("version", 4)
         root.put("timestamp", System.currentTimeMillis())
 
         // 1. Settings (DataStore & SharedPreferences with typed values)
@@ -180,7 +189,7 @@ object FrontPorchBackupManager {
         }
         root.put("playlists", playlistsArray)
 
-        // 4. YouTube Shorts Algorithm Data (Likes & Dislikes, Affinities, Seen)
+        // 4. YouTube Shorts Algorithm Data (Seed/Block lists, Feedback, Affinities, Pool Channels)
         val recommendationDao = db.recommendationDao()
         val algoObj = JSONObject()
 
@@ -289,6 +298,19 @@ object FrontPorchBackupManager {
         }
         algoObj.put("shorts_seed_topic_weights", twArray)
 
+        val seedExpansions = recommendationDao.getAllSeedExpansions()
+        val seArray = JSONArray()
+        seedExpansions.forEach { se ->
+            seArray.put(
+                JSONObject().apply {
+                    put("seedTopic", se.seedTopic)
+                    put("expandedPhrasesJson", se.expandedPhrasesJson)
+                    put("createdAt", se.createdAt)
+                }
+            )
+        }
+        algoObj.put("seed_topic_expansions", seArray)
+
         val blockedChannels = recommendationDao.getBlockedChannels()
         val bcArray = JSONArray()
         blockedChannels.forEach { bc ->
@@ -302,9 +324,115 @@ object FrontPorchBackupManager {
         }
         algoObj.put("blocked_short_channels", bcArray)
 
+        val poolChannels = db.twoHopShortsDao().getActivePoolChannels()
+        val pcArray = JSONArray()
+        poolChannels.forEach { pc ->
+            pcArray.put(
+                JSONObject().apply {
+                    put("channelUrl", pc.channelUrl)
+                    put("channelName", pc.channelName)
+                    put("sourceTier", pc.sourceTier)
+                    put("discoveredViaChannelUrl", pc.discoveredViaChannelUrl.orEmpty())
+                    put("poolWeight", pc.poolWeight)
+                    put("dislikeCount", pc.dislikeCount)
+                    put("lastFetchedMs", pc.lastFetchedMs)
+                }
+            )
+        }
+        algoObj.put("shorts_pool_channels", pcArray)
+
         root.put("shorts_algorithm", algoObj)
 
+        // 5. Watch / Playback History
+        val historyList = db.watchHistoryDao().getHistoryOnce()
+        val historyArray = JSONArray()
+        historyList.forEach { h ->
+            historyArray.put(
+                JSONObject().apply {
+                    put("videoId", h.videoId)
+                    put("title", h.title)
+                    put("channelTitle", h.channelTitle)
+                    put("thumbnailUrl", h.thumbnailUrl)
+                    put("duration", h.duration)
+                    put("playbackPosition", h.playbackPosition)
+                    put("watchedTimestamp", h.watchedTimestamp)
+                }
+            )
+        }
+        root.put("watch_history", historyArray)
+
+        // 6. Downloaded Media Library Index
+        val downloadedList = db.downloadedVideoDao().getAllDownloadedVideosOnce()
+        val downloadedArray = JSONArray()
+        downloadedList.forEach { dv ->
+            downloadedArray.put(
+                JSONObject().apply {
+                    put("videoId", dv.videoId)
+                    put("title", dv.title)
+                    put("channelName", dv.channelName)
+                    put("localVideoPath", dv.localVideoPath)
+                    put("localThumbnailPath", dv.localThumbnailPath.orEmpty())
+                    put("fileSizeBytes", dv.fileSizeBytes)
+                    put("downloadedAtMs", dv.downloadedAtMs)
+                    put("durationSeconds", dv.durationSeconds)
+                    put("isShort", dv.isShort)
+                    put("isWatched", dv.isWatched)
+                }
+            )
+        }
+        root.put("downloaded_videos", downloadedArray)
+
         return@withContext root.toString(2)
+    }
+
+    suspend fun exportBackupZip(
+        context: Context,
+        db: FrontPorchDatabase,
+        subscriptionDao: SubscriptionDao,
+        playlistStore: PlaylistStore,
+        outputStream: OutputStream
+    ) = withContext(Dispatchers.IO) {
+        val jsonText = exportBackup(context, db, subscriptionDao, playlistStore)
+        ZipOutputStream(outputStream).use { zip ->
+            val entry = ZipEntry("backup.json")
+            zip.putNextEntry(entry)
+            zip.write(jsonText.toByteArray(Charsets.UTF_8))
+            zip.closeEntry()
+            zip.flush()
+        }
+    }
+
+    suspend fun importBackupFromStream(
+        context: Context,
+        db: FrontPorchDatabase,
+        subscriptionDao: SubscriptionDao,
+        playlistStore: PlaylistStore,
+        inputStream: InputStream
+    ): Result<ImportSummary> = withContext(Dispatchers.IO) {
+        runCatching {
+            val bytes = inputStream.readBytes()
+            val isZip = bytes.size >= 4 &&
+                bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte() &&
+                bytes[2] == 0x03.toByte() && bytes[3] == 0x04.toByte()
+
+            val jsonText = if (isZip) {
+                var extractedJson: String? = null
+                ZipInputStream(bytes.inputStream()).use { zip ->
+                    while (true) {
+                        val entry = zip.nextEntry ?: break
+                        if (entry.name.endsWith(".json", ignoreCase = true)) {
+                            extractedJson = zip.bufferedReader(Charsets.UTF_8).readText()
+                            break
+                        }
+                    }
+                }
+                extractedJson ?: error("No backup.json found inside the ZIP archive")
+            } else {
+                bytes.toString(Charsets.UTF_8)
+            }
+
+            importBackup(context, db, subscriptionDao, playlistStore, jsonText).getOrThrow()
+        }
     }
 
     suspend fun importBackup(
@@ -416,7 +544,7 @@ object FrontPorchBackupManager {
                 settingsRestored = true
             }
 
-            // 2. Merge / Add Channels (YouTube Subscriptions) without overriding existing ones
+            // 2. Merge / Add Channels (YouTube Subscriptions)
             var channelsCount = 0
             val channelsArray = root.optJSONArray("channels")
             if (channelsArray != null) {
@@ -439,13 +567,12 @@ object FrontPorchBackupManager {
                     }
                 }
                 if (subList.isNotEmpty()) {
-                    // insertAll uses REPLACE, adding new ones and updating existing ones without clearing the table
                     subscriptionDao.insertAll(subList)
                     channelsCount = subList.size
                 }
             }
 
-            // 2.5. Merge / Add Podcasts without overriding existing ones
+            // 2.5. Merge / Add Podcasts
             var podcastsCount = 0
             val podcastsArray = root.optJSONArray("podcasts") ?: root.optJSONArray("podcast_subscriptions")
             if (podcastsArray != null) {
@@ -472,7 +599,7 @@ object FrontPorchBackupManager {
                 }
             }
 
-            // 3. Merge Playlists (match by ID or name, combine entries by videoId)
+            // 3. Merge Playlists
             var playlistsCount = 0
             val playlistsArray = root.optJSONArray("playlists")
             if (playlistsArray != null) {
@@ -506,7 +633,7 @@ object FrontPorchBackupManager {
                 playlistsCount = playlistStore.mergeImported(imported)
             }
 
-            // 4. Merge Shorts Algorithm Data (Likes & Dislikes, Affinities, Seen)
+            // 4. Merge Shorts Algorithm & Seed/Block Lists
             var algoCount = 0
             val recommendationDao = db.recommendationDao()
             val algoObj = root.optJSONObject("shorts_algorithm")
@@ -644,6 +771,23 @@ object FrontPorchBackupManager {
                     }
                 }
 
+                val seArr = algoObj.optJSONArray("seed_topic_expansions")
+                if (seArr != null) {
+                    for (i in 0 until seArr.length()) {
+                        val obj = seArr.optJSONObject(i) ?: continue
+                        val topic = obj.optString("seedTopic")
+                        if (topic.isBlank()) continue
+                        recommendationDao.upsertSeedExpansion(
+                            SeedTopicExpansionEntity(
+                                seedTopic = topic,
+                                expandedPhrasesJson = obj.optString("expandedPhrasesJson", "[]"),
+                                createdAt = obj.optLong("createdAt", System.currentTimeMillis())
+                            )
+                        )
+                        algoCount++
+                    }
+                }
+
                 val bcArr = algoObj.optJSONArray("blocked_short_channels")
                 if (bcArr != null) {
                     for (i in 0 until bcArr.length()) {
@@ -660,6 +804,77 @@ object FrontPorchBackupManager {
                         algoCount++
                     }
                 }
+
+                val pcArr = algoObj.optJSONArray("shorts_pool_channels")
+                if (pcArr != null) {
+                    val twoHopDao = db.twoHopShortsDao()
+                    for (i in 0 until pcArr.length()) {
+                        val obj = pcArr.optJSONObject(i) ?: continue
+                        val channelUrl = obj.optString("channelUrl")
+                        if (channelUrl.isBlank()) continue
+                        twoHopDao.upsertChannel(
+                            PoolChannelEntity(
+                                channelUrl = channelUrl,
+                                channelName = obj.optString("channelName"),
+                                sourceTier = obj.optInt("sourceTier", 1),
+                                discoveredViaChannelUrl = obj.optString("discoveredViaChannelUrl").takeIf { it.isNotBlank() },
+                                poolWeight = obj.optDouble("poolWeight", 1.0),
+                                dislikeCount = obj.optInt("dislikeCount", 0),
+                                lastFetchedMs = obj.optLong("lastFetchedMs", System.currentTimeMillis())
+                            )
+                        )
+                        algoCount++
+                    }
+                }
+            }
+
+            // 5. Merge Watch / Playback History
+            var historyCount = 0
+            val historyArr = root.optJSONArray("watch_history")
+            if (historyArr != null) {
+                val watchDao = db.watchHistoryDao()
+                for (i in 0 until historyArr.length()) {
+                    val obj = historyArr.optJSONObject(i) ?: continue
+                    val videoId = obj.optString("videoId")
+                    if (videoId.isBlank()) continue
+                    watchDao.insertHistory(
+                        WatchHistoryEntity(
+                            videoId = videoId,
+                            title = obj.optString("title"),
+                            channelTitle = obj.optString("channelTitle"),
+                            thumbnailUrl = obj.optString("thumbnailUrl"),
+                            duration = obj.optLong("duration", 0L),
+                            playbackPosition = obj.optLong("playbackPosition", 0L),
+                            watchedTimestamp = obj.optLong("watchedTimestamp", System.currentTimeMillis())
+                        )
+                    )
+                    historyCount++
+                }
+            }
+
+            // 6. Merge Downloaded Media Library Index
+            val downloadedArr = root.optJSONArray("downloaded_videos")
+            if (downloadedArr != null) {
+                val downloadedDao = db.downloadedVideoDao()
+                for (i in 0 until downloadedArr.length()) {
+                    val obj = downloadedArr.optJSONObject(i) ?: continue
+                    val videoId = obj.optString("videoId")
+                    if (videoId.isBlank()) continue
+                    downloadedDao.upsert(
+                        DownloadedVideoEntity(
+                            videoId = videoId,
+                            title = obj.optString("title"),
+                            channelName = obj.optString("channelName"),
+                            localVideoPath = obj.optString("localVideoPath"),
+                            localThumbnailPath = obj.optString("localThumbnailPath").takeIf { it.isNotBlank() },
+                            fileSizeBytes = obj.optLong("fileSizeBytes", 0L),
+                            downloadedAtMs = obj.optLong("downloadedAtMs", System.currentTimeMillis()),
+                            durationSeconds = obj.optInt("durationSeconds", 0),
+                            isShort = obj.optBoolean("isShort", false),
+                            isWatched = obj.optBoolean("isWatched", false)
+                        )
+                    )
+                }
             }
 
             ImportSummary(
@@ -667,6 +882,7 @@ object FrontPorchBackupManager {
                 podcastsImported = podcastsCount,
                 playlistsImported = playlistsCount,
                 algorithmEntriesImported = algoCount,
+                historyEntriesImported = historyCount,
                 settingsRestored = settingsRestored
             )
         }

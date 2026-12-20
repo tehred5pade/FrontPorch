@@ -9,10 +9,9 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -204,8 +203,7 @@ fun FrontPorchMusicTab(
                     track = track,
                     isPlaying = isPlaying,
                     onClick = { onTrackClick(track) },
-                    onLike = { onRateTrack(track, +1) },
-                    onDislike = { onRateTrack(track, -1) }
+                    onLike = { onRateTrack(track, if (track.isLiked) 0 else 1) }
                 )
             }
         }
@@ -310,8 +308,7 @@ private fun SpotifyTrackRow(
     track: MusicTrackRowItem,
     isPlaying: Boolean,
     onClick: () -> Unit,
-    onLike: () -> Unit,
-    onDislike: () -> Unit
+    onLike: () -> Unit
 ) {
     Row(
         modifier = Modifier
@@ -349,18 +346,10 @@ private fun SpotifyTrackRow(
         }
         IconButton(onClick = onLike, modifier = Modifier.size(32.dp)) {
             Icon(
-                imageVector = Icons.Default.ThumbUp,
-                contentDescription = "Like",
-                tint = if (track.isLiked) MusicSpotifyColors.SpotifyGreen else MusicSpotifyColors.TextSecondary,
-                modifier = Modifier.size(16.dp)
-            )
-        }
-        IconButton(onClick = onDislike, modifier = Modifier.size(32.dp)) {
-            Icon(
-                imageVector = Icons.Default.ThumbDown,
-                contentDescription = "Dislike",
-                tint = MusicSpotifyColors.TextSecondary,
-                modifier = Modifier.size(16.dp)
+                imageVector = Icons.Default.Favorite,
+                contentDescription = if (track.isLiked) "Unlike" else "Like",
+                tint = if (track.isLiked) Color(0xFFFA243C) else MusicSpotifyColors.TextSecondary,
+                modifier = Modifier.size(18.dp)
             )
         }
     }

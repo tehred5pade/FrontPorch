@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Replay10
 import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
+import androidx.compose.material.icons.outlined.PictureInPictureAlt
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -170,6 +171,8 @@ fun VideoPlayerControlsOverlay(
     onSeekToSeconds: (Long) -> Unit,
     showQualityButton: Boolean = true,
     showCaptionButton: Boolean = true,
+    showPipButton: Boolean = true,
+    onEnterPip: () -> Unit = {},
     onUserInteraction: (() -> Unit)? = null,
     modifier: Modifier = Modifier
 ) {
@@ -208,56 +211,82 @@ fun VideoPlayerControlsOverlay(
             Box(
                 modifier = Modifier.fillMaxSize()
             ) {
-                // Top Right Quality Control Overlay
-                if (showQualityButton) {
+                // Top Right Quality & PiP Controls Overlay
+                if (showQualityButton || showPipButton) {
                     var qualityMenuExpanded by remember { mutableStateOf(false) }
-                    Box(
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(16.dp)
                     ) {
-                        Surface(
-                            onClick = { qualityMenuExpanded = true },
-                            shape = RoundedCornerShape(16.dp),
-                            color = Color.Black.copy(alpha = 0.5f),
-                            modifier = Modifier
-                                .focusRequester(qualityFocusRequester)
-                                .focusProperties {
-                                    down = playPauseFocusRequester
-                                }
-                                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(16.dp)) else Modifier)
-                        ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                contentAlignment = Alignment.Center
+                        if (showPipButton) {
+                            Surface(
+                                onClick = onEnterPip,
+                                shape = RoundedCornerShape(16.dp),
+                                color = Color.Black.copy(alpha = 0.5f)
                             ) {
-                                Text(
-                                    text = currentQuality,
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelMedium,
-                                    fontWeight = FontWeight.Bold
-                                )
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Outlined.PictureInPictureAlt,
+                                        contentDescription = "Pop-Up / Picture-in-Picture",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(20.dp)
+                                    )
+                                }
                             }
                         }
-                        DropdownMenu(
-                            expanded = qualityMenuExpanded,
-                            onDismissRequest = { qualityMenuExpanded = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text("Quality: $currentQuality") },
-                                onClick = {},
-                                enabled = false
-                            )
-                            HorizontalDivider()
-                            availableQualities.forEach { q ->
-                                DropdownMenuItem(
-                                    text = { Text(q) },
-                                    onClick = {
-                                        qualityMenuExpanded = false
-                                        onQualitySelected(q)
-                                    },
-                                    modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier
-                                )
+
+                        if (showQualityButton) {
+                            Box {
+                                Surface(
+                                    onClick = { qualityMenuExpanded = true },
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = Color.Black.copy(alpha = 0.5f),
+                                    modifier = Modifier
+                                        .focusRequester(qualityFocusRequester)
+                                        .focusProperties {
+                                            down = playPauseFocusRequester
+                                        }
+                                        .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(16.dp)) else Modifier)
+                                ) {
+                                    Box(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = currentQuality,
+                                            color = Color.White,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                                DropdownMenu(
+                                    expanded = qualityMenuExpanded,
+                                    onDismissRequest = { qualityMenuExpanded = false }
+                                ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Quality: $currentQuality") },
+                                        onClick = {},
+                                        enabled = false
+                                    )
+                                    HorizontalDivider()
+                                    availableQualities.forEach { q ->
+                                        DropdownMenuItem(
+                                            text = { Text(q) },
+                                            onClick = {
+                                                qualityMenuExpanded = false
+                                                onQualitySelected(q)
+                                            },
+                                            modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier
+                                        )
+                                    }
+                                }
                             }
                         }
                     }

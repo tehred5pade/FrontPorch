@@ -114,6 +114,8 @@ fun DraggableVideoPlayerOverlay(
     fallbackTitle: String? = null,
     fallbackChannel: String? = null,
     playerGesturesEnabled: Boolean = true,
+    isInPip: Boolean = false,
+    onEnterPip: () -> Unit = {},
     commentsContent: @Composable ColumnScope.() -> Unit
 ) {
     val context = LocalContext.current
@@ -165,7 +167,7 @@ fun DraggableVideoPlayerOverlay(
     }
 
     val isMinimized by remember {
-        derivedStateOf { collapseProgress.floatValue > 0.92f }
+        derivedStateOf { !isInPip && collapseProgress.floatValue > 0.92f }
     }
 
     val barCoords = remember { LayoutCoordinatesRef() }
@@ -244,7 +246,7 @@ fun DraggableVideoPlayerOverlay(
         val miniVideoWidth = miniVideoHeight * (16f / 9f)
         val miniVerticalPadding = (miniBarHeight - miniVideoHeight) / 2f
 
-        val p = if (isLandscape) 0f else collapseProgress.floatValue.coerceIn(0f, 1f)
+        val p = if (isLandscape || isInPip) 0f else collapseProgress.floatValue.coerceIn(0f, 1f)
 
         val currentVideoWidth = if (isLandscape) screenWidth else lerp(expandedVideoWidth, miniVideoWidth, p)
         val currentVideoHeight = if (isLandscape) screenHeight else lerp(expandedVideoHeight, miniVideoHeight, p)
@@ -426,7 +428,7 @@ fun DraggableVideoPlayerOverlay(
         //    It carries its own background (instead of a full-screen scrim) so the
         //    feed behind the player stays visible around it while the player is
         //    dragged down, rather than the whole screen going black.
-        if (!isLandscape && p <= 0.4f) {
+        if (!isLandscape && !isInPip && p <= 0.4f) {
             Column(
                 modifier = Modifier
                     .fillMaxSize()
@@ -481,7 +483,7 @@ fun DraggableVideoPlayerOverlay(
                 .then(barDragModifier)
         ) {
             // Mini-player metadata & controls (Musicast layout)
-            if (p > 0.35f && !isLandscape) {
+            if (p > 0.35f && !isLandscape && !isInPip) {
                 Row(
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier
@@ -618,15 +620,17 @@ fun DraggableVideoPlayerOverlay(
                         embeddedMode = true,
                         // Keep the controls mounted for the whole drag and fade them out
                         // instead of unmounting at a threshold (which popped mid-swipe).
-                        showExpandedControls = !isMinimized,
-                        controlsVisible = p < 0.25f,
+                        showExpandedControls = !isMinimized && !isInPip,
+                        showPipButton = !isInPip,
+                        controlsVisible = p < 0.25f && !isInPip,
                         hasPreviousVideo = hasPreviousVideo,
                         hasNextVideo = hasNextVideo,
                         onPreviousVideo = onPreviousVideo,
                         onNextVideo = onNextVideo,
                         onPlaybackEnded = onPlaybackEnded,
                         // The mini player has no gesture controls; the bar handles its taps.
-                        playerGesturesEnabled = playerGesturesEnabled && !isMinimized,
+                        playerGesturesEnabled = playerGesturesEnabled && !isMinimized && !isInPip,
+                        onEnterPip = onEnterPip,
                         onPullDown = onPullDownStable,
                         onPullDownEnd = onPullDownEndStable,
                         onBack = onBackStable

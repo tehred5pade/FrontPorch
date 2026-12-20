@@ -33,7 +33,11 @@ fun Modifier.frostedGlass(
     hazeState: HazeState?,
     glassStyle: HazeStyle?,
     shape: Shape,
-    elevation: Dp = 10.dp
+    elevation: Dp = 10.dp,
+    // Overrides the glass tint (and the opaque fallback) for callers whose
+    // palette differs from the ambient color scheme, e.g. Music's light
+    // palettes inside its dark theme wrapper.
+    containerColor: Color? = null
 ): Modifier {
     val context = LocalContext.current
     val isTv = remember(context) { context.isTvDevice() }
@@ -48,10 +52,10 @@ fun Modifier.frostedGlass(
         return this
             .shadow(elevation = elevation, shape = shape)
             .clip(shape)
-            .background(MaterialTheme.colorScheme.surface)
+            .background(containerColor ?: MaterialTheme.colorScheme.surface)
     }
 
-    val container = MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.62f)
+    val container = (containerColor ?: MaterialTheme.colorScheme.surfaceContainer).copy(alpha = 0.62f)
     return this
         .shadow(
             elevation = elevation,

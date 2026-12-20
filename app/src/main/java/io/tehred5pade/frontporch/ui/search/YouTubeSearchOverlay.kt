@@ -64,6 +64,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
@@ -112,11 +113,16 @@ fun FrostedTopSearchBar(
     onActivateSearch: () -> Unit,
     onCloseSearch: () -> Unit,
     onSubmitSearch: (String) -> Unit,
+    placeholderText: String = "Search YouTube",
+    containerColor: Color? = null,
+    contentColor: Color? = null,
     trailingAction: @Composable () -> Unit = {},
     isLoading: Boolean = false,
     modifier: Modifier = Modifier
 ) {
     val scheme = MaterialTheme.colorScheme
+    val effectiveContentColor = contentColor ?: scheme.onSurface
+    val effectiveIconColor = contentColor ?: scheme.onSurface
     val focusManager = LocalFocusManager.current
     val focusRequester = remember { FocusRequester() }
     val density = LocalDensity.current
@@ -170,11 +176,15 @@ fun FrostedTopSearchBar(
         Box(
             modifier = Modifier
                 .fillMaxSize()
+                // Always the tab bar's frosted recipe (Haze blur + translucent
+                // tint); containerColor only retints the glass, it no longer
+                // forces an opaque pill.
                 .frostedGlass(
                     hazeState = hazeState,
                     glassStyle = glassStyle,
                     shape = pillShape,
-                    elevation = 10.dp
+                    elevation = 10.dp,
+                    containerColor = containerColor
                 )
                 .clickable(enabled = !isSearchActive) { onActivateSearch() }
                 .padding(horizontal = 12.dp),
@@ -195,14 +205,14 @@ fun FrostedTopSearchBar(
                         Icon(
                             imageVector = Icons.AutoMirrored.Filled.ArrowBack,
                             contentDescription = "Exit search",
-                            tint = scheme.onSurface
+                            tint = effectiveIconColor
                         )
                     }
                 } else {
                     Icon(
                         imageVector = Icons.Filled.Search,
                         contentDescription = "Search YouTube",
-                        tint = scheme.onSurface,
+                        tint = effectiveIconColor,
                         modifier = Modifier.size(20.dp)
                     )
                 }
@@ -213,6 +223,13 @@ fun FrostedTopSearchBar(
                     contentAlignment = Alignment.CenterStart,
                     modifier = Modifier.weight(1f)
                 ) {
+                    if (query.isEmpty()) {
+                        Text(
+                            text = placeholderText,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = effectiveContentColor.copy(alpha = 0.6f)
+                        )
+                    }
                     BasicTextField(
                         value = query,
                         onValueChange = {
@@ -220,7 +237,7 @@ fun FrostedTopSearchBar(
                             onQueryChange(it)
                         },
                         singleLine = true,
-                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = scheme.onSurface),
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = effectiveContentColor),
                         cursorBrush = SolidColor(scheme.primary),
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
@@ -243,7 +260,7 @@ fun FrostedTopSearchBar(
                         Icon(
                             imageVector = Icons.Filled.Close,
                             contentDescription = "Clear search",
-                            tint = scheme.onSurfaceVariant,
+                            tint = effectiveIconColor.copy(alpha = 0.7f),
                             modifier = Modifier.size(18.dp)
                         )
                     }
@@ -252,6 +269,118 @@ fun FrostedTopSearchBar(
                 if (!isSearchActive) {
                     trailingAction()
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Reported up to MainActivity, which renders the filter pill as a sibling of
+ * the haze source (like the tab bar) so its frosted blur/color match. The
+ * selected filter/sort state itself stays owned by the results screen.
+ */
+data class SearchFilterBarState(
+    val selectedSort: SearchSort,
+    val selectedFilter: SearchFilter,
+    val onSortSelected: (SearchSort) -> Unit,
+    val onFilterSelected: (SearchFilter) -> Unit
+)
+
+/**
+ * Sort selector plus content-type filters in one frosted pill. The menu is
+ * inline (not a platform popup) so a back swipe closes it instead of leaving
+ * the screen.
+ */
+@Composable
+fun SearchFilterPill(
+    selectedSort: SearchSort,
+    selectedFilter: SearchFilter,
+    onSortSelected: (SearchSort) -> Unit,
+    onFilterSelected: (SearchFilter) -> Unit,
+    hazeState: HazeState?,
+    glassStyle: HazeStyle?,
+    startContentPadding: Dp = 0.dp,
+    endContentPadding: Dp = 0.dp,
+    modifier: Modifier = Modifier
+) {
+    val scheme = MaterialTheme.colorScheme
+    var sortMenuExpanded by remember { mutableStateOf(false) }
+    Box(
+        modifier = modifier
+            .padding(start = 12.dp + startContentPadding, end = 12.dp + endContentPadding)
+            .frostedGlass(
+                hazeState = hazeState,
+                glassStyle = glassStyle,
+                shape = RoundedCornerShape(50),
+                elevation = 10.dp
+            )
+            .pointerInput(Unit) { detectHorizontalDragGestures { _, _ -> } }
+            .padding(horizontal = 6.dp, vertical = 4.dp)
+    ) {
+        Row(
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Box(modifier = Modifier.weight(1f)) {
+                SearchPillButton(
+                    label = selectedSort.label,
+                    selected = true,
+                    onClick = { sortMenuExpanded = true },
+                    trailingIcon = {
+                        Icon(
+                            imageVector = Icons.Default.ArrowDropDown,
+                            contentDescription = "Change sort order",
+                            tint = scheme.onSurfaceVariant,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                )
+
+                DropdownMenu(
+                    expanded = sortMenuExpanded,
+                    onDismissRequest = { sortMenuExpanded = false }
+                ) {
+                    SearchSort.entries.forEach { sortOption ->
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = sortOption.label,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    overflow = TextOverflow.Ellipsis,
+                                    color = if (sortOption == selectedSort) {
+                                        scheme.primary
+                                    } else {
+                                        scheme.onSurface
+                                    }
+                                )
+                            },
+                            onClick = {
+                                onSortSelected(sortOption)
+                                sortMenuExpanded = false
+                            },
+                            trailingIcon = {
+                                if (sortOption == selectedSort) {
+                                    Icon(
+                                        imageVector = Icons.Default.Check,
+                                        contentDescription = "Selected",
+                                        tint = scheme.onSurface
+                                    )
+                                }
+                            }
+                        )
+                    }
+                }
+            }
+
+            SearchFilter.entries.forEach { filter ->
+                SearchPillButton(
+                    label = filter.label,
+                    selected = filter == selectedFilter,
+                    onClick = { onFilterSelected(filter) },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }
@@ -340,6 +469,7 @@ fun YouTubeSearchResultsScreen(
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit,
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit,
     onBackOverlayChanged: (String, Boolean) -> Unit = { _, _ -> },
+    onFilterBarStateChanged: (SearchFilterBarState?) -> Unit = {},
     onDismiss: () -> Unit,
     // The pager keeps every tab mounted, so only the visible Search page may intercept back.
     handleBack: Boolean = true
@@ -353,7 +483,19 @@ fun YouTubeSearchResultsScreen(
 
     var selectedFilter by remember { mutableStateOf(SearchFilter.ALL) }
     var selectedSort by remember { mutableStateOf(SearchSort.RELEVANCE) }
-    var sortMenuExpanded by remember { mutableStateOf(false) }
+
+    // Report the filter selection up to MainActivity, which renders the pill
+    // as a root-level overlay so its frosted blur/color match the tab bar.
+    val filterBarState = remember(selectedFilter, selectedSort) {
+        SearchFilterBarState(
+            selectedSort = selectedSort,
+            selectedFilter = selectedFilter,
+            onSortSelected = { selectedSort = it },
+            onFilterSelected = { selectedFilter = it }
+        )
+    }
+    LaunchedEffect(filterBarState) { onFilterBarStateChanged(filterBarState) }
+    DisposableEffect(Unit) { onDispose { onFilterBarStateChanged(null) } }
 
     val allResults = remember { mutableStateListOf<YouTubeSearchResult>() }
     var visibleCount by remember { mutableIntStateOf(0) }
@@ -534,104 +676,27 @@ fun YouTubeSearchResultsScreen(
         )
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(scheme.background)
-            .padding(top = topContentPadding)
-    ) {
-        // Sort selector plus content-type filters share one frosted pill. The menu is inline
-        // (not a platform popup) so a back swipe closes it instead of leaving the screen.
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 12.dp + startContentPadding, end = 12.dp + endContentPadding)
-                .frostedGlass(
-                    hazeState = hazeState,
-                    glassStyle = glassStyle,
-                    shape = RoundedCornerShape(50),
-                    elevation = 10.dp
-                )
-                .pointerInput(Unit) { detectHorizontalDragGestures { _, _ -> } }
-                .padding(horizontal = 6.dp, vertical = 4.dp)
-        ) {
-            Row(
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Box(modifier = Modifier.weight(1f)) {
-                    SearchPillButton(
-                        label = selectedSort.label,
-                        selected = true,
-                        onClick = { sortMenuExpanded = true },
-                        trailingIcon = {
-                            Icon(
-                                imageVector = Icons.Default.ArrowDropDown,
-                                contentDescription = "Change sort order",
-                                tint = scheme.onSurfaceVariant,
-                                modifier = Modifier.size(18.dp)
-                            )
-                        }
-                    )
+    // Results run full-bleed behind the floating filter pill (and, from
+    // SearchScreen, behind the search bar) so scrolling thumbnails pass under
+    // the pills instead of being hard-clipped at a Column slot edge. No opaque
+    // background here: MainActivity's container already provides one.
+    // 10.dp vertical padding + ~20.dp label line in each pill button, plus this
+    // pill's own 4.dp vertical padding.
+    val filterPillHeight = 48.dp
+    Box(modifier = Modifier.fillMaxSize()) {
+        // The filter pill itself is drawn by MainActivity as a sibling of
+        // the haze source (like the tab bar) so its frosted blur/color match;
+        // this screen only reserves its height in the content top padding.
 
-                    DropdownMenu(
-                        expanded = sortMenuExpanded,
-                        onDismissRequest = { sortMenuExpanded = false }
-                    ) {
-                        SearchSort.entries.forEach { sortOption ->
-                            DropdownMenuItem(
-                                text = {
-                                    Text(
-                                        text = sortOption.label,
-                                        maxLines = 1,
-                                        softWrap = false,
-                                        overflow = TextOverflow.Ellipsis,
-                                        color = if (sortOption == selectedSort) {
-                                            scheme.primary
-                                        } else {
-                                            scheme.onSurface
-                                        }
-                                    )
-                                },
-                                onClick = {
-                                    selectedSort = sortOption
-                                    sortMenuExpanded = false
-                                },
-                                trailingIcon = {
-                                    if (sortOption == selectedSort) {
-                                        Icon(
-                                            imageVector = Icons.Default.Check,
-                                            contentDescription = "Selected",
-                                            tint = scheme.onSurface
-                                        )
-                                    }
-                                }
-                            )
-                        }
-                    }
-                }
-
-                SearchFilter.entries.forEach { filter ->
-                    SearchPillButton(
-                        label = filter.label,
-                        selected = filter == selectedFilter,
-                        onClick = { selectedFilter = filter },
-                        modifier = Modifier.weight(1f)
-                    )
-                }
-            }
-        }
-
-        Spacer(modifier = Modifier.height(6.dp))
-
+        // The 6.dp that used to separate the pill from the content now lives in
+        // each state's top padding below (pill height + 6.dp spacer + original gap).
         when {
             isInitialLoading && allResults.isEmpty() -> {
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 48.dp)
+                        .padding(top = topContentPadding + filterPillHeight + 6.dp + 48.dp)
                 ) {
                     CircularProgressIndicator(color = scheme.primary)
                 }
@@ -642,7 +707,7 @@ fun YouTubeSearchResultsScreen(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 48.dp)
+                        .padding(top = topContentPadding + filterPillHeight + 6.dp + 48.dp)
                 ) {
                     Column(
                         horizontalAlignment = Alignment.CenterHorizontally,
@@ -666,7 +731,7 @@ fun YouTubeSearchResultsScreen(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(top = 48.dp)
+                        .padding(top = topContentPadding + filterPillHeight + 6.dp + 48.dp)
                 ) {
                     Text(
                         text = "No results found for \"$query\"",
@@ -682,7 +747,9 @@ fun YouTubeSearchResultsScreen(
                     contentPadding = PaddingValues(
                         start = 12.dp + startContentPadding,
                         end = 12.dp + endContentPadding,
-                        top = 6.dp,
+                        // Pill plus the original 6.dp spacer and 6.dp content gap,
+                        // so the first row rests where it did in the Column layout.
+                        top = topContentPadding + filterPillHeight + 6.dp + 6.dp,
                         bottom = bottomContentPadding
                     ),
                     verticalArrangement = Arrangement.spacedBy(12.dp),

@@ -59,6 +59,7 @@
             android:launchMode="singleTop"
             android:label="@string/app_name"
             android:theme="@style/Theme.FrontPorch"
+            android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>

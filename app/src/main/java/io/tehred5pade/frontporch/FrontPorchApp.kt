@@ -11,6 +11,7 @@ import io.tehred5pade.frontporch.data.innertube.parseCaptionTracks
 import io.tehred5pade.frontporch.data.local.FrontPorchDatabase
 import io.tehred5pade.frontporch.data.prefs.MusicQuality
 import io.tehred5pade.frontporch.data.prefs.UserSettings
+import io.tehred5pade.frontporch.data.ryd.ReturnYouTubeDislikeClient
 import io.tehred5pade.frontporch.extractor.InnertubeVersions
 import io.tehred5pade.frontporch.player.AudioLanguageMatcher
 import kotlinx.coroutines.CoroutineScope
@@ -131,6 +132,17 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
 
     var cachedVisitorData: String? = null
 
+    val returnYouTubeDislikeClient: ReturnYouTubeDislikeClient by lazy {
+        val versionName = runCatching {
+            packageManager.getPackageInfo(packageName, 0).versionName
+        }.getOrNull().orEmpty()
+        ReturnYouTubeDislikeClient(
+            okHttpClient = apiHttpClient,
+            preferences = getSharedPreferences("return_youtube_dislike", MODE_PRIVATE),
+            clientVersion = versionName
+        )
+    }
+
     val downloadManager by lazy {
         VideoDownloadManager(
             context = applicationContext,
@@ -151,6 +163,14 @@ class FrontPorchApp : Application(), SingletonImageLoader.Factory {
             if (prefs.getString("image_cache_version", null) != version) {
                 SingletonImageLoader.get(this).memoryCache?.clear()
                 prefs.edit().putString("image_cache_version", version).apply()
+            }
+        }
+
+        // One-time tab migrations (flag-guarded; safe on every launch).
+        appScope.launch {
+            runCatching {
+                io.tehred5pade.frontporch.data.prefs.UserSettingsRepository(applicationContext)
+                    .addMusicDownloadsTabIfMissing()
             }
         }
 
@@ -449,12 +469,16 @@ suspend fun resolveShortStream(
         .callTimeout(7, java.util.concurrent.TimeUnit.SECONDS)
         .build()
 
+    // VR first: measured on-device, it is currently the only client returning
+    // playable formats for Shorts (ANDROID/iOS/TV fail fast on every resolve),
+    // so trying it last wasted ~300ms of doomed POSTs per Short. Its remaining
+    // weakness — playability-stage 403s on a minority of URLs — is covered by
+    // standby repair + Invidious recovery in ShortsScreen.
     val clients = listOf(
-        Triple("ANDROID", InnertubeVersions.android, "3") to "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
+        Triple("ANDROID_VR", InnertubeVersions.vr, "28") to "com.google.android.apps.youtube.vr.oculus/${InnertubeVersions.vr} (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         Triple("IOS", InnertubeVersions.ios, "5") to "com.google.ios.youtube/${InnertubeVersions.ios} (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
-        Triple("TVHTML5", InnertubeVersions.tv, "7") to "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)",
-        // VR last: yt-dlp notes 1.65.10 started 403ing every format in 2026.08.
-        Triple("ANDROID_VR", InnertubeVersions.vr, "28") to "com.google.android.apps.youtube.vr.oculus/${InnertubeVersions.vr} (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip"
+        Triple("ANDROID", InnertubeVersions.android, "3") to "com.google.android.youtube/${InnertubeVersions.android} (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004; gzip)",
+        Triple("TVHTML5", InnertubeVersions.tv, "7") to "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/25.lts.30.1034943-gold (unlike Gecko), Unknown_TV_Unknown_0/Unknown (Unknown, Unknown)"
     )
 
     // Same browser-equivalent session the long-form player uses; the old visitor_id token
@@ -572,12 +596,15 @@ suspend fun resolveShortStream(
 
         if (streamingData != null) {
             var bestMuxedUrl: String? = null
-            // 1. Prefer a muxed progressive format - one URL starts faster than a merged stream.
-            //    Muxed formats only carry the original audio, so skip them when the user asked
-            //    for a specific dub and let the adaptive pair below choose the right track.
+            var bestMuxedHeight = 0
+            var hasLabeledMatchingAudio = false
+            var hasLabeledNonMatchingAudio = false
+            // 1. Scan muxed progressive formats. The muxed fast return happens
+            //    after the adaptive scan below: a muxed stream carries only the
+            //    original audio, so it is only safe for a specific-language
+            //    preference when no labeled audio track contradicts it.
             val formats = streamingData.optJSONArray("formats")
             if (formats != null) {
-                var bestMuxedHeight = 0
                 var bestMuxedFpsScore = -1
                 for (i in 0 until formats.length()) {
                     val format = formats.optJSONObject(i) ?: continue
@@ -592,9 +619,6 @@ suspend fun resolveShortStream(
                         bestMuxedFpsScore = fpsScore
                         bestMuxedUrl = url
                     }
-                }
-                if (bestMuxedUrl != null && !preferSpecificAudio) {
-                    return@withContext Result.success(ResolvedShortStream(ResolvedStream.Single(bestMuxedUrl), captions, resolvedChannelId, resolvedChannelTitle, userAgent, sessionCookie, hasPreferredAudio = true))
                 }
             }
 
@@ -647,6 +671,11 @@ suspend fun resolveShortStream(
                             isOriginalType = isDefault,
                             isDefault = isDefault
                         )
+                        val labeled = !audioTrack?.optString("id").isNullOrBlank() ||
+                            !audioTrack?.optString("displayName").isNullOrBlank()
+                        if (labeled) {
+                            if (score >= 3) hasLabeledMatchingAudio = true else hasLabeledNonMatchingAudio = true
+                        }
 
                         if (score > bestAudioScore ||
                             (score == bestAudioScore && bitrate > bestAudioBitrate)
@@ -660,6 +689,26 @@ suspend fun resolveShortStream(
                                 audioTrack?.optString("displayName").isNullOrBlank()
                         }
                     }
+                }
+
+                // Fast path: a 720p+ muxed stream needs one loader instead of a
+                // merged pair and starts sooner. Safe for a specific-language
+                // preference only when no labeled audio track contradicts it
+                // (muxed carries the original audio, which is the single track
+                // every labeled rendition matched, or there are no labels).
+                if (bestMuxedUrl != null && bestMuxedHeight >= 720 &&
+                    (!preferSpecificAudio || !hasLabeledNonMatchingAudio)
+                ) {
+                    return@withContext Result.success(ResolvedShortStream(
+                        ResolvedStream.Single(bestMuxedUrl),
+                        captions,
+                        resolvedChannelId,
+                        resolvedChannelTitle,
+                        userAgent,
+                        sessionCookie,
+                        hasPreferredAudio = true,
+                        audioLanguageKnown = !preferSpecificAudio || hasLabeledMatchingAudio
+                    ))
                 }
 
                 // If nothing fits the cap, take the smallest available variant rather than dropping the Short.
@@ -681,6 +730,24 @@ suspend fun resolveShortStream(
                         audioLanguageKnown = !bestAudioUnlabeled
                     ))
                 }
+            }
+
+            // No adaptiveFormats at all: the muxed-safe check from the adaptive
+            // scan cannot have run, and with no audio metadata to contradict
+            // the selected language a 720p+ muxed stream is still the fast path.
+            if (adaptive == null && bestMuxedUrl != null && bestMuxedHeight >= 720 &&
+                (!preferSpecificAudio || !hasLabeledNonMatchingAudio)
+            ) {
+                return@withContext Result.success(ResolvedShortStream(
+                    ResolvedStream.Single(bestMuxedUrl),
+                    captions,
+                    resolvedChannelId,
+                    resolvedChannelTitle,
+                    userAgent,
+                    sessionCookie,
+                    hasPreferredAudio = true,
+                    audioLanguageKnown = !preferSpecificAudio || hasLabeledMatchingAudio
+                ))
             }
 
             // 3. HLS manifest last (IOS client); adaptive bitrate handles slow links, but the

@@ -155,6 +155,8 @@ fun VideoPlayerScreen(
     onBack: () -> Unit = {},
     onPlaybackEnded: () -> Unit = {},
     playerGesturesEnabled: Boolean = true,
+    showPipButton: Boolean = true,
+    onEnterPip: () -> Unit = {},
     isControlsVisible: Boolean = false,
     onPullDown: ((Float) -> Unit)? = null,
     onPullDownEnd: ((Float) -> Unit)? = null
@@ -1418,6 +1420,8 @@ fun VideoPlayerScreen(
                     hasPreviousVideo = hasPreviousVideo,
                     hasNextVideo = hasNextVideo,
                     sponsorSegments = if (sponsorBlockEnabled) activeSegments else emptyList(),
+                    showPipButton = showPipButton,
+                    onEnterPip = onEnterPip,
                     currentQuality = currentQuality,
                     currentCaption = currentCaption,
                     availableQualities = availableQualities,

@@ -46,8 +46,7 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.ThumbDown
-import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -181,12 +180,16 @@ fun SettingsScreen(
     onHighlightColorSelected: (AppHighlightColor) -> Unit,
     onProgressBarThemeSelected: (AppProgressBarTheme) -> Unit,
     onSponsorBlockChanged: (Boolean) -> Unit,
+    onReturnYouTubeDislikeChanged: (Boolean) -> Unit = {},
     onWifiQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onWifiMusicQualityChanged: (MusicQuality) -> Unit = {},
     onMobileMusicQualityChanged: (MusicQuality) -> Unit = {},
     onWifiMusicDownloadQualityChanged: (MusicQuality) -> Unit = {},
     onMobileMusicDownloadQualityChanged: (MusicQuality) -> Unit = {},
+    onGaplessPlaybackChanged: (Boolean) -> Unit = {},
+    onCrossfadeChanged: (Boolean) -> Unit = {},
+    onCrossfadeDurationChanged: (Int) -> Unit = {},
     onWifiDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     allowHighResContent: Boolean = true,
@@ -315,7 +318,13 @@ fun SettingsScreen(
                 onWifiStreamQualitySelected = onWifiMusicQualityChanged,
                 onMobileStreamQualitySelected = onMobileMusicQualityChanged,
                 onWifiDownloadQualitySelected = onWifiMusicDownloadQualityChanged,
-                onMobileDownloadQualitySelected = onMobileMusicDownloadQualityChanged
+                onMobileDownloadQualitySelected = onMobileMusicDownloadQualityChanged,
+                gaplessEnabled = userSettings.gaplessPlaybackEnabled,
+                onGaplessEnabledChange = onGaplessPlaybackChanged,
+                crossfadeEnabled = userSettings.crossfadeEnabled,
+                onCrossfadeEnabledChange = onCrossfadeChanged,
+                crossfadeDurationSeconds = userSettings.crossfadeDurationSeconds,
+                onCrossfadeDurationChange = onCrossfadeDurationChanged
             )
         }
         item {
@@ -559,6 +568,12 @@ fun SettingsScreen(
                 onClickMakeAdjustments = { showSponsorBlockSubMenu = true }
             )
         }
+        item {
+            ReturnYouTubeDislikeSettingsCard(
+                enabled = userSettings.returnYouTubeDislikeEnabled,
+                onEnabledChanged = onReturnYouTubeDislikeChanged
+            )
+        }
         if (!isTv) {
             item {
                 Surface(
@@ -663,13 +678,7 @@ fun SettingsScreen(
             FullBackupSettingsSection(
                 userSettings = userSettings,
                 highlightColor = highlightColor,
-                playlistStore = playlistStore,
-                recommendationDao = recommendationDao,
-                onDeleteShortFeedback = onDeleteShortFeedback,
-                onDeleteShortFeedbacks = onDeleteShortFeedbacks,
-                onClearShortsFeedback = onClearShortsFeedback,
-                onAddManualSeedChannel = onAddManualSeedChannel,
-                onRemoveManualSeedChannel = onRemoveManualSeedChannel
+                playlistStore = playlistStore
             )
         }
         item {
@@ -1129,7 +1138,13 @@ fun MusicQualityCard(
     onWifiStreamQualitySelected: (MusicQuality) -> Unit,
     onMobileStreamQualitySelected: (MusicQuality) -> Unit,
     onWifiDownloadQualitySelected: (MusicQuality) -> Unit,
-    onMobileDownloadQualitySelected: (MusicQuality) -> Unit
+    onMobileDownloadQualitySelected: (MusicQuality) -> Unit,
+    gaplessEnabled: Boolean = true,
+    onGaplessEnabledChange: (Boolean) -> Unit = {},
+    crossfadeEnabled: Boolean = true,
+    onCrossfadeEnabledChange: (Boolean) -> Unit = {},
+    crossfadeDurationSeconds: Int = 2,
+    onCrossfadeDurationChange: (Int) -> Unit = {}
 ) {
     var wifiStreamExpanded by remember { mutableStateOf(false) }
     var wifiDownloadExpanded by remember { mutableStateOf(false) }
@@ -1214,7 +1229,64 @@ fun MusicQualityCard(
                     )
                 }
             }
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+
+            MusicTransitionToggleRow(
+                title = "Gapless playback",
+                description = "Start the next song immediately on a prepared player, with no silence gap between tracks.",
+                checked = gaplessEnabled,
+                onCheckedChange = onGaplessEnabledChange
+            )
+            MusicTransitionToggleRow(
+                title = "Crossfade",
+                description = "Blend the end of one song into the start of the next (2-second crossfade). Turn this off for true gapless album playback.",
+                checked = crossfadeEnabled,
+                enabled = gaplessEnabled,
+                onCheckedChange = onCrossfadeEnabledChange
+            )
         }
+    }
+}
+
+@Composable
+private fun MusicTransitionToggleRow(
+    title: String,
+    description: String,
+    checked: Boolean,
+    enabled: Boolean = true,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    val scheme = MaterialTheme.colorScheme
+    Row(
+        verticalAlignment = Alignment.CenterVertically,
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(8.dp))
+            .then(if (enabled) Modifier.clickable { onCheckedChange(!checked) } else Modifier)
+            .padding(vertical = 4.dp, horizontal = 4.dp)
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            SettingsText(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = if (enabled) scheme.onSurface else scheme.onSurfaceVariant
+            )
+            SettingsText(
+                text = description,
+                style = MaterialTheme.typography.bodySmall,
+                color = scheme.onSurfaceVariant
+            )
+        }
+        Switch(
+            checked = checked,
+            onCheckedChange = null,
+            enabled = enabled,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = scheme.onPrimary,
+                checkedTrackColor = scheme.primary
+            )
+        )
     }
 }
 
@@ -1359,6 +1431,53 @@ fun SponsorBlockMainCard(
                     SettingsText("Make Adjustments")
                 }
             }
+        }
+    }
+}
+
+@Composable
+fun ReturnYouTubeDislikeSettingsCard(
+    enabled: Boolean,
+    onEnabledChanged: (Boolean) -> Unit
+) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+    val scheme = MaterialTheme.colorScheme
+
+    Surface(
+        color = MaterialTheme.colorScheme.surfaceVariant,
+        shape = RoundedCornerShape(14.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(8.dp))
+                .clickable { onEnabledChanged(!enabled) }
+                .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier)
+                .padding(16.dp)
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                SettingsText(
+                    text = "Return YouTube Dislike",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = scheme.onSurface
+                )
+                SettingsText(
+                    text = "Show like/dislike counts and send votes with an anonymous RYD ID (not linked to your YouTube account).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = scheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = enabled,
+                onCheckedChange = null,
+                colors = SwitchDefaults.colors(
+                    checkedThumbColor = scheme.onPrimary,
+                    checkedTrackColor = scheme.primary
+                )
+            )
         }
     }
 }
@@ -1951,23 +2070,13 @@ fun NewPipeImportSettingsSection(
 fun FullBackupSettingsSection(
     userSettings: UserSettings,
     highlightColor: AppHighlightColor,
-    playlistStore: PlaylistStore,
-    recommendationDao: RecommendationDao? = null,
-    onDeleteShortFeedback: (String) -> Unit = {},
-    onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
-    onClearShortsFeedback: suspend () -> Unit = {},
-    onAddManualSeedChannel: (String, (String) -> Unit) -> Unit = { _, _ -> },
-    onRemoveManualSeedChannel: (String) -> Unit = {}
+    playlistStore: PlaylistStore
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var statusMessage by remember { mutableStateOf<String?>(null) }
-    var showManageShortsDialog by remember { mutableStateOf(false) }
-    var showClearShortsConfirmation by remember { mutableStateOf(false) }
     val db = FrontPorchDatabase.getDatabase(context)
     val subscriptionDao = db.subscriptionsDao()
-
-    val feedbackCount = userSettings.likedShortIds.size + userSettings.dislikedShortIds.size
 
     val exportFullLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/json")
@@ -1998,12 +2107,11 @@ fun FullBackupSettingsSection(
         if (uri != null) {
             scope.launch {
                 runCatching {
-                    val json = context.contentResolver.openInputStream(uri)?.use { input ->
-                        input.bufferedReader().readText()
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        FrontPorchBackupManager.importBackupFromStream(context, db, subscriptionDao, playlistStore, stream).getOrThrow()
                     } ?: error("Unable to read backup file")
-                    FrontPorchBackupManager.importBackup(context, db, subscriptionDao, playlistStore, json).getOrThrow()
                 }.onSuccess { summary ->
-                    statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.podcastsImported} podcasts, ${summary.playlistsImported} playlists, ${summary.algorithmEntriesImported} shorts algorithm entries."
+                    statusMessage = "Restored: ${summary.channelsImported} channels, ${summary.podcastsImported} podcasts, ${summary.playlistsImported} playlists, ${summary.historyEntriesImported} watch history items, ${summary.algorithmEntriesImported} shorts seed/block algorithm entries."
                 }.onFailure { err ->
                     statusMessage = "Backup import failed: ${err.message}"
                 }
@@ -2061,158 +2169,6 @@ fun FullBackupSettingsSection(
                     )
                 }
             }
-
-
-        }
-    }
-
-    if (!isTv) {
-        Spacer(modifier = Modifier.height(16.dp))
-        Surface(
-            color = MaterialTheme.colorScheme.surfaceVariant,
-            shape = RoundedCornerShape(14.dp),
-            modifier = Modifier.fillMaxWidth()
-        ) {
-            Column(modifier = Modifier.padding(16.dp)) {
-                SettingsText(
-                    text = "Shorts Feedback & Recommendations",
-                    style = MaterialTheme.typography.titleMedium
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                SettingsText(
-                    text = "Manage or delete individual Shorts you've liked or disliked, or reset your learned Shorts recommendation profile ($feedbackCount item${if (feedbackCount == 1) "" else "s"}).",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(12.dp))
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedButton(
-                        onClick = { showManageShortsDialog = true },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        SettingsText(
-                            text = "Manage Likes & Dislikes",
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-
-                    OutlinedButton(
-                        onClick = { showClearShortsConfirmation = true },
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        SettingsText(
-                            text = "Clear All Feedback",
-                            modifier = Modifier.fillMaxWidth(),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            textAlign = TextAlign.Center
-                        )
-                    }
-                }
-
-                Spacer(modifier = Modifier.height(16.dp))
-                SettingsText(
-                    text = "Add Seed Channel (@handle or URL)",
-                    style = MaterialTheme.typography.titleSmall
-                )
-                Spacer(modifier = Modifier.height(4.dp))
-                SettingsText(
-                    text = "Manually add a creator handle or URL to seed 1-hop recommendations.",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-
-                var seedInput by remember { mutableStateOf("") }
-                var isAddingSeed by remember { mutableStateOf(false) }
-
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    OutlinedTextField(
-                        value = seedInput,
-                        onValueChange = { seedInput = it },
-                        placeholder = { Text("@handle or URL") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f)
-                    )
-
-                    Button(
-                        enabled = seedInput.isNotBlank() && !isAddingSeed,
-                        onClick = {
-                            val input = seedInput.trim()
-                            if (input.isNotBlank()) {
-                                isAddingSeed = true
-                                onAddManualSeedChannel(input) { resultMsg ->
-                                    isAddingSeed = false
-                                    statusMessage = resultMsg
-                                    seedInput = ""
-                                }
-                            }
-                        }
-                    ) {
-                        Text(if (isAddingSeed) "Adding..." else "Add Seed")
-                    }
-                }
-
-                val seedChannels = userSettings.manualSeedChannels
-                if (seedChannels.isNotEmpty()) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    SettingsText(
-                        text = "Active Seed Channels:",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        seedChannels.forEach { entry ->
-                            val parts = entry.split("|")
-                            val channelId = parts.getOrNull(0).orEmpty()
-                            val channelTitle = parts.getOrNull(1).orEmpty().ifBlank { channelId }
-                            val handle = parts.getOrNull(2).orEmpty().ifBlank { channelTitle }
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .background(
-                                        MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                                        shape = RoundedCornerShape(8.dp)
-                                    )
-                                    .padding(horizontal = 12.dp, vertical = 6.dp)
-                            ) {
-                                Text(
-                                    text = "$channelTitle ($handle)",
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    modifier = Modifier.weight(1f)
-                                )
-                                IconButton(
-                                    onClick = { onRemoveManualSeedChannel(channelId) },
-                                    modifier = Modifier.size(28.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Remove seed",
-                                        tint = MaterialTheme.colorScheme.error
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -2222,50 +2178,6 @@ fun FullBackupSettingsSection(
             text = statusMessage!!,
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
-        )
-    }
-
-    if (showManageShortsDialog) {
-        ShortsFeedbackManagementDialog(
-            userSettings = userSettings,
-            recommendationDao = recommendationDao,
-            onDeleteFeedback = onDeleteShortFeedback,
-            onDeleteMultipleFeedback = onDeleteShortFeedbacks,
-            onDismiss = { showManageShortsDialog = false }
-        )
-    }
-
-    if (showClearShortsConfirmation) {
-        AlertDialog(
-            onDismissRequest = { showClearShortsConfirmation = false },
-            title = { Text("Clear Shorts feedback?") },
-            text = {
-                Text(
-                    "Removes every liked or disliked Short, unblocks Shorts channels, and resets " +
-                        "the learned Shorts recommendations. This cannot be undone."
-                )
-            },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        showClearShortsConfirmation = false
-                        scope.launch {
-                            runCatching { onClearShortsFeedback() }
-                                .onSuccess { statusMessage = "Shorts likes and dislikes cleared." }
-                                .onFailure { err ->
-                                    statusMessage = "Could not clear Shorts feedback: ${err.message}"
-                                }
-                        }
-                    }
-                ) {
-                    Text("Clear")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { showClearShortsConfirmation = false }) {
-                    Text("Cancel")
-                }
-            }
         )
     }
 }
@@ -2624,9 +2536,9 @@ fun ShortsFeedbackManagementDialog(
                                             modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
                                         ) {
                                             Icon(
-                                                imageVector = if (isLiked) Icons.Default.ThumbUp else Icons.Default.ThumbDown,
+                                                imageVector = Icons.Default.Favorite,
                                                 contentDescription = null,
-                                                tint = if (isLiked) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onErrorContainer,
+                                                tint = if (isLiked) Color(0xFFFA243C) else MaterialTheme.colorScheme.onSurfaceVariant,
                                                 modifier = Modifier.size(14.dp)
                                             )
                                             Spacer(modifier = Modifier.width(4.dp))
@@ -2760,7 +2672,7 @@ fun GeminiSettingsCard(
                 style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
             )
             SettingsText(
-                text = "Recommended: gemini-3.5-flash-lite / 3.1-flash-lite (the app tries these first, then falls back to available Gemini Flash models for your key).\nNote: This is optional and only used for the AI radio station. Likes/dislikes are sent as taste signals to pick similar songs.",
+                text = "Note: This is optional and only used for the AI radio station. Likes/dislikes are sent as taste signals to pick similar songs.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -2871,7 +2783,7 @@ private fun AudioLanguageSettingsCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
         )
     ) {
         Column(modifier = Modifier.padding(16.dp)) {
@@ -2890,7 +2802,7 @@ private fun AudioLanguageSettingsCard(
             Box(modifier = Modifier.fillMaxWidth()) {
                 Surface(
                     shape = RoundedCornerShape(8.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    color = MaterialTheme.colorScheme.surfaceVariant,
                     modifier = Modifier
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(8.dp))
@@ -2960,7 +2872,7 @@ private fun AutoDeleteDownloadsSettingsCard(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(16.dp),
         colors = CardDefaults.cardColors(
-            containerColor = MaterialTheme.colorScheme.surfaceContainerHigh
+            containerColor = MaterialTheme.colorScheme.surfaceVariant
         )
     ) {
         Row(
