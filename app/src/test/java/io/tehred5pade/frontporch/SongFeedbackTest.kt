@@ -82,6 +82,30 @@ class SongFeedbackTest {
     }
 
     @Test
+    fun songTitleKeyIgnoresVersionSegmentsWithTrailingWords() {
+        // Real variant titles keep adding words after the version word; trailing-only
+        // stripping let these through as "different" songs and radio replayed them.
+        val expected = SongFeedback.songTitleKey("Hallelujah", "Leonard Cohen")
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Live at Royal Albert Hall", "Jeff Buckley"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Live from BBC Radio 1", "Pentatonix"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah Live in Concert", "Jeff Buckley"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Remastered 2009", "Leonard Cohen"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah | Acoustic Session", "Pentatonix"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah - Live Cover", "Some Cover Band"))
+        assertEquals(expected, SongFeedback.songTitleKey("Hallelujah 2011", "Leonard Cohen"))
+    }
+
+    @Test
+    fun isVersionVariantFlagsVersionTitlesOnly() {
+        assertTrue(SongFeedback.isVersionVariant("Hallelujah (Live)"))
+        assertTrue(SongFeedback.isVersionVariant("Jeff Buckley - Hallelujah (Official Live Video)"))
+        assertTrue(SongFeedback.isVersionVariant("Hallelujah - Acoustic"))
+        assertFalse(SongFeedback.isVersionVariant("Hallelujah"))
+        assertFalse(SongFeedback.isVersionVariant("Live Forever"))
+        assertFalse(SongFeedback.isVersionVariant("Stayin' Alive"))
+    }
+
+    @Test
     fun songTitleKeyKeepsDifferentSongsDifferent() {
         assertNotEquals(
             SongFeedback.songTitleKey("Hallelujah", "Leonard Cohen"),
@@ -90,11 +114,38 @@ class SongFeedbackTest {
         // "Live" is only stripped as a trailing version word, not a title word.
         assertEquals("live forever", SongFeedback.songTitleKey("Live Forever", "Oasis"))
         assertEquals("stayin alive", SongFeedback.songTitleKey("Stayin' Alive", "Bee Gees"))
+        // "Cover" mid-title is part of this title, not a version segment.
+        assertEquals(
+            "under cover of darkness",
+            SongFeedback.songTitleKey("Under Cover of Darkness", "The Strokes")
+        )
     }
 
     @Test
     fun compositeEntryStillBlocksSameVideoWithDifferentTitle() {
         val stored = SongFeedback.storageKeys("Official Audio", "Artist", "abc123")
         assertTrue(SongFeedback.isDisliked(stored, "A Remix Title", "Other", "abc123"))
+    }
+
+    @Test
+    fun hasEverLikedArtistMatchesArtistInLikedSongs() {
+        val likedSongs = SongFeedback.storageKeys("Blinding Lights", "The Weeknd")
+        val cleanArtist = SongFeedback.normalize("The Weeknd")
+        val hasLiked = likedSongs.any { entry ->
+            val cleanEntry = SongFeedback.normalize(entry)
+            cleanEntry.contains(cleanArtist) || SongFeedback.entryMatches(entry, title = "", artist = "The Weeknd")
+        }
+        assertTrue(hasLiked)
+    }
+
+    @Test
+    fun hasEverLikedArtistReturnsFalseForUnlikedArtist() {
+        val likedSongs = SongFeedback.storageKeys("Blinding Lights", "The Weeknd")
+        val cleanArtist = SongFeedback.normalize("Drake")
+        val hasLiked = likedSongs.any { entry ->
+            val cleanEntry = SongFeedback.normalize(entry)
+            cleanEntry.contains(cleanArtist) || SongFeedback.entryMatches(entry, title = "", artist = "Drake")
+        }
+        assertFalse(hasLiked)
     }
 }

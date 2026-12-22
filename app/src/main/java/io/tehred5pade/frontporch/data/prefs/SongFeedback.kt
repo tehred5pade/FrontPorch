@@ -28,12 +28,30 @@ object SongFeedback {
         return value.replace(nonAlphanumeric, " ").trim()
     }
 
-    /** Trailing words that describe a version of a song, not a different song. */
+    /**
+     * Words that describe a version of a song, not a different song. Used both as trailing
+     * words and as the start of a trailing version segment ("- Live at Wembley",
+     * "- Remastered 2009", "Live in Concert"): everything from the first such word onward
+     * is cut, because real-world variant titles keep adding words after it.
+     */
     private val versionTailTokens = setOf(
         "live", "acoustic", "unplugged", "remix", "remixed", "remaster", "remastered",
         "karaoke", "instrumental", "cover", "version", "slowed", "sped", "nightcore",
-        "reverb", "loop", "8d"
+        "reverb", "loop", "8d", "session", "concert"
     )
+
+    /**
+     * Strong version markers that start a trailing version segment wherever they appear
+     * after the first word. Deliberately narrower than [versionTailTokens]: "cover",
+     * "session" and "concert" are legitimate title words mid-title ("Under Cover of
+     * Darkness"), so those only strip when trailing, never truncate the title.
+     */
+    private val versionCutTokens = setOf(
+        "live", "acoustic", "unplugged", "remix", "remixed", "remaster", "remastered",
+        "karaoke", "instrumental", "slowed", "sped", "nightcore"
+    )
+
+    private val trailingYearToken = Regex("""(19|20)\d\d""")
 
     /**
      * Canonical identity of the underlying song, ignoring who performs it.
@@ -95,10 +113,37 @@ object SongFeedback {
             .split(" ")
             .filter { it.isNotBlank() }
             .toMutableList()
+        // Cut at the first version word ("Song - Live at Wembley", "Song Live in Concert",
+        // "Song - Remastered 2009" all become "song"). Trailing-only stripping missed every
+        // variant with words after the version word, letting radio replay the same song in
+        // live/acoustic/remastered form. A leading version word is part of the title itself
+        // ("Live Forever", "Concert ...") and is kept.
+        val versionIndex = tokens.indexOfFirst { it in versionCutTokens }
+        if (versionIndex > 0) {
+            while (tokens.size > versionIndex) tokens.removeAt(tokens.lastIndex)
+        }
         while (tokens.size > 1 && tokens.last() in versionTailTokens) {
             tokens.removeAt(tokens.lastIndex)
         }
+        // "Song 2011" / "Song - 2011 Remaster" leftovers: a trailing release year is not
+        // part of the song's identity either.
+        while (tokens.size > 1 && trailingYearToken.matches(tokens.last())) {
+            tokens.removeAt(tokens.lastIndex)
+        }
         return tokens.joinToString(" ")
+    }
+
+    /**
+     * True when [title] names a version (live/acoustic/remix/…) rather than the plain song,
+     * e.g. "Song (Live)", "Artist - Song (Official Live Video)". Used to prefer the studio
+     * recording when picking a search result. A leading version word ("Live Forever") is
+     * part of the title and does not count.
+     */
+    fun isVersionVariant(title: String): Boolean {
+        val rawTokens = title.lowercase(Locale.US)
+            .split(nonAlphanumeric)
+            .filter { it.isNotBlank() }
+        return rawTokens.drop(1).any { it in versionCutTokens }
     }
 
     private fun candidateKeys(title: String, artist: String?): List<String> {

@@ -6,9 +6,15 @@ import java.io.File
 import java.io.RandomAccessFile
 
 /**
- * Embedded Metadata Writer for downloaded audio and video files.
- * Supports ID3v2.3 tags (for MP3/M4A/MP4 containers) and native MP4/M4A ilst atom metadata,
- * embedding Title, Artist, Album, and Cover Artwork directly into the file payload.
+ * Embedded Metadata Writer for downloaded audio files.
+ * Supports ID3v2.3 tags for MP3 files only.
+ *
+ * MP4/M4A/WebM downloads must never get an ID3 header prepended: MP4 boxes are addressed by
+ * absolute offset from the start of the file, so shifting the payload by the tag length makes
+ * the first box unfindable and the file unplayable (black screen / parser error in ExoPlayer
+ * and MediaExtractor). Metadata for those containers would have to be written into the
+ * moov/udta/meta/ilst atoms instead. Until that exists, embedding into them is a no-op and the
+ * app's own downloads database carries the title/artist/artwork.
  */
 object MediaMetadataEmbedder {
 
@@ -27,8 +33,10 @@ object MediaMetadataEmbedder {
             val name = file.name.lowercase()
             when {
                 name.endsWith(".mp3") -> embedId3v2(file, title, artist, album, artworkBytes)
-                name.endsWith(".m4a") || name.endsWith(".mp4") -> embedMp4Metadata(file, title, artist, album, artworkBytes)
-                else -> embedId3v2(file, title, artist, album, artworkBytes)
+                // Everything else the downloader produces (.m4a, .mp4, and the "_out.mp4"
+                // temp file that can actually hold WebM) is an offset-addressed container.
+                // Prepending ID3 corrupts it (see class doc), so leave the payload untouched.
+                else -> embedMp4Metadata(file, title, artist, album, artworkBytes)
             }
         }.onFailure {
             Log.w(TAG, "Failed to embed metadata in ${file.name}", it)
@@ -141,15 +149,17 @@ object MediaMetadataEmbedder {
         return (b0 shl 21) or (b1 shl 14) or (b2 shl 7) or b3
     }
 
-    /** Embeds MP4/M4A ilst atom metadata into MP4 container structure. */
+    /**
+     * MP4/M4A/WebM metadata would belong in the container's own metadata atoms
+     * (moov/udta/meta/ilst for MP4) — rewriting those safely is not implemented yet, so this
+     * intentionally does nothing. The previous implementation prepended an ID3v2 header here,
+     * which shifted every box offset and made downloaded videos fail to play at all.
+     */
     private fun embedMp4Metadata(
         file: File,
         title: String,
         artist: String,
         album: String,
         artworkBytes: ByteArray?
-    ) {
-        // Also attach ID3v2 header as ID3 atom / fallback so all players detect metadata
-        embedId3v2(file, title, artist, album, artworkBytes)
-    }
+    ) = Unit
 }

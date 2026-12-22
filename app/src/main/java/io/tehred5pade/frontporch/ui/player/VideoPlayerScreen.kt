@@ -102,12 +102,14 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
+import io.tehred5pade.frontporch.util.repairDownloadedMediaFile
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.util.Locale
@@ -932,6 +934,10 @@ fun VideoPlayerScreen(
             isLoading = false
             val t = fallbackTitle.orEmpty()
             val c = fallbackChannel.orEmpty()
+            // One-time repair of downloads corrupted by the old ID3-prepending embedder.
+            withContext(kotlinx.coroutines.Dispatchers.IO) {
+                repairDownloadedMediaFile(context, localVideoPath)
+            }
             val fileUri = resolveDownloadedMediaUri(localVideoPath)
             exoPlayer.setMediaItem(MediaItem.fromUri(fileUri))
             exoPlayer.repeatMode = Player.REPEAT_MODE_OFF

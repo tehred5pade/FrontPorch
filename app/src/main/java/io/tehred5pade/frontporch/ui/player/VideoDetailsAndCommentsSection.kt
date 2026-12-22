@@ -19,12 +19,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -212,6 +216,7 @@ fun VideoDetailsAndCommentsSection(
                     ReturnYouTubeDislikeVoteBar(
                         likesLabel = formatReturnYouTubeDislikeCount(rydStats?.likes),
                         dislikesLabel = formatReturnYouTubeDislikeCount(rydStats?.dislikes),
+                        rydStats = rydStats,
                         vote = rydVote,
                         enabled = !rydVoteInProgress,
                         onVote = { targetVote -> submitRydVote(targetVote) }
@@ -311,29 +316,73 @@ fun VideoDetailsAndCommentsSection(
 private fun ReturnYouTubeDislikeVoteBar(
     likesLabel: String,
     dislikesLabel: String,
+    rydStats: ReturnYouTubeDislikeStats?,
     vote: Int,
     enabled: Boolean,
     onVote: (Int) -> Unit
 ) {
     val scheme = MaterialTheme.colorScheme
-    Surface(
-        color = scheme.surfaceVariant,
-        shape = RoundedCornerShape(50),
-        modifier = Modifier.fillMaxWidth()
-    ) {
+    val likesCount = rydStats?.likes ?: 0L
+    val dislikesCount = rydStats?.dislikes ?: 0L
+    val total = likesCount + dislikesCount
+    val likeRatio = if (total > 0L) (likesCount.toFloat() / total.toFloat()).coerceIn(0.05f, 0.95f) else 0.5f
+
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Surface(
+            color = scheme.surfaceVariant,
+            shape = RoundedCornerShape(50),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(44.dp)
+            ) {
+                ReturnYouTubeDislikeVoteSegment(
+                    icon = Icons.Default.ThumbUp,
+                    label = likesLabel,
+                    contentDescription = if (vote == 1) "Unlike, $likesLabel likes" else "Like, $likesLabel likes",
+                    selected = vote == 1,
+                    enabled = enabled,
+                    onClick = { onVote(if (vote == 1) 0 else 1) }
+                )
+                VerticalDivider(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .width(1.dp),
+                    color = scheme.outlineVariant
+                )
+                ReturnYouTubeDislikeVoteSegment(
+                    icon = Icons.Default.ThumbDown,
+                    label = dislikesLabel,
+                    contentDescription = if (vote == -1) "Undislike, $dislikesLabel dislikes" else "Dislike, $dislikesLabel dislikes",
+                    selected = vote == -1,
+                    enabled = enabled,
+                    onClick = { onVote(if (vote == -1) 0 else -1) }
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        // Like and Dislike Ratio Bar
         Row(
-            verticalAlignment = Alignment.CenterVertically,
             modifier = Modifier
                 .fillMaxWidth()
-                .height(44.dp)
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(scheme.surfaceContainerHighest)
         ) {
-            ReturnYouTubeDislikeVoteSegment(
-                icon = Icons.Default.Favorite,
-                label = likesLabel,
-                contentDescription = if (vote == 1) "Unlike, $likesLabel likes" else "Like, $likesLabel likes",
-                selected = vote == 1,
-                enabled = enabled,
-                onClick = { onVote(if (vote == 1) 0 else 1) }
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight(likeRatio)
+                    .background(Color(0xFFFA243C))
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .weight(1f - likeRatio)
+                    .background(scheme.outlineVariant)
             )
         }
     }

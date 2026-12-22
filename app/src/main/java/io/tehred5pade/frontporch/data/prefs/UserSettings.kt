@@ -101,9 +101,11 @@ data class UserSettings(
     val manualSeedChannels: Set<String> = emptySet(),
     // Genres added to the Music tab, chosen only from MusicGenreCatalog.
     // Hiding a genre removes it from this list; the genre stays in the
-    // catalogue on the phone and can be re-added. Defaults to all catalog genres.
-    val musicGenres: List<String> = MusicGenreCatalog.ALL,
-    val musicGenreCatalogVersion: Int = MusicGenreCatalog.CATALOG_VERSION,
+    // catalogue on the phone and can be re-added. A fresh install starts with
+    // no genres shown (the Music tab offers to add some); version 0 means the
+    // user has not made an explicit choice yet.
+    val musicGenres: List<String> = emptyList(),
+    val musicGenreCatalogVersion: Int = 0,
     val likedSongIds: Set<String> = emptySet(),
     val dislikedSongIds: Set<String> = emptySet(),
     val wifiMusicQuality: MusicQuality = MusicQuality.HIGH,
@@ -316,16 +318,15 @@ class UserSettingsRepository(private val context: Context) {
             dislikedShortChannelCounts = feedback.dislikedChannelCounts,
             blockedShortChannelIds = feedback.blockedChannelIds + (prefs[PreferencesKeys.BLOCKED_SHORT_CHANNELS] ?: emptySet()),
             manualSeedChannels = prefs[PreferencesKeys.MANUAL_SEED_CHANNELS] ?: emptySet(),
-            // Pre-catalogue storage (free-form genres users typed, or the old
-            musicGenres = run {
-                val stored = prefs[PreferencesKeys.MUSIC_GENRES]
-                if (stored.isNullOrEmpty()) {
-                    MusicGenreCatalog.ALL
-                } else {
-                    MusicGenreCatalog.visibleInCatalogOrder(stored)
-                }
-            },
-            musicGenreCatalogVersion = prefs[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] ?: MusicGenreCatalog.CATALOG_VERSION,
+            // Only catalogue genres survive, in catalogue order. Never configured
+            // (fresh install) and "every genre hidden" both read as empty here: an
+            // empty stored set is indistinguishable from an absent one in DataStore,
+            // so both must mean "show none" — defaulting an empty/absent set to the
+            // whole catalogue made hiding the last genre resurrect all of them.
+            musicGenres = MusicGenreCatalog.visibleInCatalogOrder(
+                prefs[PreferencesKeys.MUSIC_GENRES].orEmpty()
+            ),
+            musicGenreCatalogVersion = prefs[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] ?: 0,
             likedSongIds = prefs[PreferencesKeys.LIKED_SONG_IDS] ?: emptySet(),
             dislikedSongIds = prefs[PreferencesKeys.DISLIKED_SONG_IDS] ?: emptySet(),
             wifiMusicQuality = prefs[PreferencesKeys.WIFI_MUSIC_QUALITY]
@@ -382,8 +383,12 @@ class UserSettingsRepository(private val context: Context) {
     suspend fun setMusicGenreAdded(genre: String, added: Boolean) {
         if (!MusicGenreCatalog.isCatalogGenre(genre)) return
         UserSettingsDataStore.getInstance(context).edit { prefs ->
+            // Absent storage means "no explicit choice yet", which reads as no genres
+            // shown — NOT the whole catalogue. Basing an add on the catalogue here
+            // resurfaced every hidden genre the first time one was re-added after
+            // hiding them all.
             val stored = prefs[PreferencesKeys.MUSIC_GENRES]
-            val current = (stored ?: MusicGenreCatalog.ALL.toSet()).toMutableSet()
+            val current = stored.orEmpty().toMutableSet()
             if (added) current.add(genre) else current.remove(genre)
             prefs[PreferencesKeys.MUSIC_GENRES] = current
             prefs[PreferencesKeys.MUSIC_GENRE_CATALOG_VERSION] = MusicGenreCatalog.CATALOG_VERSION
@@ -425,6 +430,13 @@ class UserSettingsRepository(private val context: Context) {
             if (disliked) dislikedSet.addAll(storageKeys)
             prefs[PreferencesKeys.LIKED_SONG_IDS] = likedSet
             prefs[PreferencesKeys.DISLIKED_SONG_IDS] = dislikedSet
+        }
+    }
+
+    suspend fun clearAllLikedSongs() {
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            prefs[PreferencesKeys.LIKED_SONG_IDS] = emptySet()
+            prefs[PreferencesKeys.DISLIKED_SONG_IDS] = emptySet()
         }
     }
 
@@ -814,10 +826,21 @@ class UserSettingsRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Persists the custom download folders. A null argument leaves that folder unchanged; a
+     * blank string clears it (downloads fall back to app storage). This backs both the Video
+     * Download Folder and the Music Download Folder pickers in Settings.
+     */
     suspend fun updateDownloadUris(videoUri: String?, audioUri: String?) {
         UserSettingsDataStore.getInstance(context).edit { prefs ->
-            if (videoUri != null) prefs[PreferencesKeys.VIDEO_DOWNLOAD_URI] = videoUri
-            if (audioUri != null) prefs[PreferencesKeys.AUDIO_DOWNLOAD_URI] = audioUri
+            if (videoUri != null) {
+                if (videoUri.isBlank()) prefs.remove(PreferencesKeys.VIDEO_DOWNLOAD_URI)
+                else prefs[PreferencesKeys.VIDEO_DOWNLOAD_URI] = videoUri
+            }
+            if (audioUri != null) {
+                if (audioUri.isBlank()) prefs.remove(PreferencesKeys.AUDIO_DOWNLOAD_URI)
+                else prefs[PreferencesKeys.AUDIO_DOWNLOAD_URI] = audioUri
+            }
         }
     }
 

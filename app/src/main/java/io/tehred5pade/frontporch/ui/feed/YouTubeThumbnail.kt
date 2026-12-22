@@ -166,10 +166,12 @@ fun YouTubeThumbnail(
     var bitmap by remember(cacheKey) { mutableStateOf(ThumbnailMemoryCache.get(cacheKey)) }
 
     LaunchedEffect(cacheKey, candidateUrls) {
-        // A failed fetch must never leave the thumbnail black forever: retry after the
-        // negative-cache window expires (the loop is cancelled when the row leaves screen).
-        while (bitmap == null && candidateUrls.isNotEmpty()) {
+        // Cap retries (max 3) so failed/missing thumbnails don't spin background network loops.
+        var attempts = 0
+        while (bitmap == null && candidateUrls.isNotEmpty() && attempts < 3) {
+            attempts++
             if (ThumbnailMemoryCache.isFailing(cacheKey)) {
+                if (attempts >= 3) break
                 delay(5_000L)
                 continue
             }

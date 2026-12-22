@@ -82,6 +82,7 @@ import io.tehred5pade.frontporch.player.StreamAutoResolver
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.ui.components.ThemedProgressBar
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
+import io.tehred5pade.frontporch.util.repairDownloadedMediaFile
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -1032,6 +1033,9 @@ fun PodcastPlayerOverlay(
 
         // Priority 1: Downloaded local file (highest priority for podcasts)
         if (!localVideoPath.isNullOrBlank() && isDownloadedMediaAvailable(localVideoPath)) {
+            // One-time repair of downloads corrupted by the old ID3-prepending embedder
+            // (also covers downloaded music tracks, which arrive through this same path).
+            withContext(Dispatchers.IO) { repairDownloadedMediaFile(context, localVideoPath) }
             val uri = resolveDownloadedMediaUri(localVideoPath)
             if (uri != Uri.EMPTY) {
                 exoPlayer.setMediaItem(
@@ -1090,6 +1094,7 @@ fun PodcastPlayerOverlay(
                 }.getOrNull()
             }
             if (downloaded != null && isDownloadedMediaAvailable(downloaded.localVideoPath)) {
+                withContext(Dispatchers.IO) { repairDownloadedMediaFile(context, downloaded.localVideoPath) }
                 val uri = resolveDownloadedMediaUri(downloaded.localVideoPath)
                 if (uri != Uri.EMPTY) {
                     exoPlayer.setMediaItem(

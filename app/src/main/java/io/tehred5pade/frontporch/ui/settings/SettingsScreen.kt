@@ -204,6 +204,7 @@ fun SettingsScreen(
     onPodcastAutoRefreshChanged: (Boolean) -> Unit = {},
     onPodcastAutoDownloadChanged: (Boolean) -> Unit = {},
     onAudioDownloadUriChanged: (String) -> Unit = {},
+    onVideoDownloadUriChanged: (String) -> Unit = {},
     onNavigateToChannels: () -> Unit = {},
     playlistStore: PlaylistStore,
     onImportUri: suspend (Uri) -> Result<ImportCounts> = { Result.success(ImportCounts(0, 0)) },
@@ -211,6 +212,7 @@ fun SettingsScreen(
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
     onClearShortsFeedback: suspend () -> Unit = {},
+    onClearMusicFeedback: suspend () -> Unit = {},
     onAddManualSeedChannel: (String, (String) -> Unit) -> Unit = { _, _ -> },
     onRemoveManualSeedChannel: (String) -> Unit = {},
     topContentPadding: Dp = 0.dp,
@@ -231,6 +233,7 @@ fun SettingsScreen(
     var showSponsorBlockSubMenu by remember { mutableStateOf(false) }
     var showManageShortsDialog by remember { mutableStateOf(false) }
     var showClearShortsConfirmation by remember { mutableStateOf(false) }
+    var showClearMusicFeedbackDialog by remember { mutableStateOf(false) }
 
     val speedOverlayPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -306,6 +309,12 @@ fun SettingsScreen(
                 onAutoDeleteChanged = onAutoDeleteUnavailableDownloadsChanged
             )
         }
+        item {
+            VideoFolderSelectionCard(
+                currentUri = userSettings.videoDownloadTreeUri,
+                onUriSelected = onVideoDownloadUriChanged
+            )
+        }
 
         // --- 2. Music Settings ---
         item { SettingsSectionHeader("Music Settings") }
@@ -339,6 +348,38 @@ fun SettingsScreen(
                 usageCount = userSettings.geminiApiUsageCount,
                 onApiKeyChanged = onGeminiApiKeyChanged
             )
+        }
+        item {
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(modifier = Modifier.padding(16.dp)) {
+                    SettingsText(
+                        text = "Music likes & artist skip blocks",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    Spacer(modifier = Modifier.height(4.dp))
+                    val likedCount = userSettings.likedSongIds.size
+                    SettingsText(
+                        text = "Reset all $likedCount hearted song(s) and any blocked artist skip rules from AI radio or playlists.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Button(
+                        onClick = { showClearMusicFeedbackDialog = true },
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.error,
+                            contentColor = MaterialTheme.colorScheme.onError
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        SettingsText("Clear Hearted Songs & Skipped Artists")
+                    }
+                }
+            }
         }
 
         // --- 3. YouTube Shorts settings ---
@@ -704,6 +745,37 @@ fun SettingsScreen(
             onDeleteFeedback = onDeleteShortFeedback,
             onDeleteMultipleFeedback = onDeleteShortFeedbacks,
             onDismiss = { showManageShortsDialog = false }
+        )
+    }
+
+    if (showClearMusicFeedbackDialog) {
+        AlertDialog(
+            onDismissRequest = { showClearMusicFeedbackDialog = false },
+            title = { Text("Clear Hearted Songs & Skipped Artists?") },
+            text = {
+                Text("Removes all hearted songs and clears any artist skip blocks from AI radio and playlists.")
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showClearMusicFeedbackDialog = false
+                        scope.launch {
+                            onClearMusicFeedback()
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.error,
+                        contentColor = MaterialTheme.colorScheme.onError
+                    )
+                ) {
+                    Text("Clear All")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showClearMusicFeedbackDialog = false }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 
@@ -1290,8 +1362,34 @@ private fun MusicTransitionToggleRow(
     }
 }
 
+/** Human-readable short path for a SAF tree uri picked in a download-folder card. */
+private fun formatDownloadFolderDisplay(currentUri: String?): String {
+    if (currentUri.isNullOrBlank()) return "No custom folder selected (App Storage)"
+    val decoded = Uri.decode(currentUri)
+    return when {
+        decoded.contains("primary%3A") || decoded.contains("primary:") -> {
+            val sub = decoded.substringAfter("primary:").substringAfter("primary%3A").trim('/')
+            if (sub.isNotBlank()) "Internal Storage > ${sub.replace("%2F", " > ").replace("/", " > ")}"
+            else "Internal Storage"
+        }
+        decoded.contains("tree/") -> {
+            val sub = decoded.substringAfter("tree/").substringBefore(":")
+            "External Storage ($sub)"
+        }
+        else -> "Custom Folder"
+    }
+}
+
+/**
+ * Shared SAF folder picker behind both download-location cards. Selecting a folder persists
+ * read/write access and reports the tree uri; "Use App Storage" clears it (blank uri) so new
+ * downloads fall back to the app-specific Music/Movies folder. A failed permission grant is
+ * surfaced instead of silently saving a folder the app cannot write to later.
+ */
 @Composable
-fun MusicFolderSelectionCard(
+private fun DownloadFolderSelectionCard(
+    title: String,
+    description: String,
     currentUri: String?,
     onUriSelected: (String) -> Unit
 ) {
@@ -1300,34 +1398,25 @@ fun MusicFolderSelectionCard(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri ->
         if (uri != null) {
-            runCatching {
+            val granted = runCatching {
                 context.contentResolver.takePersistableUriPermission(
                     uri,
                     Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
                 )
+            }.isSuccess
+            if (granted) {
+                onUriSelected(uri.toString())
+            } else {
+                Toast.makeText(
+                    context,
+                    "Couldn't save access to that folder. Pick another folder.",
+                    Toast.LENGTH_LONG
+                ).show()
             }
-            onUriSelected(uri.toString())
         }
     }
 
-    val displayFolder = remember(currentUri) {
-        if (currentUri.isNullOrBlank()) "No custom folder selected"
-        else {
-            val decoded = Uri.decode(currentUri)
-            when {
-                decoded.contains("primary%3A") || decoded.contains("primary:") -> {
-                    val sub = decoded.substringAfter("primary:").substringAfter("primary%3A").trim('/')
-                    if (sub.isNotBlank()) "Internal Storage > ${sub.replace("%2F", " > ").replace("/", " > ")}"
-                    else "Internal Storage"
-                }
-                decoded.contains("tree/") -> {
-                    val sub = decoded.substringAfter("tree/").substringBefore(":")
-                    "External Storage ($sub)"
-                }
-                else -> "Custom Folder"
-            }
-        }
-    }
+    val displayFolder = remember(currentUri) { formatDownloadFolderDisplay(currentUri) }
 
     Surface(
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -1341,7 +1430,7 @@ fun MusicFolderSelectionCard(
                 .padding(16.dp)
         ) {
             SettingsText(
-                text = "Music Download Folder",
+                text = title,
                 style = MaterialTheme.typography.titleMedium
             )
             SettingsText(
@@ -1349,22 +1438,61 @@ fun MusicFolderSelectionCard(
                 style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.primary
             )
-            Button(
-                onClick = { launcher.launch(null) },
-                shape = RoundedCornerShape(8.dp)
-            ) {
-                Text("Select Folder")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Button(
+                    onClick = { launcher.launch(null) },
+                    shape = RoundedCornerShape(8.dp)
+                ) {
+                    Text("Select Folder")
+                }
+                if (!currentUri.isNullOrBlank()) {
+                    OutlinedButton(
+                        onClick = { onUriSelected("") },
+                        shape = RoundedCornerShape(8.dp)
+                    ) {
+                        Text("Use App Storage")
+                    }
+                }
             }
             SettingsText(
-                text = "How to add music files:\n" +
-                    "• Supported formats: .mp3, .m4a, .aac\n" +
-                    "• Naming structure: \"Artist - Song Title.mp3\" (or \"Song Title.mp3\")\n" +
-                    "The app automatically scans this folder, parses artist/title, and fetches album artwork.",
+                text = description,
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
+}
+
+@Composable
+fun MusicFolderSelectionCard(
+    currentUri: String?,
+    onUriSelected: (String) -> Unit
+) {
+    DownloadFolderSelectionCard(
+        title = "Music Download Folder",
+        description = "How to add music files:\n" +
+            "• Supported formats: .mp3, .m4a, .aac\n" +
+            "• Naming structure: \"Artist - Song Title.mp3\" (or \"Song Title.mp3\")\n" +
+            "The app automatically scans this folder, parses artist/title, and fetches album artwork. " +
+            "New music downloads are saved here too; with no folder selected they use App Storage (Music/FrontPorch).",
+        currentUri = currentUri,
+        onUriSelected = onUriSelected
+    )
+}
+
+@Composable
+fun VideoFolderSelectionCard(
+    currentUri: String?,
+    onUriSelected: (String) -> Unit
+) {
+    DownloadFolderSelectionCard(
+        title = "Video Download Folder",
+        description = "New video downloads (.mp4/.webm) are saved to this folder. " +
+            "With no folder selected they use App Storage (Movies/FrontPorch). " +
+            "Downloads already made stay where they are; this only changes where new ones go.",
+        currentUri = currentUri,
+        onUriSelected = onUriSelected
+    )
 }
 
 @Composable

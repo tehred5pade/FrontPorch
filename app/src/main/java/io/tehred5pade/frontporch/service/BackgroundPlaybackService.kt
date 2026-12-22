@@ -560,6 +560,7 @@ class BackgroundPlaybackService : Service() {
         builder.setCustomContentView(collapsedViews)
         builder.setCustomBigContentView(expandedViews)
 
+        builder.setLargeIcon(artwork)
         return builder.build()
     }
 
@@ -587,10 +588,16 @@ class BackgroundPlaybackService : Service() {
         val views = RemoteViews(packageName, layoutRes)
         val night = (resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) ==
             Configuration.UI_MODE_NIGHT_YES
+        val bgRes = if (night) R.drawable.notification_frosted_bg else R.drawable.notification_frosted_bg_light
+        views.setInt(R.id.media_root, "setBackgroundResource", bgRes)
         val titleColor = if (night) 0xFFFFFFFF.toInt() else 0xDE000000.toInt()
         val subtitleColor = if (night) 0xB3FFFFFF.toInt() else 0x8A000000.toInt()
         val iconTint = if (night) 0xFFFFFFFF.toInt() else 0xFF000000.toInt()
         val (likedColor, dislikedColor, unselectedColor) = feedbackColors()
+
+        val isMusic = meta.kind == PlaybackSessionHolder.PlaybackKind.MUSIC
+        val isPodcast = meta.kind == PlaybackSessionHolder.PlaybackKind.PODCAST
+        val isVideo = !isMusic && !isPodcast
 
         if (isExpanded) {
             runCatching { views.setViewVisibility(R.id.text_container, View.VISIBLE) }
@@ -598,7 +605,7 @@ class BackgroundPlaybackService : Service() {
             views.setViewVisibility(R.id.expanded_subtitle, View.VISIBLE)
             views.setTextViewText(
                 R.id.expanded_title,
-                meta.title.ifBlank { "Playing video" }
+                meta.title.ifBlank { "Front Porch" }
             )
             views.setTextViewText(R.id.expanded_subtitle, meta.channelName)
             views.setTextColor(R.id.expanded_title, titleColor)
@@ -609,7 +616,7 @@ class BackgroundPlaybackService : Service() {
             views.setViewVisibility(R.id.expanded_subtitle, View.GONE)
         }
 
-        // Playback progress row (present in expanded view only).
+        // Playback progress row (present in both collapsed and expanded views under controls)
         runCatching {
             val durationSec = (meta.durationMs / 1_000L).toInt()
             views.setViewVisibility(R.id.expanded_progress_row, View.VISIBLE)
@@ -630,11 +637,21 @@ class BackgroundPlaybackService : Service() {
         views.setViewVisibility(R.id.expanded_art, View.GONE)
         views.setViewVisibility(R.id.expanded_bg, View.GONE)
 
-        val isMusic = meta.kind == PlaybackSessionHolder.PlaybackKind.MUSIC
-        views.setViewVisibility(R.id.btn_dislike, if (isMusic) View.VISIBLE else View.GONE)
+        // Dislike is ALWAYS GONE in notifications
+        views.setViewVisibility(R.id.btn_dislike, View.GONE)
+
+        // Previous / Next buttons:
+        // - Single Video, Single Song, and Podcast: GONE.
+        // - Video Playlist and Music Playlist/Radio: VISIBLE if hasPrevious / hasNext.
+        val showPrev = meta.hasPrevious && (isMusic || isVideo)
+        val showNext = meta.hasNext && (isMusic || isVideo)
+        views.setViewVisibility(R.id.btn_prev, if (showPrev) View.VISIBLE else View.GONE)
+        views.setViewVisibility(R.id.btn_next, if (showNext) View.VISIBLE else View.GONE)
+
+        // Heart (Like) button:
+        // ONLY VISIBLE for Music streams (both Music playlist/radio and Music single song).
+        // GONE for YouTube video streams and podcasts.
         views.setViewVisibility(R.id.btn_like, if (isMusic) View.VISIBLE else View.GONE)
-        views.setViewVisibility(R.id.btn_prev, if (meta.hasPrevious) View.VISIBLE else View.INVISIBLE)
-        views.setViewVisibility(R.id.btn_next, if (meta.hasNext) View.VISIBLE else View.INVISIBLE)
 
         views.setImageViewResource(
             R.id.btn_playpause,
@@ -912,7 +929,8 @@ class BackgroundPlaybackService : Service() {
             }.also { playbackWakeLock = it }
         }
         if (!lock.isHeld) {
-            runCatching { lock.acquire() }
+            // Safety timeout (30 mins) prevents indefinite battery drain if service stalls
+            runCatching { lock.acquire(30 * 60 * 1000L) }
         }
     }
 

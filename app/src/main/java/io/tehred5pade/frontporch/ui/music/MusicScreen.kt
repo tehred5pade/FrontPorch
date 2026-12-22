@@ -57,6 +57,8 @@ import io.tehred5pade.frontporch.data.prefs.decodeTracks
 import io.tehred5pade.frontporch.data.prefs.encodeTracks
 import io.tehred5pade.frontporch.data.search.SongArtworkResolver
 import io.tehred5pade.frontporch.data.search.iTunesGenreRepository
+import io.tehred5pade.frontporch.data.search.UnsplashGenreRepository
+import io.tehred5pade.frontporch.data.search.UnsplashGenreImageData
 import io.tehred5pade.frontporch.data.search.YouTubeSearchRepository
 import io.tehred5pade.frontporch.data.search.YouTubeSearchResult
 import kotlinx.coroutines.async
@@ -288,8 +290,11 @@ fun MusicScreen(
 
     var showGenrePicker by remember { mutableStateOf(false) }
 
+    val genreImages by UnsplashGenreRepository.genreImagesState.collectAsState()
+
     LaunchedEffect(userSettings.musicGenres) {
         iTunesGenreRepository.preloadGenres(okHttpClient, userSettings.musicGenres)
+        UnsplashGenreRepository.loadOrRefreshGenres(context, okHttpClient, userSettings.musicGenres)
     }
 
     var isGeneratingRadio by remember { mutableStateOf(false) }
@@ -347,29 +352,6 @@ fun MusicScreen(
                     artworkUrl = track.thumbnailUrl
                 )
             }
-    }
-
-    val genreGradients = remember {
-        listOf(
-            Color(0xFFFA243C) to Color(0xFFFF5E62),
-            Color(0xFF8E2DE2) to Color(0xFF4A00E0),
-            Color(0xFF00C6FF) to Color(0xFF0072FF),
-            Color(0xFFF857A6) to Color(0xFFFF5858),
-            Color(0xFF11998E) to Color(0xFF38EF7D),
-            Color(0xFFFF8008) to Color(0xFFFFC837)
-        )
-    }
-
-    val genresUi = remember(userSettings.musicGenres) {
-        MusicGenreCatalog.visibleInCatalogOrder(userSettings.musicGenres).mapIndexed { index, genre ->
-            val (start, end) = genreGradients[index % genreGradients.size]
-            MusicGenreUi(
-                id = genre,
-                name = genre,
-                accentStart = start,
-                accentEnd = end
-            )
-        }
     }
 
     // Resolves the video, records where playback came from, and starts the podcast player.
@@ -870,27 +852,18 @@ fun MusicScreen(
                     }
                 }
 
-                // 3. Genres: 2-column grid of rounded gradient tiles
+                // 3. Genres: 2-column grid of rounded tiles with Unsplash images
                 item {
-                    val genreGradients = remember {
-                        listOf(
-                            Color(0xFFFA243C) to Color(0xFFFF5E62),
-                            Color(0xFF8E2DE2) to Color(0xFF4A00E0),
-                            Color(0xFF00C6FF) to Color(0xFF0072FF),
-                            Color(0xFFF857A6) to Color(0xFFFF5858),
-                            Color(0xFF11998E) to Color(0xFF38EF7D),
-                            Color(0xFFFF8008) to Color(0xFFFFC837)
-                        )
-                    }
-                    val genresUi = remember(userSettings.musicGenres) {
-                        MusicGenreCatalog.visibleInCatalogOrder(userSettings.musicGenres)
-                            .mapIndexed { index, genre ->
-                            val (start, end) = genreGradients[index % genreGradients.size]
+                    val genresUi = remember(userSettings.musicGenres, genreImages) {
+                        MusicGenreCatalog.visibleInCatalogOrder(userSettings.musicGenres).map { genre ->
+                            val key = genre.trim().lowercase()
+                            val imageData = genreImages[key] ?: UnsplashGenreRepository.getFallback(genre)
                             MusicGenreUi(
                                 id = genre,
                                 name = genre,
-                                accentStart = start,
-                                accentEnd = end
+                                imageUrl = imageData.imageUrl,
+                                mainColor = imageData.mainColor,
+                                inverseColor = imageData.inverseColor
                             )
                         }
                     }
@@ -1936,8 +1909,9 @@ data class MusicTrackUi(
 data class MusicGenreUi(
     val id: String,
     val name: String,
-    val accentStart: Color,
-    val accentEnd: Color
+    val imageUrl: String? = null,
+    val mainColor: Color = Color(0xFF222222),
+    val inverseColor: Color = Color.White
 )
 
 @Composable
@@ -2218,33 +2192,49 @@ private fun GenreTile(
 ) {
     Box(
         modifier = modifier
-            .height(92.dp)
+            .height(96.dp)
             .clip(RoundedCornerShape(14.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(genre.accentStart, genre.accentEnd)
-                )
-            )
+            .background(genre.mainColor)
             .clickable(onClick = onClick),
         contentAlignment = Alignment.BottomStart
     ) {
+        if (!genre.imageUrl.isNullOrBlank()) {
+            AsyncImage(
+                model = genre.imageUrl,
+                contentDescription = genre.name,
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .background(
                     Brush.verticalGradient(
-                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.45f))
+                        colors = listOf(
+                            Color.Transparent,
+                            genre.mainColor.copy(alpha = 0.65f)
+                        )
                     )
                 )
         )
-        Text(
-            text = genre.name,
-            color = Color.White,
-            fontSize = 17.sp,
-            fontWeight = FontWeight.Bold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.padding(14.dp)
-        )
+        Box(
+            modifier = Modifier
+                .padding(10.dp)
+                .background(
+                    color = genre.mainColor.copy(alpha = 0.75f),
+                    shape = RoundedCornerShape(6.dp)
+                )
+                .padding(horizontal = 8.dp, vertical = 4.dp)
+        ) {
+            Text(
+                text = genre.name,
+                color = genre.inverseColor,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
     }
 }

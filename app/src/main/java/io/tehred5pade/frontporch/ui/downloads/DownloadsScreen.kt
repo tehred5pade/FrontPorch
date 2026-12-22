@@ -128,6 +128,7 @@ import io.tehred5pade.frontporch.ui.player.PlayerGestureOverlay
 import io.tehred5pade.frontporch.ui.player.VideoPlayerControlsOverlay
 import io.tehred5pade.frontporch.ui.playlist.PlaylistDialog
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
+import io.tehred5pade.frontporch.util.repairDownloadedMediaFile
 import io.tehred5pade.frontporch.util.resolveDownloadedMediaUri
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -1146,6 +1147,12 @@ fun OfflineVideoPlayer(
         currentSeconds = 0L
         durationSeconds = currentVideo.durationSeconds.toLong()
         playbackError = null
+        // Downloads saved while the metadata embedder prepended an ID3 header to MP4 files
+        // carry a shifted, unplayable payload; strip that one-time corruption before handing
+        // the file to ExoPlayer (no-op for healthy downloads).
+        withContext(Dispatchers.IO) {
+            repairDownloadedMediaFile(context, currentVideo.localVideoPath)
+        }
         val fileUri = resolveDownloadedMediaUri(currentVideo.localVideoPath)
         exoPlayer.setMediaItem(MediaItem.fromUri(fileUri))
         exoPlayer.repeatMode = Player.REPEAT_MODE_OFF

@@ -5,7 +5,7 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/media_root"
     android:layout_width="match_parent"
-    android:layout_height="wrap_content">
+    android:layout_height="match_parent">
 
     <!-- Frosted backdrop: blurred artwork bitmap supplied by
          BackgroundPlaybackService (apps cannot live-blur behind a notification

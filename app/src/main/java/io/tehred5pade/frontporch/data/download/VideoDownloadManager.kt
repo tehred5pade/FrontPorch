@@ -1089,9 +1089,12 @@ class VideoDownloadManager(
                     album = "FrontPorch Downloads",
                     artworkBytes = artworkBytes
                 )
+                // The embed step rewrites the file; re-validate so a corrupting embed can
+                // never reach the downloads folder/DB as an unplayable "successful" download.
+                validateMediaFile(rawAudioFile, audioOnly = true)
             }
             if (settingsStore.getDownloadCaptionsEnabled()) {
-                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation, audioOnly = true)
             }
             val saved = saveToChosenFolder(rawAudioFile, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
@@ -1209,6 +1212,7 @@ class VideoDownloadManager(
                 album = "FrontPorch Downloads",
                 artworkBytes = artworkBytes
             )
+            validateMediaFile(finalTempFile)
         }
         if (settingsStore.getDownloadCaptionsEnabled()) {
             downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
@@ -1271,9 +1275,10 @@ class VideoDownloadManager(
                     album = "FrontPorch Downloads",
                     artworkBytes = artworkBytes
                 )
+                validateMediaFile(tempMuxed, audioOnly = true)
             }
             if (settingsStore.getDownloadCaptionsEnabled()) {
-                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
+                downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation, audioOnly = true)
             }
             val saved = saveToChosenFolder(tempMuxed, sanitizeFileName(displayTitle), "m4a", "audio/mp4", audioOnly = true)
             dao.upsert(
@@ -1327,6 +1332,7 @@ class VideoDownloadManager(
                 album = "FrontPorch Downloads",
                 artworkBytes = artworkBytes
             )
+            validateMediaFile(tempMuxed)
         }
         if (settingsStore.getDownloadCaptionsEnabled()) {
             downloadSubtitles(video.videoId, displayTitle, preferredAudioLanguage, cancellation)
@@ -1350,7 +1356,9 @@ class VideoDownloadManager(
         videoId: String,
         displayTitle: String,
         preferredAudioLanguage: String,
-        cancellation: DownloadCancellation
+        cancellation: DownloadCancellation,
+        // Captions are saved next to their media, so they follow the same folder choice.
+        audioOnly: Boolean = false
     ) {
         runCatching {
             val playerUrl = "https://www.youtube.com/youtubei/v1/player"
@@ -1379,7 +1387,8 @@ class VideoDownloadManager(
                                     vttFile,
                                     "${sanitizeFileName(displayTitle)}.${targetTrack.languageCode}",
                                     "vtt",
-                                    "text/vtt"
+                                    "text/vtt",
+                                    audioOnly = audioOnly
                                 )
                             }
                         }
@@ -2211,46 +2220,69 @@ class VideoDownloadManager(
         return name.replace(Regex("[\\\\/:*?\"<>|]"), "").trim().take(120)
     }
 
+    /**
+     * Saves a finished download to the user's chosen folder for its kind (audio downloads use
+     * the Music Download Folder setting, video/caption downloads use the Video Download
+     * Folder setting — see UserSettingsRepository's `*_download_uri` keys), falling back to
+     * the app-specific storage: Music/FrontPorch for audio, Movies/FrontPorch for video.
+     */
     private suspend fun saveToChosenFolder(sourceFile: File, displayName: String, extension: String, mimeType: String, audioOnly: Boolean = false): SavedFileResult = withContext(Dispatchers.IO) {
         val targetName = "$displayName.$extension"
+        val customUriKey = if (audioOnly) "audio_download_uri" else "video_download_uri"
+        val customUriStr = runCatching {
+            val prefs = UserSettingsDataStore.getInstance(context).data.first()
+            prefs[stringPreferencesKey(customUriKey)]
+        }.getOrNull()
 
-        if (audioOnly) {
-            val customUriStr = runCatching {
-                val prefs = UserSettingsDataStore.getInstance(context).data.first()
-                prefs[stringPreferencesKey("audio_download_uri")]
+        if (!customUriStr.isNullOrBlank()) {
+            var createdFile: DocumentFile? = null
+            val savedViaSaf = runCatching {
+                val treeUri = Uri.parse(customUriStr)
+                val docDir = DocumentFile.fromTreeUri(context, treeUri)
+                if (docDir != null && docDir.canWrite()) {
+                    docDir.findFile(targetName)?.delete()
+                    val newFile = docDir.createFile(mimeType, targetName)
+                    createdFile = newFile
+                    if (newFile != null) {
+                        val written = context.contentResolver.openOutputStream(newFile.uri)?.use { output ->
+                            sourceFile.inputStream().use { input ->
+                                input.copyTo(output, bufferSize = 256 * 1024)
+                            }
+                        } ?: -1L
+                        // A short write would leave a corrupt file in the user's folder that
+                        // folder scanners (and the downloads list) would import as playable.
+                        if (written != sourceFile.length()) {
+                            throw IllegalStateException("Short SAF write: $written/${sourceFile.length()} bytes")
+                        }
+                        SavedFileResult(newFile.uri.toString(), sourceFile.length())
+                    } else null
+                } else null
             }.getOrNull()
 
-            if (!customUriStr.isNullOrBlank()) {
-                val savedViaSaf = runCatching {
-                    val treeUri = Uri.parse(customUriStr)
-                    val docDir = DocumentFile.fromTreeUri(context, treeUri)
-                    if (docDir != null && docDir.canWrite()) {
-                        docDir.findFile(targetName)?.delete()
-                        val newFile = docDir.createFile(mimeType, targetName)
-                        if (newFile != null) {
-                            context.contentResolver.openOutputStream(newFile.uri)?.use { output ->
-                                sourceFile.inputStream().use { input ->
-                                    input.copyTo(output, bufferSize = 256 * 1024)
-                                }
-                            }
-                            SavedFileResult(newFile.uri.toString(), sourceFile.length())
-                        } else null
-                    } else null
-                }.getOrNull()
-
-                if (savedViaSaf != null) {
-                    return@withContext savedViaSaf
-                }
+            if (savedViaSaf != null) {
+                return@withContext savedViaSaf
             }
+            // The copy failed part-way: remove the partial file so it is never imported/played.
+            runCatching { createdFile?.delete() }
+            Log.w(TAG, "Saving to custom ${if (audioOnly) "audio" else "video"} folder failed; using app storage")
         }
 
-        val parentDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
-            ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
-            ?: context.filesDir
+        val parentDir = (if (audioOnly) {
+            context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+                ?: context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+        } else {
+            context.getExternalFilesDir(Environment.DIRECTORY_MOVIES)
+                ?: context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+        }) ?: context.filesDir
         val downloadsDir = File(parentDir, "FrontPorch").apply { mkdirs() }
 
         val targetFile = File(downloadsDir, targetName)
         sourceFile.copyTo(targetFile, overwrite = true, bufferSize = 256 * 1024)
+        if (targetFile.length() != sourceFile.length()) {
+            // Don't leave a truncated file for the downloads DB row to point at.
+            targetFile.delete()
+            throw IllegalStateException("Short internal copy: ${targetFile.length()}/${sourceFile.length()} bytes")
+        }
         SavedFileResult(targetFile.absolutePath, targetFile.length())
     }
 

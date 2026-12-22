@@ -52,6 +52,23 @@ class GeminiRadioServiceTest {
     }
 
     @Test
+    fun parseTracksCollapsesLiveAndRemasterVariantsOfSameSong() {
+        val songs = JSONArray()
+            .put(song("Hallelujah", "Leonard Cohen"))
+            .put(song("Hallelujah - Live at Royal Albert Hall", "Jeff Buckley"))
+            .put(song("Hallelujah - Remastered 2009", "Leonard Cohen"))
+            .put(song("Halo", "Beyoncé"))
+            .put(song("Halo Live in Concert", "Beyoncé"))
+
+        val tracks = GeminiRadioService.parseTracks(generateContentResponse(songs))
+
+        assertEquals(
+            listOf("Hallelujah" to "Leonard Cohen", "Halo" to "Beyoncé"),
+            tracks.map { it.title to it.artist }
+        )
+    }
+
+    @Test
     fun parseTracksKeepsDistinctSongsInOrder() {
         val songs = JSONArray()
             .put(song("Blinding Lights", "The Weeknd"))
