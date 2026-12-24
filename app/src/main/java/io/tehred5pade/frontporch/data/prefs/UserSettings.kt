@@ -115,7 +115,11 @@ data class UserSettings(
     val gaplessPlaybackEnabled: Boolean = true,
     val crossfadeEnabled: Boolean = true,
     val crossfadeDurationSeconds: Int = 2,
+    val audioNormalizationEnabled: Boolean = false,
     val lastPlayedSongIds: List<String> = emptyList(),
+    // Ordered (most-recent-first) normalized song-title keys actually played,
+    // used to block same-title repeats in AI radio for at least 50 songs.
+    val recentPlayedTitleKeys: List<String> = emptyList(),
     // Full context for the most recent music playback so Continue Listening can resume
     // from the same playlist or genre instead of showing a fixed recommendation list.
     val lastPlayedSongTitle: String? = null,
@@ -247,7 +251,10 @@ class UserSettingsRepository(private val context: Context) {
         val GAPLESS_PLAYBACK_ENABLED = booleanPreferencesKey("gapless_playback_enabled")
         val CROSSFADE_ENABLED = booleanPreferencesKey("crossfade_enabled")
         val CROSSFADE_DURATION_SECONDS = intPreferencesKey("crossfade_duration_seconds")
+    val AUDIO_NORMALIZATION_ENABLED = booleanPreferencesKey("audio_normalization_enabled")
         val LAST_PLAYED_SONG_IDS = stringSetPreferencesKey("last_played_song_ids")
+    val RECENT_PLAYED_TITLE_KEYS = stringPreferencesKey("recent_played_title_keys_v1")
+    const val TITLE_KEY_SEPARATOR = "\u001F"
         val LAST_PLAYED_SONG_TITLE = stringPreferencesKey("last_played_song_title")
         val LAST_PLAYED_SONG_ARTIST = stringPreferencesKey("last_played_song_artist")
         val LAST_PLAYED_SONG_VIDEO_ID = stringPreferencesKey("last_played_song_video_id")
@@ -345,7 +352,14 @@ class UserSettingsRepository(private val context: Context) {
             crossfadeEnabled = prefs[PreferencesKeys.CROSSFADE_ENABLED] ?: true,
             crossfadeDurationSeconds = (prefs[PreferencesKeys.CROSSFADE_DURATION_SECONDS] ?: 2)
                 .coerceIn(0, 30),
+            audioNormalizationEnabled = prefs[PreferencesKeys.AUDIO_NORMALIZATION_ENABLED] ?: false,
             lastPlayedSongIds = prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.toList() ?: emptyList(),
+            recentPlayedTitleKeys = prefs[PreferencesKeys.RECENT_PLAYED_TITLE_KEYS]
+                ?.split(PreferencesKeys.TITLE_KEY_SEPARATOR)
+                ?.filter { it.isNotBlank() }
+                ?: prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS]?.mapNotNull {
+                    SongFeedback.songTitleKey(it).takeIf { key -> key.isNotBlank() }
+                } ?: emptyList(),
             lastPlayedSongTitle = prefs[PreferencesKeys.LAST_PLAYED_SONG_TITLE],
             lastPlayedSongArtist = prefs[PreferencesKeys.LAST_PLAYED_SONG_ARTIST],
             lastPlayedSongVideoId = prefs[PreferencesKeys.LAST_PLAYED_SONG_VIDEO_ID],
@@ -460,6 +474,25 @@ class UserSettingsRepository(private val context: Context) {
                 existing.subList(50, existing.size).clear()
             }
             prefs[PreferencesKeys.LAST_PLAYED_SONG_IDS] = existing.toSet()
+        }
+    }
+
+    /**
+     * Prepends [keys] (normalized title keys for a played song) to the ordered
+     * recently-played title history, capped at 300 keys so a title stays
+     * blocked for well over 50 subsequent songs.
+     */
+    suspend fun recordPlayedTitleKeys(keys: Collection<String>) {
+        val fresh = keys.filter { it.isNotBlank() }.distinct()
+        if (fresh.isEmpty()) return
+        UserSettingsDataStore.getInstance(context).edit { prefs ->
+            val existing = prefs[PreferencesKeys.RECENT_PLAYED_TITLE_KEYS]
+                ?.split(PreferencesKeys.TITLE_KEY_SEPARATOR)
+                ?.filter { it.isNotBlank() }
+                ?: emptyList()
+            val merged = (fresh + existing).distinct().take(300)
+            prefs[PreferencesKeys.RECENT_PLAYED_TITLE_KEYS] =
+                merged.joinToString(PreferencesKeys.TITLE_KEY_SEPARATOR)
         }
     }
 
@@ -652,6 +685,10 @@ class UserSettingsRepository(private val context: Context) {
 
     suspend fun updateMobileMusicDownloadQuality(quality: MusicQuality) {
         UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.MOBILE_MUSIC_DOWNLOAD_QUALITY] = quality.name }
+    }
+
+    suspend fun updateAudioNormalizationEnabled(enabled: Boolean) {
+        UserSettingsDataStore.getInstance(context).edit { it[PreferencesKeys.AUDIO_NORMALIZATION_ENABLED] = enabled }
     }
 
     suspend fun updateGaplessPlaybackEnabled(enabled: Boolean) {

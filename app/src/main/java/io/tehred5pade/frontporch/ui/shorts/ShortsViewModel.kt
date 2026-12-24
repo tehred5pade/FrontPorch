@@ -54,11 +54,41 @@ class ShortsViewModel(
     private val app: FrontPorchApp
         get() = getApplication()
 
+    private val database = FrontPorchDatabase.getDatabase(application)
+    private val recommendationDao = database.recommendationDao()
+    private val twoHopDao = database.twoHopShortsDao()
+    private val searchRepository = YouTubeSearchRepository(okHttpClient)
+
+    private val recommendationEngine = ShortsRecommendationEngine(
+        recommendationDao = recommendationDao,
+        subscriptionDao = subscriptionDao,
+        shortsService = shortsService,
+        logFeed = { message -> android.util.Log.d("FRONTPORCH_SHORTS", message) },
+        twoHopDao = twoHopDao,
+        searchRepository = searchRepository
+    )
+
     private val userSettings: StateFlow<UserSettings> = settingsRepository.settingsFlow.stateIn(
         scope = viewModelScope,
         started = SharingStarted.Eagerly,
         initialValue = UserSettings()
     )
+
+    val blockedShortChannelIds: StateFlow<Set<String>> = combine(
+        userSettings.map { it.blockedShortChannelIds },
+        recommendationDao.observeBlockedChannels().map { list ->
+            list.mapTo(HashSet()) { it.channelId }
+        }
+    ) { settingsBlocked, roomBlocked ->
+        settingsBlocked + roomBlocked
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.Eagerly,
+        initialValue = emptySet()
+    )
+
+    private fun effectiveBlockedChannels(settings: UserSettings = userSettings.value): Set<String> =
+        settings.blockedShortChannelIds + blockedShortChannelIds.value
 
     // Live subscription set for the spam filter's subscribed-channel exemption
     // (low-view Shorts from subscribed creators are kept).
@@ -80,6 +110,8 @@ class ShortsViewModel(
 
     private var continuationToken: String? = null
     private var reloadJob: Job? = null
+    private var lockInJob: Job? = null
+    private var pivotJob: Job? = null
 
     // A tab re-tap tick must be handled only once. ShortsScreen is disposed while the feed
     // is empty, and its LaunchedEffect would otherwise re-fire with the same sticky tick
@@ -100,7 +132,7 @@ class ShortsViewModel(
         if (videoId.isBlank()) return false
         val settings = userSettings.value
         if (videoId in settings.likedShortIds || videoId in settings.dislikedShortIds) return false
-        return channelId.isBlank() || channelId !in settings.blockedShortChannelIds
+        return channelId.isBlank() || channelId !in effectiveBlockedChannels(settings)
     }
 
     /** Kept at page 0 until the pager reports that it is showing this Short. */
@@ -252,7 +284,7 @@ class ShortsViewModel(
         if (!allowPlaceholderCreator && isBlockedCreator(item)) return true
         val settings = userSettings.value
         if (item.id in settings.likedShortIds || item.id in settings.dislikedShortIds) return true
-        return item.channelId.isNotBlank() && item.channelId in settings.blockedShortChannelIds
+        return item.channelId.isNotBlank() && item.channelId in effectiveBlockedChannels(settings)
     }
 
     /** Central allowlist filter: no blocked/hidden/disliked/slop/clickbait/spam items. */
@@ -266,7 +298,7 @@ class ShortsViewModel(
         // counts here keeps that one rule inert in this central gate.
         return !isLikelySpam(
             item.toShortCandidate(),
-            settings.blockedShortChannelIds,
+            effectiveBlockedChannels(settings),
             emptyMap(),
             item.isSubscribedChannel()
         )
@@ -310,7 +342,7 @@ class ShortsViewModel(
             if (!isAllowedShort(item, settings)) continue
             if (isLikelySpam(
                     item.toShortCandidate(),
-                    settings.blockedShortChannelIds,
+                    effectiveBlockedChannels(settings),
                     runningCounts,
                     item.isSubscribedChannel()
                 )
@@ -328,20 +360,6 @@ class ShortsViewModel(
         }
         return admitted
     }
-
-    private val database = FrontPorchDatabase.getDatabase(application)
-    private val recommendationDao = database.recommendationDao()
-    private val twoHopDao = database.twoHopShortsDao()
-    private val searchRepository = YouTubeSearchRepository(okHttpClient)
-
-    private val recommendationEngine = ShortsRecommendationEngine(
-        recommendationDao = recommendationDao,
-        subscriptionDao = subscriptionDao,
-        shortsService = shortsService,
-        logFeed = { message -> android.util.Log.d("FRONTPORCH_SHORTS", message) },
-        twoHopDao = twoHopDao,
-        searchRepository = searchRepository
-    )
 
     // Last emitted feed (metadata only), persisted so a cold process can compose
     // page 0 and start resolving its stream while the real gather still runs.
@@ -465,22 +483,62 @@ class ShortsViewModel(
         short: ShortItem,
         completionPercent: Double,
         watchedMs: Long,
-        looped: Boolean = false
+        looped: Boolean = false,
+        renderedFrame: Boolean = true,
+        currentPagerIndex: Int = -1,
+        prevPagerIndex: Int = -1
     ) {
         viewModelScope.launch {
             settingsRepository.recordShortViewed(short.id)
-            val outcome = recommendationEngine.recordWatch(
-                short = short,
+            val latest = _shorts.value.firstOrNull { it.id == short.id } ?: short
+            when (val outcome = recommendationEngine.recordWatch(
+                short = latest,
                 completionPercent = completionPercent,
                 watchedMs = watchedMs,
-                looped = looped
-            )
-            when (outcome) {
+                looped = looped,
+                renderedFrame = renderedFrame
+            )) {
                 is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch -> {
-                    handleFullWatchSignal(outcome)
+                    lockInJob?.cancel()
+                    lockInJob = launch {
+                        handleFullWatchSignal(outcome, currentPagerIndex)
+                    }
                 }
                 is ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway -> {
-                    handleInstantSwipeAwaySignal(outcome)
+                    val badAnchorId = outcome.discardedAnchorId
+                    if (!badAnchorId.isNullOrBlank()) {
+                        // Purge remaining queued items from this reel_watch_sequence chain
+                        // while preserving history and avoiding snapping the pager backward.
+                        _shorts.update { list ->
+                            if (list.isEmpty()) return@update list
+                            val idx = list.indexOfFirst { it.id == outcome.videoId }
+                            val boundary = maxOf(prevPagerIndex, idx, 0).coerceAtMost(list.lastIndex)
+                            val upcomingStart = boundary + 1
+                            if (upcomingStart > list.lastIndex) return@update list
+                            val upcoming = list.subList(upcomingStart, list.size)
+                            val hasOtherUpcoming = upcoming.any { it.reelAnchorId != badAnchorId }
+                            val updated = if (hasOtherUpcoming) {
+                                list.subList(0, upcomingStart) +
+                                    upcoming.filterNot { it.reelAnchorId == badAnchorId }
+                            } else {
+                                val keepThrough = maxOf(boundary, currentPagerIndex)
+                                    .coerceAtMost(list.lastIndex)
+                                val tailStart = keepThrough + 1
+                                val tail = if (tailStart <= list.lastIndex) {
+                                    list.subList(tailStart, list.size)
+                                        .filterNot { it.reelAnchorId == badAnchorId }
+                                } else {
+                                    emptyList()
+                                }
+                                list.subList(0, tailStart) + tail
+                            }
+                            withRequestedShortPin(updated)
+                        }
+                    }
+                    pivotJob?.cancel()
+                    pivotJob = launch {
+                        handleInstantSwipeAwaySignal(outcome, currentPagerIndex)
+                    }
                 }
                 ShortsRecommendationEngine.WatchSignalOutcome.Neutral -> Unit
             }
@@ -488,7 +546,8 @@ class ShortsViewModel(
     }
 
     private suspend fun handleFullWatchSignal(
-        outcome: ShortsRecommendationEngine.WatchSignalOutcome.FullWatch
+        outcome: ShortsRecommendationEngine.WatchSignalOutcome.FullWatch,
+        currentPagerIndex: Int
     ) {
         val settings = userSettings.value
         val currentList = _shorts.value
@@ -500,14 +559,19 @@ class ShortsViewModel(
             count = 8
         )
         if (promotedItems.isNotEmpty()) {
-            val admitted = admitCandidates(promotedItems, settings)
+            val admitted = admitCandidates(promotedItems, settings).take(6)
             if (admitted.isNotEmpty()) {
                 _shorts.update { list ->
                     val mutable = list.toMutableList()
                     val idx = mutable.indexOfFirst { it.id == outcome.videoId }
-                    val insertPos = if (idx >= 0) (idx + 1).coerceAtMost(mutable.size) else mutable.size
+                    val insertPos = when {
+                        currentPagerIndex >= 0 -> (currentPagerIndex + 2).coerceIn(0, mutable.size)
+                        idx >= 0 -> (idx + 2).coerceAtMost(mutable.size)
+                        else -> mutable.size
+                    }
                     val existingSet = mutable.mapTo(HashSet()) { it.id }
                     val fresh = admitted.filterNot { it.id in existingSet }
+                    if (fresh.isEmpty()) return@update list
                     mutable.addAll(insertPos, fresh)
                     withRequestedShortPin(mutable.distinctBy { item -> item.id })
                 }
@@ -520,24 +584,11 @@ class ShortsViewModel(
     }
 
     private suspend fun handleInstantSwipeAwaySignal(
-        outcome: ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway
+        outcome: ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway,
+        currentPagerIndex: Int
     ) {
         val badAnchorId = outcome.discardedAnchorId ?: outcome.videoId
-        // 1. Purge remaining queued items from this reel_watch_sequence chain from current list
-        _shorts.update { list ->
-            val currentIdx = list.indexOfFirst { it.id == outcome.videoId }
-            if (currentIdx < 0) return@update list
-            val head = list.take(currentIdx + 1)
-            val tail = list.drop(currentIdx + 1).filterNot { item ->
-                item.id == badAnchorId ||
-                    item.reelAnchorId == badAnchorId ||
-                    (outcome.seedTopic != null &&
-                        item.seedTopic?.trim()?.equals(outcome.seedTopic.trim(), ignoreCase = true) == true)
-            }
-            withRequestedShortPin(head + tail)
-        }
-
-        // 2. Immediately switch to a different anchor so one bad recommendation doesn't drag down swipes
+        // Immediately switch to a different anchor so one bad recommendation doesn't drag down swipes
         val settings = userSettings.value
         val currentList = _shorts.value
         val existingIds = currentList.mapTo(HashSet()) { it.id }
@@ -553,7 +604,18 @@ class ShortsViewModel(
             val admitted = admitCandidates(differentAnchorItems, settings)
             if (admitted.isNotEmpty()) {
                 _shorts.update { current ->
-                    withRequestedShortPin((current + admitted).distinctBy { it.id })
+                    val existing = current.mapTo(HashSet()) { it.id }
+                    val toInsert = admitted.filterNot { it.id in existing }
+                    if (toInsert.isEmpty()) return@update current
+                    val insertAt = if (currentPagerIndex >= 0) {
+                        (currentPagerIndex + 1).coerceIn(0, current.size)
+                    } else {
+                        current.size
+                    }
+                    withRequestedShortPin(
+                        (current.subList(0, insertAt) + toInsert + current.subList(insertAt, current.size))
+                            .distinctBy { it.id }
+                    )
                 }
                 android.util.Log.d(
                     "FRONTPORCH_SHORTS",
@@ -680,30 +742,73 @@ class ShortsViewModel(
     }
 
     /**
+     * One-tap "Not Interested" / "Block Channel": drops the Short and any queued items from
+     * that creator immediately, resolves creator identity if missing, and writes a permanent
+     * Room blocklist entry.
+     */
+    fun notInterestedOrBlockChannel(short: ShortItem) {
+        val initialChannelId = short.channelId.trim()
+        if (requestedShortPin?.id == short.id ||
+            (initialChannelId.isNotBlank() && requestedShortPin?.channelId == initialChannelId)
+        ) {
+            requestedShortPin = null
+        }
+        _shorts.update { list ->
+            list.filterNot { item ->
+                item.id == short.id ||
+                    (initialChannelId.isNotBlank() && item.channelId == initialChannelId)
+            }
+        }
+
+        viewModelScope.launch {
+            val resolved = resolveIdentityForFeedback(short)
+            val targetChannelId = resolved.channelId.trim().ifBlank { initialChannelId }
+            val targetTitle = resolved.channelTitle.trim().removePrefix("@")
+                .ifBlank { short.channelTitle.trim().removePrefix("@") }
+                .ifBlank { targetChannelId }
+
+            if (targetChannelId.isNotBlank()) {
+                recommendationEngine.blockChannel(targetChannelId, targetTitle)
+                settingsRepository.blockShortChannel(targetChannelId)
+                if (requestedShortPin?.channelId == targetChannelId) {
+                    requestedShortPin = null
+                }
+                val settings = settingsRepository.settingsFlow.first()
+                _shorts.update { list ->
+                    list.filterNot { it.channelId == targetChannelId || it.id == short.id }
+                        .filter { isAllowedShort(it, settings) }
+                }
+                android.util.Log.d(
+                    "FRONTPORCH_SHORTS",
+                    "notInterestedOrBlockChannel: $targetChannelId ($targetTitle) added to permanent Room blocklist and purged from feed"
+                )
+            } else {
+                settingsRepository.setShortFeedback(short.id, "", liked = false)
+                recommendationEngine.setDislike(short)
+            }
+        }
+    }
+
+    /**
      * User-initiated Shorts-tab block / Not Interested. Persisted through Room permanent
      * blocklist and settings store so it survives restarts, dropping all queued items
      * from that creator immediately.
      */
     fun blockChannel(channelId: String, channelTitle: String) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return
+        if (requestedShortPin?.channelId == cleanId) requestedShortPin = null
+        _shorts.update { list ->
+            list.filterNot { it.channelId == cleanId }
+        }
         viewModelScope.launch {
-            val cleanId = channelId.trim()
-            if (cleanId.isBlank()) return@launch
-
-            // 1. Add channelId to permanent Room blocklist and drop from candidate pools
             recommendationEngine.blockChannel(cleanId, channelTitle)
-
-            // 2. Update DataStore settings store
             settingsRepository.blockShortChannel(cleanId)
 
             val settings = settingsRepository.settingsFlow.first()
-            if (requestedShortPin?.channelId == cleanId) requestedShortPin = null
-
-            // 3. Drop all queued items from that creator immediately
             _shorts.update { list ->
                 list.filterNot { it.channelId == cleanId }
-            }
-            _shorts.update { list ->
-                list.filter { isAllowedShort(it, settings) }
+                    .filter { isAllowedShort(it, settings) }
             }
 
             android.util.Log.d(
@@ -713,12 +818,21 @@ class ShortsViewModel(
         }
     }
 
+    fun unblockChannel(channelId: String) {
+        val cleanId = channelId.trim()
+        if (cleanId.isBlank()) return
+        viewModelScope.launch {
+            recommendationEngine.unblockChannel(cleanId)
+            settingsRepository.unblockShortChannel(cleanId)
+        }
+    }
+
     private suspend fun removeDislikedShortFromFeed(short: ShortItem) {
         // The second dislike from a channel blocks the whole channel; until then only the
         // disliked Short is removed. Read fresh settings so the derived block is up to date.
         val settings = settingsRepository.settingsFlow.first()
         val channelNowBlocked = short.channelId.isNotBlank() &&
-            short.channelId in settings.blockedShortChannelIds
+            short.channelId in effectiveBlockedChannels(settings)
         if (requestedShortPin?.id == short.id ||
             (channelNowBlocked && short.channelId.isNotBlank() &&
                 requestedShortPin?.channelId == short.channelId)
@@ -752,11 +866,17 @@ class ShortsViewModel(
     /** Clears Shorts feedback and any legacy affinity/profile rows left by the old algorithm. */
     fun clearShortsFeedback(): Job = viewModelScope.launch {
         requestedShortPin = null
+        lockInJob?.cancel()
+        pivotJob?.cancel()
         settingsRepository.clearAllShortFeedback()
+        settingsRepository.clearShortBlockedChannels()
         recommendationDao.clearAllFeedback()
         recommendationDao.clearAllAffinities()
         recommendationDao.clearAllChannelAffinities()
         recommendationDao.clearAllTagAffinities()
+        recommendationDao.clearAllChannelWeights()
+        recommendationDao.clearAllSeedTopicWeights()
+        recommendationDao.clearBlockedChannels()
         recommendationEngine.resetFeedback()
 
         val settings = settingsRepository.settingsFlow.first()

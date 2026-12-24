@@ -190,6 +190,7 @@ fun SettingsScreen(
     onGaplessPlaybackChanged: (Boolean) -> Unit = {},
     onCrossfadeChanged: (Boolean) -> Unit = {},
     onCrossfadeDurationChanged: (Int) -> Unit = {},
+    onAudioNormalizationChanged: (Boolean) -> Unit = {},
     onWifiDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     onMobileDownloadQualityChanged: (Int, Int) -> Unit = { _, _ -> },
     allowHighResContent: Boolean = true,
@@ -211,6 +212,7 @@ fun SettingsScreen(
     recommendationDao: RecommendationDao? = null,
     onDeleteShortFeedback: (String) -> Unit = {},
     onDeleteShortFeedbacks: (Set<String>) -> Unit = {},
+    onUnblockShortChannel: (String) -> Unit = {},
     onClearShortsFeedback: suspend () -> Unit = {},
     onClearMusicFeedback: suspend () -> Unit = {},
     onAddManualSeedChannel: (String, (String) -> Unit) -> Unit = { _, _ -> },
@@ -333,7 +335,9 @@ fun SettingsScreen(
                 crossfadeEnabled = userSettings.crossfadeEnabled,
                 onCrossfadeEnabledChange = onCrossfadeChanged,
                 crossfadeDurationSeconds = userSettings.crossfadeDurationSeconds,
-                onCrossfadeDurationChange = onCrossfadeDurationChanged
+                onCrossfadeDurationChange = onCrossfadeDurationChanged,
+                audioNormalizationEnabled = userSettings.audioNormalizationEnabled,
+                onAudioNormalizationEnabledChange = onAudioNormalizationChanged
             )
         }
         item {
@@ -744,6 +748,7 @@ fun SettingsScreen(
             recommendationDao = recommendationDao,
             onDeleteFeedback = onDeleteShortFeedback,
             onDeleteMultipleFeedback = onDeleteShortFeedbacks,
+            onUnblockChannel = onUnblockShortChannel,
             onDismiss = { showManageShortsDialog = false }
         )
     }
@@ -1216,7 +1221,9 @@ fun MusicQualityCard(
     crossfadeEnabled: Boolean = true,
     onCrossfadeEnabledChange: (Boolean) -> Unit = {},
     crossfadeDurationSeconds: Int = 2,
-    onCrossfadeDurationChange: (Int) -> Unit = {}
+    onCrossfadeDurationChange: (Int) -> Unit = {},
+    audioNormalizationEnabled: Boolean = false,
+    onAudioNormalizationEnabledChange: (Boolean) -> Unit = {}
 ) {
     var wifiStreamExpanded by remember { mutableStateOf(false) }
     var wifiDownloadExpanded by remember { mutableStateOf(false) }
@@ -1316,6 +1323,12 @@ fun MusicQualityCard(
                 checked = crossfadeEnabled,
                 enabled = gaplessEnabled,
                 onCheckedChange = onCrossfadeEnabledChange
+            )
+            MusicTransitionToggleRow(
+                title = "Normalize volume",
+                description = "Even out loudness between songs so quiet tracks play louder and loud tracks play softer.",
+                checked = audioNormalizationEnabled,
+                onCheckedChange = onAudioNormalizationEnabledChange
             )
         }
     }
@@ -2390,13 +2403,14 @@ fun PlaybackFallbackSettingsCard() {
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ShortsFeedbackManagementDialog(
     userSettings: UserSettings,
     recommendationDao: RecommendationDao?,
     onDeleteFeedback: (String) -> Unit,
     onDeleteMultipleFeedback: (Set<String>) -> Unit,
+    onUnblockChannel: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     var selectedFilter by remember { mutableStateOf("ALL") }
@@ -2405,6 +2419,9 @@ fun ShortsFeedbackManagementDialog(
     var statusMessage by remember { mutableStateOf<String?>(null) }
 
     val roomFeedbackList by (recommendationDao?.observeAllFeedback()
+        ?.collectAsState(initial = emptyList())
+        ?: remember { mutableStateOf(emptyList()) })
+    val blockedChannels by (recommendationDao?.observeBlockedChannels()
         ?.collectAsState(initial = emptyList())
         ?: remember { mutableStateOf(emptyList()) })
 
@@ -2461,6 +2478,14 @@ fun ShortsFeedbackManagementDialog(
         }
     }
 
+    val filteredBlockedChannels = remember(blockedChannels, searchQuery) {
+        if (searchQuery.isBlank()) blockedChannels
+        else blockedChannels.filter { ch ->
+            ch.channelName.contains(searchQuery, ignoreCase = true) ||
+                ch.channelId.contains(searchQuery, ignoreCase = true)
+        }
+    }
+
     AlertDialog(
         onDismissRequest = onDismiss,
         confirmButton = {
@@ -2486,9 +2511,9 @@ fun ShortsFeedbackManagementDialog(
                     .fillMaxWidth()
                     .heightIn(max = 480.dp)
             ) {
-                Row(
+                FlowRow(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     FilterChip(
@@ -2506,11 +2531,16 @@ fun ShortsFeedbackManagementDialog(
                         onClick = { selectedFilter = "DISLIKE" },
                         label = { Text("Disliked (${feedbackItems.count { it.feedbackType == "DISLIKE" }})") }
                     )
+                    FilterChip(
+                        selected = selectedFilter == "BLOCKED",
+                        onClick = { selectedFilter = "BLOCKED" },
+                        label = { Text("Blocked (${blockedChannels.size})") }
+                    )
                 }
 
                 Spacer(modifier = Modifier.height(8.dp))
 
-                if (feedbackItems.isNotEmpty()) {
+                if (feedbackItems.isNotEmpty() || blockedChannels.isNotEmpty()) {
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
@@ -2530,7 +2560,7 @@ fun ShortsFeedbackManagementDialog(
                     Spacer(modifier = Modifier.height(8.dp))
                 }
 
-                if (filteredItems.isNotEmpty()) {
+                if (selectedFilter != "BLOCKED" && filteredItems.isNotEmpty()) {
                     Row(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
@@ -2584,7 +2614,69 @@ fun ShortsFeedbackManagementDialog(
 
                 Spacer(modifier = Modifier.height(4.dp))
 
-                if (filteredItems.isEmpty()) {
+                if (selectedFilter == "BLOCKED") {
+                    if (filteredBlockedChannels.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (searchQuery.isNotBlank()) "No matching blocked channels" else "No blocked channels",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    } else {
+                        LazyColumn(
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .weight(1f)
+                        ) {
+                            items(filteredBlockedChannels, key = { it.channelId }) { ch ->
+                                Surface(
+                                    color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                    shape = RoundedCornerShape(10.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(
+                                                text = ch.channelName.ifBlank { ch.channelId },
+                                                style = MaterialTheme.typography.bodyMedium,
+                                                fontWeight = FontWeight.Medium,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                            if (ch.channelName.isNotBlank() && ch.channelName != ch.channelId) {
+                                                Text(
+                                                    text = ch.channelId,
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        TextButton(
+                                            onClick = {
+                                                onUnblockChannel(ch.channelId)
+                                                statusMessage = "Unblocked \"${ch.channelName.ifBlank { ch.channelId }}\""
+                                            }
+                                        ) {
+                                            Text("Unblock")
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else if (filteredItems.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()

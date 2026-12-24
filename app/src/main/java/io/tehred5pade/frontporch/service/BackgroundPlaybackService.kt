@@ -110,6 +110,8 @@ class BackgroundPlaybackService : Service() {
 
     private var lastPosted: PostedSnapshot? = null
 
+    private var lastSessionActions: Long = -1L
+
     private fun snapshotOf(meta: PlaybackSessionHolder.NowPlayingMeta, artwork: Bitmap?) =
         PostedSnapshot(
             meta.videoId, meta.title, meta.channelName, meta.isPlaying,
@@ -229,16 +231,25 @@ class BackgroundPlaybackService : Service() {
                 }
 
                 override fun onSkipToPrevious() {
-                    if (PlaybackSessionHolder.nowPlaying.value?.hasPrevious == true) {
-                        PlaybackSessionHolder.onSkipPrevious?.invoke()
+                    Log.d("FP_PLAYBACK", "session onSkipToPrevious meta=${PlaybackSessionHolder.nowPlaying.value?.videoId} handler=${PlaybackSessionHolder.onSkipPrevious != null}")
+                    // Never gate on the hasPrevious snapshot: while the screen is
+                    // locked that snapshot can lag the real queue, which turned
+                    // Prev/Next into a 10s seek until recomposition on unlock.
+                    // The registered handler decides what a queue boundary means;
+                    // the seek fallback only applies when no handler is registered.
+                    val handler = PlaybackSessionHolder.onSkipPrevious
+                    if (handler != null) {
+                        handler.invoke()
                     } else {
                         PlaybackSessionHolder.seekRelative(-10_000L)
                     }
                 }
 
                 override fun onSkipToNext() {
-                    if (PlaybackSessionHolder.nowPlaying.value?.hasNext == true) {
-                        PlaybackSessionHolder.onSkipNext?.invoke()
+                    Log.d("FP_PLAYBACK", "session onSkipToNext meta=${PlaybackSessionHolder.nowPlaying.value?.videoId} hasNext=${PlaybackSessionHolder.nowPlaying.value?.hasNext} handler=${PlaybackSessionHolder.onSkipNext != null}")
+                    val handler = PlaybackSessionHolder.onSkipNext
+                    if (handler != null) {
+                        handler.invoke()
                     } else {
                         PlaybackSessionHolder.seekRelative(10_000L)
                     }
@@ -434,6 +445,10 @@ class BackgroundPlaybackService : Service() {
 
         if (meta.hasPrevious) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS
         if (meta.hasNext) actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_NEXT
+        if (actions != lastSessionActions) {
+            lastSessionActions = actions
+            Log.d("FP_PLAYBACK", "session actions=$actions prev=${meta.hasPrevious} next=${meta.hasNext} id=${meta.videoId}")
+        }
 
         val state = if (meta.isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED
         val stateBuilder = PlaybackStateCompat.Builder()
@@ -832,7 +847,7 @@ class BackgroundPlaybackService : Service() {
 
     /**
      * Like/dislike tints mirroring the in-app player exactly (PodcastPlayerOverlay):
-     * liked = hardcoded green, disliked = colorScheme.error, idle =
+     * liked = hardcoded heart red #FA243C, disliked = colorScheme.error, idle =
      * colorScheme.onSurfaceVariant. The app's colorSchemeFor() does not override
      * error, so it is the Material3 baseline (dark #FFB4AB / light #BA1A1A);
      * onSurfaceVariant comes from the active background palette in Theme.kt,
@@ -851,7 +866,7 @@ class BackgroundPlaybackService : Service() {
             else -> 0xFF434C63.toInt() // LIGHT; SYSTEM is resolved away above
         }
         val disliked = if (theme.isDark) 0xFFFFB4AB.toInt() else 0xFFBA1A1A.toInt()
-        return Triple(0xFF4CAF50.toInt(), disliked, unselected)
+        return Triple(0xFFFA243C.toInt(), disliked, unselected)
     }
 
     /**

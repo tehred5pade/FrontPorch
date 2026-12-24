@@ -90,6 +90,10 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.ConnectionPool
 import okhttp3.Dns
 import okhttp3.MediaType.Companion.toMediaType
@@ -299,6 +303,35 @@ private fun musicPlayerPayload(
     """.trimIndent()
 }
 
+suspend fun fetchAndroidStepAudioUrl(
+    okHttpClient: OkHttpClient,
+    videoId: String,
+    preferredAudioLanguage: String = "auto",
+    musicQuality: MusicQuality = MusicQuality.HIGH,
+    context: android.content.Context? = null
+): YtmAudioResult? = withContext(Dispatchers.IO) {
+    val hl = if (preferredAudioLanguage.isNotBlank() &&
+        !preferredAudioLanguage.equals("auto", ignoreCase = true)
+    ) preferredAudioLanguage.lowercase() else "en"
+    val resilient = io.tehred5pade.frontporch.extractor.ResilientStreamResolver(okHttpClient, context)
+    val androidVersion = resilient.androidClientVersion
+    val androidUa = "com.google.android.youtube/$androidVersion (Linux; U; Android 11) gzip"
+    queryMusicAudioClient(
+        okHttpClient = okHttpClient,
+        videoId = videoId,
+        userAgent = androidUa,
+        payload = musicPlayerPayload(
+            videoId = videoId,
+            hl = hl,
+            clientName = "ANDROID",
+            clientVersion = androidVersion,
+            clientFieldsJson = """"androidSdkVersion":30,"osName":"Android","osVersion":"11""""
+        ),
+        preferredAudioLanguage = preferredAudioLanguage,
+        musicQuality = musicQuality
+    )
+}
+
 suspend fun fetchFastYtmAudioUrl(
     okHttpClient: OkHttpClient,
     videoId: String,
@@ -428,19 +461,60 @@ suspend fun fetchFastYtmAudioUrl(
                 YtmAudioResult(source.audioUrl, mime, "Mozilla/5.0")
             }
             is io.tehred5pade.frontporch.player.ResolvedPlaybackSource.SingleStream -> {
-                val mime = if (source.isHls || source.url.contains("m3u8", ignoreCase = true)) {
-                    MimeTypes.APPLICATION_M3U8
-                } else if (source.url.contains("webm", ignoreCase = true)) {
-                    MimeTypes.AUDIO_WEBM
+                if (source.isHls) {
+                    val mime = if (source.url.contains("m3u8", ignoreCase = true)) {
+                        MimeTypes.APPLICATION_M3U8
+                    } else if (source.url.contains("webm", ignoreCase = true)) {
+                        MimeTypes.AUDIO_WEBM
+                    } else {
+                        MimeTypes.AUDIO_MP4
+                    }
+                    YtmAudioResult(source.url, mime, "Mozilla/5.0")
                 } else {
-                    MimeTypes.AUDIO_MP4
+                    // Muxed progressive video: this resolver is audio-only by
+                    // contract; never hand back a full video stream.
+                    null
                 }
-                YtmAudioResult(source.url, mime, "Mozilla/5.0")
             }
         }
     }
 
     null
+}
+
+private data class RacedAudioSource(val url: String, val mimeType: String, val userAgent: String)
+
+/**
+ * Resolves a playable music audio stream with a single sequential extraction
+ * chain (the previous race fired two full extractions per track, multiplying
+ * player-endpoint hits and making throttling/403s far more likely):
+ * 1) one plain ANDROID player request — fast, audio-only, UA known;
+ * 2) NewPipe extraction (plain URLs playable with any UA), time-bounded;
+ * 3) the full [fetchFastYtmAudioUrl] chain (session clients, resilient tiers).
+ * A blank [RacedAudioSource.userAgent] marks a plain NewPipe URL.
+ */
+private suspend fun resolveMusicAudioSourceRaced(
+    scope: CoroutineScope,
+    okHttpClient: OkHttpClient,
+    videoId: String,
+    preferredAudioLanguage: String,
+    musicQuality: MusicQuality,
+    context: android.content.Context?
+): RacedAudioSource? {
+    fetchAndroidStepAudioUrl(okHttpClient, videoId, preferredAudioLanguage, musicQuality, context)
+        ?.let { return RacedAudioSource(it.url, it.mimeType, it.userAgent) }
+    withTimeoutOrNull(15_000L) {
+        resolveYtmAudioStream(videoId, preferredAudioLanguage, musicQuality)
+    }?.let { stream ->
+        val mime = if (stream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
+            MimeTypes.AUDIO_MP4
+        } else {
+            MimeTypes.AUDIO_WEBM
+        }
+        return RacedAudioSource(stream.content, mime, "")
+    }
+    return fetchFastYtmAudioUrl(okHttpClient, videoId, preferredAudioLanguage, musicQuality, context)
+        ?.let { RacedAudioSource(it.url, it.mimeType, it.userAgent) }
 }
 
 /**
@@ -672,7 +746,10 @@ fun buildMusicastExoPlayer(
     // Standby (next-track) players pass false so starting them for a crossfade
     // does not steal audio focus from — and pause — the outgoing player. Focus
     // handling is enabled on the standby at adoption time instead.
-    handleAudioFocus: Boolean = true
+    handleAudioFocus: Boolean = true,
+    // Music players pass true: music tracks must only ever load/decode audio,
+    // never a muxed video stream (slow loads, stalls, needless data).
+    audioOnly: Boolean = false
 ): ExoPlayer {
     // The override (car service's resolving factory) is used as-is; the phone
     // players go through the shared disk cache so preloads can be reused.
@@ -684,7 +761,14 @@ fun buildMusicastExoPlayer(
         httpDataSourceFactory
     )
 
-    return ExoPlayer.Builder(context)
+    val trackSelector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(context).apply {
+        if (audioOnly) {
+            setParameters(buildUponParameters().setRendererDisabled(C.TRACK_TYPE_VIDEO, true))
+        }
+    }
+
+    val builder = ExoPlayer.Builder(context)
+        .setTrackSelector(trackSelector)
         .setMediaSourceFactory(androidx.media3.exoplayer.source.DefaultMediaSourceFactory(defaultDataSourceFactory))
         .setLoadControl(loadControl)
         .setAudioAttributes(
@@ -696,7 +780,24 @@ fun buildMusicastExoPlayer(
         )
         .setHandleAudioBecomingNoisy(true)
         .setWakeMode(C.WAKE_MODE_NETWORK)
-        .build()
+    if (audioOnly) {
+        builder.setRenderersFactory(
+            object : androidx.media3.exoplayer.DefaultRenderersFactory(context) {
+                override fun buildAudioSink(
+                    context: android.content.Context,
+                    enableFloatOutput: Boolean,
+                    enableAudioOutputPlaybackParams: Boolean
+                ): androidx.media3.exoplayer.audio.AudioSink {
+                    return androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
+                        .setEnableFloatOutput(enableFloatOutput)
+                        .setEnableAudioOutputPlaybackParameters(enableAudioOutputPlaybackParams)
+                        .setAudioProcessors(arrayOf(AudioNormalizationProcessor()))
+                        .build()
+                }
+            }
+        )
+    }
+    return builder.build()
 }
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
@@ -708,6 +809,7 @@ fun PodcastPlayerOverlay(
     artworkUrl: String?,
     description: String?,
     mediaUrl: String?,
+    mediaUserAgent: String? = null,
     localVideoPath: String?,
     expandTick: Int,
     bottomBarHeightPx: Int,
@@ -851,6 +953,14 @@ fun PodcastPlayerOverlay(
     var forceFreshResolution by remember { mutableStateOf(false) }
     var retriedThisTrack by remember { mutableStateOf(false) }
     var resolveNonce by remember { mutableIntStateOf(0) }
+    // Resume position for a watchdog-triggered reload (consumed by the load effect).
+    var retryResumeMs by remember { mutableLongStateOf(0L) }
+    // Stall-watchdog tracking for the progress loop (see LaunchedEffect(exoPlayer)).
+    var stallTrackId by remember { mutableStateOf<String?>(null) }
+    var stallSinceElapsedMs by remember { mutableLongStateOf(0L) }
+    var stallPositionMs by remember { mutableLongStateOf(-1L) }
+    var stallRetries by remember { mutableIntStateOf(0) }
+    var stallSkipSent by remember { mutableStateOf(false) }
     // Bumped to rebuild the player from scratch after a load failure. Reusing an
     // ExoPlayer that was released by another owner (or that threw during load)
     // silently no-ops every later setMediaItem/prepare/play, wedging all music
@@ -872,6 +982,7 @@ fun PodcastPlayerOverlay(
         object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
+                    android.util.Log.d("FP_PLAYBACK", "player ENDED item=${player.currentMediaItem?.mediaId} trackRef=${trackIdentityRef.value}")
                     player.pause()
                     player.playWhenReady = false
                     onPlaybackEndedRef.value.invoke()
@@ -889,6 +1000,9 @@ fun PodcastPlayerOverlay(
 
             override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
                 android.util.Log.e("PodcastPlayerOverlay", "Player error: ${error.errorCodeName} (${error.errorCode})", error)
+                if (error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                    io.tehred5pade.frontporch.invalidatePlayerSession()
+                }
                 PlaybackSessionHolder.updatePlayState(false)
 
                 val (currentId, musicTrack) = trackIdentityRef.value
@@ -906,13 +1020,19 @@ fun PodcastPlayerOverlay(
             }
         }
 
+    fun addMainPlayerListener(player: ExoPlayer) {
+        if (PlaybackSessionHolder.tryMarkPlayerWithMainListener(player)) {
+            player.addListener(createMainPlayerListener(player))
+        }
+    }
+
     var activeExoPlayerState by remember(context, playerGeneration) {
         mutableStateOf<ExoPlayer?>(null)
     }
 
     if (activeExoPlayerState == null) {
-        val initialPlayer = buildMusicastExoPlayer(context, okHttpClient ?: sharedMusicHttpClient)
-        initialPlayer.addListener(createMainPlayerListener(initialPlayer))
+        val initialPlayer = buildMusicastExoPlayer(context, okHttpClient ?: sharedMusicHttpClient, audioOnly = true)
+        addMainPlayerListener(initialPlayer)
         activeExoPlayerState = initialPlayer
     }
 
@@ -923,6 +1043,27 @@ fun PodcastPlayerOverlay(
         retriedThisTrack = false
         recreatedThisTrack = false
         consecutiveErrors = 0
+        crossfadeOutId = null
+
+        // Background advance (lock screen / screen off) already swapped the
+        // holder's player to this track and kept playing on it — possibly a
+        // standby player this overlay never owned. Adopt that player instead
+        // of letting the load effect below re-resolve and restart the track
+        // from the beginning when the UI comes back (the old player may even
+        // have been released by the background swap).
+        val holderPlayer = PlaybackSessionHolder.activeExoPlayer
+        val holderMatches = holderPlayer != null && holderPlayer !== activeExoPlayerState &&
+            runCatching {
+                holderPlayer.playbackState != Player.STATE_IDLE &&
+                    holderPlayer.currentMediaItem?.mediaId == videoId
+            }.getOrDefault(false)
+        if (holderPlayer != null && holderMatches) {
+            activeExoPlayerState = holderPlayer
+            // Standby players built outside this overlay have no main listener:
+            // without one, STATE_ENDED auto-advance is lost after adoption.
+            addMainPlayerListener(holderPlayer)
+            return@LaunchedEffect
+        }
         // Progress state is shared across tracks; clear the previous song's values.
         positionMs = 0L
         durationMs = 0L
@@ -947,6 +1088,8 @@ fun PodcastPlayerOverlay(
                 channelName = channelName,
                 kind = if (isMusicTrack) PlaybackSessionHolder.PlaybackKind.MUSIC else PlaybackSessionHolder.PlaybackKind.PODCAST,
                 isLiked = isLiked,
+                hasPrevious = hasPreviousTrack,
+                hasNext = hasNextTrack,
             )
             if (!standby.isPlaying) {
                 standby.play()
@@ -1013,11 +1156,26 @@ fun PodcastPlayerOverlay(
             exoPlayer.mediaItemCount > 0 &&
             exoPlayer.playbackState != Player.STATE_IDLE
         ) {
+            android.util.Log.d("FP_PLAYBACK", "loadGuard skip reload videoId=$videoId")
             return@LaunchedEffect
         }
 
+        // The adopt-standby effect can release this player while this effect
+        // instance is still in flight (a key change only relaunches us at the
+        // next recomposition); touching a released player loses the media
+        // item silently ("dead thread" handler) and wedges the track at 0.
+        fun isLoadStale(): Boolean =
+            activeExoPlayerState !== exoPlayer || trackIdentityRef.value.first != videoId
+        if (isLoadStale()) {
+            android.util.Log.d("FP_PLAYBACK", "loadEffect stale abort videoId=$videoId")
+            return@LaunchedEffect
+        }
+        val resumeOverride = retryResumeMs
+        if (resumeOverride > 0L) retryResumeMs = 0L
+
         val saved = watchProgressRepository.positionFor(videoId)
         val resumeMs = when {
+            resumeOverride > 3_000L -> resumeOverride
             startAtMs > 0L -> startAtMs
             saved != null && saved > 3_000L -> saved
             else -> 0L
@@ -1076,11 +1234,22 @@ fun PodcastPlayerOverlay(
             }
         }
 
+        if (isLoadStale()) return@LaunchedEffect
+
         // Skip the cached URL when re-resolving after a player error.
         if (!mediaItemSet && !forceFreshResolution && !effectiveMediaUrl.isNullOrBlank()) {
-            exoPlayer.setMediaItem(
-                MediaItem.Builder().setMediaId(videoId).setUri(effectiveMediaUrl).setMediaMetadata(mediaMetadata).build()
-            )
+            val item = MediaItem.Builder().setMediaId(videoId).setUri(effectiveMediaUrl).setMediaMetadata(mediaMetadata).build()
+            if (!mediaUserAgent.isNullOrBlank()) {
+                // Cached fast-minted URLs only play reliably with their minting
+                // client's UA/session headers (the smart factory adds both);
+                // playing them plain through the default factory stalls.
+                val factory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                    createSmartHttpDataSourceFactory(metadataClient, mediaUserAgent)
+                )
+                exoPlayer.setMediaSource(factory.createMediaSource(item))
+            } else {
+                exoPlayer.setMediaItem(item)
+            }
             mediaItemSet = true
         }
 
@@ -1105,43 +1274,50 @@ fun PodcastPlayerOverlay(
             }
         }
 
+        if (isLoadStale()) return@LaunchedEffect
+
         // Priority 3: YouTube fallbacks (no local file/mediaUrl, or a forced fresh resolution)
         if (!mediaItemSet && !videoId.isBlank()) {
             val audioLang = if (isMusicTrack) "auto" else preferredAudioLanguage
-            // NewPipe first: its URLs stream across many range windows, while
-            // the fast path's ANDROID_VR URLs 403 after the first window.
-            val audioStream = resolveYtmAudioStream(videoId, audioLang, musicQuality)
-            if (audioStream != null) {
-                val mimeType = if (audioStream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
-                    MimeTypes.AUDIO_MP4
-                } else {
-                    MimeTypes.AUDIO_WEBM
-                }
+            // Race NewPipe extraction against the direct player-request chain
+            // (see resolveMusicAudioSourceRaced): sequential resolution made
+            // every unprefetched launch wait seconds before first audio.
+            val raced = if (forceFreshResolution) {
+                // Retry after an error (typically a 403 on a fast-minted URL):
+                // go NewPipe-first instead of re-racing, which would likely
+                // hand back the same failing fast URL again.
+                resolveYtmAudioStream(videoId, audioLang, musicQuality)?.let { stream ->
+                    val mime = if (stream.format == org.schabi.newpipe.extractor.MediaFormat.M4A) {
+                        MimeTypes.AUDIO_MP4
+                    } else {
+                        MimeTypes.AUDIO_WEBM
+                    }
+                    RacedAudioSource(stream.content, mime, "")
+                } ?: resolveMusicAudioSourceRaced(
+                    scope, metadataClient, videoId, audioLang, musicQuality, context
+                )
+            } else {
+                resolveMusicAudioSourceRaced(
+                    scope, metadataClient, videoId, audioLang, musicQuality, context
+                )
+            }
+            if (isLoadStale()) return@LaunchedEffect
+            if (raced != null) {
                 val mediaItem = MediaItem.Builder()
                     .setMediaId(videoId)
-                    .setUri(audioStream.content)
-                    .setMimeType(mimeType)
+                    .setUri(raced.url)
+                    .setMimeType(raced.mimeType)
                     .setMediaMetadata(mediaMetadata)
                     .build()
-                exoPlayer.setMediaItem(mediaItem)
-                mediaItemSet = true
-            } else {
-                val fastTrack = fetchFastYtmAudioUrl(metadataClient, videoId, audioLang, musicQuality, context)
-                if (fastTrack != null) {
-                    val (url, mime, userAgent) = fastTrack
-                    val actualMime = if (url.contains("m3u8", ignoreCase = true) || mime == MimeTypes.APPLICATION_M3U8) MimeTypes.APPLICATION_M3U8 else mime
+                if (raced.userAgent.isBlank()) {
+                    exoPlayer.setMediaItem(mediaItem)
+                } else {
                     val mediaSourceFactory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                        createSmartHttpDataSourceFactory(metadataClient, userAgent)
+                        createSmartHttpDataSourceFactory(metadataClient, raced.userAgent)
                     )
-                    val mediaItem = MediaItem.Builder()
-                        .setMediaId(videoId)
-                        .setUri(url)
-                        .setMimeType(actualMime)
-                        .setMediaMetadata(mediaMetadata)
-                        .build()
                     exoPlayer.setMediaSource(mediaSourceFactory.createMediaSource(mediaItem))
-                    mediaItemSet = true
                 }
+                mediaItemSet = true
             }
         }
 
@@ -1157,11 +1333,13 @@ fun PodcastPlayerOverlay(
             }.getOrNull()
 
             if (autoResolved is ResolveResult.Success) {
+                // Music tracks load audio only: a muxed single stream downloads
+                // and decodes full video (slow, stall-prone) — never apply it.
                 val audioUrl = when (val s = autoResolved.source) {
-                    is ResolvedPlaybackSource.SingleStream -> s.url
+                    is ResolvedPlaybackSource.SingleStream -> if (isMusicTrack && !s.isHls) null else s.url
                     is ResolvedPlaybackSource.AdaptivePair -> s.audioUrl
                 }
-                if (audioUrl.isNotBlank()) {
+                if (!audioUrl.isNullOrBlank()) {
                     val mediaItem = MediaItem.Builder()
                         .setMediaId(videoId)
                         .setUri(audioUrl)
@@ -1217,6 +1395,10 @@ fun PodcastPlayerOverlay(
             positionMs = resumeMs
             snapshot.posMs = resumeMs
         }
+        // A reused player can still carry the previous track's crossfade-out
+        // gain; every newly loaded track starts at full gain explicitly.
+        android.util.Log.d("FP_PLAYBACK", "loadEffect attach videoId=$videoId mediaUrl=${mediaUrl != null} hasNext=$hasNextTrack hasPrev=$hasPreviousTrack")
+        exoPlayer.volume = 1f
         exoPlayer.prepare()
         exoPlayer.play()
         PlaybackSessionHolder.attachOfflinePlayer(
@@ -1231,6 +1413,8 @@ fun PodcastPlayerOverlay(
                 PlaybackSessionHolder.PlaybackKind.PODCAST
             },
             isLiked = isLiked,
+            hasPrevious = hasPreviousTrack,
+            hasNext = hasNextTrack,
         )
       } catch (e: CancellationException) {
         throw e
@@ -1269,6 +1453,12 @@ fun PodcastPlayerOverlay(
         if (exoPlayer.bufferedPosition < duration - 1_000L) return
         val nextId = nextTrackIdRef.value?.takeIf { it.isNotBlank() && it != currentId } ?: return
         if (preloadForId == nextId) return
+        // MainActivity's warm standby already resolves and buffers this exact
+        // track; a second preload player downloading the same spans into the
+        // shared cache only contends with it (slow/stall-prone loads). The
+        // foreground advance then uses the cached mediaUrl via the load
+        // effect, and background advance adopts the standby directly.
+        if (PlaybackSessionHolder.standbyVideoId == nextId) return
         // Claim this next track before the async resolve so progress ticks
         // don't launch duplicate preloads while resolution is in flight.
         preloadForId = nextId
@@ -1290,9 +1480,10 @@ fun PodcastPlayerOverlay(
                     context,
                     okHttpClient ?: sharedMusicHttpClient,
                     loadControl = preloadLoadControl,
-                    handleAudioFocus = true
+                    handleAudioFocus = true,
+                    audioOnly = true
                 )
-                player.addListener(createMainPlayerListener(player))
+                addMainPlayerListener(player)
                 player.setMediaItem(
                     MediaItem.Builder().setMediaId(nextId).setUri(Uri.parse(url)).build()
                 )
@@ -1354,6 +1545,43 @@ fun PodcastPlayerOverlay(
                     bufferedMs = exoPlayer.bufferedPosition.coerceAtLeast(0L)
                 )
 
+                // Stall watchdog: playWhenReady but no progress (buffering
+                // forever on a dead URL, or a lost media item after a player
+                // switch race) otherwise sits at position 0 indefinitely with
+                // the session still reporting PLAYING. Reload fresh resuming
+                // at the stall position, then skip the track if still stuck.
+                val identityNow = trackIdentityRef.value.first
+                if (stallTrackId != identityNow) {
+                    stallTrackId = identityNow
+                    stallSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                    stallPositionMs = current
+                    stallRetries = 0
+                    stallSkipSent = false
+                }
+                val stalled = exoPlayer.playWhenReady && !exoPlayer.isPlaying &&
+                    exoPlayer.playbackState != Player.STATE_ENDED &&
+                    current == stallPositionMs
+                if (!stalled) {
+                    stallSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                    stallPositionMs = current
+                } else if (android.os.SystemClock.elapsedRealtime() - stallSinceElapsedMs > 8_000L) {
+                    // A track that never started playing (pos 0) gets one fresh
+                    // retry before skipping; a mid-track stall is worth two.
+                    if (stallRetries < if (current == 0L) 1 else 2) {
+                        stallRetries++
+                        stallSinceElapsedMs = android.os.SystemClock.elapsedRealtime()
+                        stallPositionMs = current
+                        retryResumeMs = current
+                        forceFreshResolution = true
+                        resolveNonce++
+                        android.util.Log.d("FP_PLAYBACK", "watchdog stall retry#$stallRetries id=$identityNow pos=$current state=${exoPlayer.playbackState}")
+                    } else if (!stallSkipSent) {
+                        stallSkipSent = true
+                        android.util.Log.d("FP_PLAYBACK", "watchdog stall skip id=$identityNow")
+                        onPlaybackEndedRef.value.invoke()
+                    }
+                }
+
                 maybePreloadNextTrack()
                 checkPreloadComplete()
 
@@ -1380,8 +1608,19 @@ fun PodcastPlayerOverlay(
                         if (progress >= 1.0f || exoPlayer.playbackState == Player.STATE_ENDED) {
                             onPlaybackEndedRef.value.invoke()
                         }
-                    } else if (crossfadeOutId == null && !isScrubbing) {
+                    } else if (crossfadeOutId != null && !isScrubbing &&
+                        (duration <= 0L || current < duration - fadeMs)
+                    ) {
+                        // The user seeked back out of the fade window: cancel the
+                        // fade-out gain instead of leaving the player ducked.
+                        // There is deliberately no unconditional volume reset in
+                        // this loop anymore: resetting to 1f every 100ms stomped
+                        // the audio-focus duck and gesture volume, which read as
+                        // a volume jump when playback resumed on unlock. Track
+                        // loads set full gain explicitly (see load effect).
+                        crossfadeOutId = null
                         exoPlayer.volume = 1f
+                        if (standby?.isPlaying == true) standby.pause()
                     }
                 }
             }
@@ -1633,7 +1872,12 @@ fun PodcastPlayerOverlay(
                 ),
             contentAlignment = Alignment.Center
         ) {
-            if (fraction < 0.99f) {
+            // Unmount the sheet content once it has faded to 15% (or always
+            // keep it while the user is actively dragging it): between 85% and
+            // 99% collapse the invisible sheet's controls still intercepted
+            // touches over the centre of the screen, breaking feed scroll /
+            // pull-to-refresh around the mini player.
+            if (fraction < 0.85f || sheetBeingDragged) {
                 Box(
                     modifier = Modifier
                         .widthIn(max = 440.dp)

@@ -572,7 +572,7 @@ class ShortsRecommendationEngine(
         val fetchedUnseen = fetched.asSequence()
             .flatMap { it.items }
             .count { it.id !in seenIds }
-        val anchorItems = if (fetchedUnseen >= ANCHOR_SKIP_UNSEEN) {
+        val anchorItems = if (fetchedUnseen >= ANCHOR_SKIP_UNSEEN && promotedAnchors.isEmpty()) {
             logFeed("shorts anchor discovery skipped: $fetchedUnseen channel candidates already gathered")
             emptyList()
         } else {

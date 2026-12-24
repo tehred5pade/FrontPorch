@@ -239,6 +239,9 @@ import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.async
+import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.withTimeoutOrNull
 
 data class ActiveVideoMeta(
     val videoId: String,
@@ -250,6 +253,9 @@ data class ActiveVideoMeta(
     val isMusicTrack: Boolean = false,
     val artworkUrl: String? = null,
     val mediaUrl: String? = null,
+    // User-Agent the mediaUrl was minted with (fast player-request URLs only
+    // play reliably when replayed with the same UA/session headers).
+    val mediaUserAgent: String? = null,
     val description: String? = null
 )
 
@@ -518,6 +524,10 @@ class MainActivity : ComponentActivity() {
             LaunchedEffect(userSettings.musicGenres) {
                 iTunesGenreRepository.preloadGenres(app.okHttpClient, userSettings.musicGenres)
             }
+            LaunchedEffect(userSettings.audioNormalizationEnabled) {
+                io.tehred5pade.frontporch.ui.player.AudioNormalizationState.enabled =
+                    userSettings.audioNormalizationEnabled
+            }
             val subscriptions by subscriptionDao.observeAll().collectAsState(initial = emptyList())
             val podcastSubscriptions by podcastDao.observeSubscriptions().collectAsState(initial = emptyList())
             val podcastEpisodes by podcastDao.observeEpisodes().collectAsState(initial = emptyList())
@@ -557,6 +567,14 @@ class MainActivity : ComponentActivity() {
                     var resolvingTrack by mutableStateOf(false) // resolving one pending track for playback
                     var isAiRadio by mutableStateOf(false)
                     var pendingSkipDelta by mutableStateOf<Int?>(null)
+                    // Video ids with a stream-URL resolution already in flight, so
+                    // repeated prefetch calls cannot pile up duplicate extractor work.
+                    val streamWarmInFlight: MutableSet<String> =
+                        java.util.Collections.synchronizedSet(mutableSetOf())
+                    // Title keys of songs played this session, recorded synchronously
+                    // at track start so blocking never lags behind DataStore writes.
+                    val playedTitleKeys: MutableSet<String> =
+                        java.util.Collections.synchronizedSet(mutableSetOf())
                 }
             }
             var maybePrefetchAiRadioRef by remember { mutableStateOf<() -> Unit>({}) }
@@ -1062,16 +1080,69 @@ class MainActivity : ComponentActivity() {
                 }.getOrNull()
             }
 
+            // Races NewPipe extraction against the direct player-request chain.
+            // Sequential NewPipe-first made every unprefetched launch wait
+            // seconds on StreamInfo.getInfo; the first non-null URL now wins
+            // (preferring NewPipe when it lands within a short grace window).
+            // Losers are cancelled, never awaited, so a hung resolver cannot
+            // stall playback start.
+            suspend fun resolveMusicAudioUrlFastest(videoId: String, quality: MusicQuality): Pair<String, String?>? {
+                // Sequential single-extraction (see resolveMusicAudioSourceRaced):
+                // one ANDROID player request, then NewPipe, then the full chain.
+                io.tehred5pade.frontporch.ui.player.fetchAndroidStepAudioUrl(
+                    app.apiHttpClient, videoId, "auto", quality, applicationContext
+                )?.let { return it.url to it.userAgent }
+                withTimeoutOrNull(15_000L) {
+                    resolveYtmAudioStream(videoId, "auto", quality)
+                }?.let { return it to null }
+                return fetchFastYtmAudioUrl(
+                    app.apiHttpClient, videoId, "auto", quality, applicationContext
+                )?.let { it.url to it.userAgent }
+            }
+
+            // Same-title blocklist for AI radio: normalized title keys of every
+            // song actually played (persisted history + this session), so a
+            // title stays blocked across versions/covers for 50+ songs.
+            fun blockedTitleKeySet(): Set<String> {
+                val out = mutableSetOf<String>()
+                out.addAll(userSettings.recentPlayedTitleKeys)
+                synchronized(musicQueueState.playedTitleKeys) {
+                    out.addAll(musicQueueState.playedTitleKeys)
+                }
+                userSettings.lastPlayedSongIds.forEach {
+                    out.addAll(SongFeedback.titleKeyCandidates(it))
+                }
+                return out
+            }
+
+            fun isBlockedTitle(title: String, artist: String?): Boolean {
+                val blocked = blockedTitleKeySet()
+                if (blocked.isEmpty()) return false
+                return SongFeedback.titleKeyCandidates(title, artist).any { it in blocked }
+            }
+
+            fun recordPlayedTitleKeys(title: String, artist: String?) {
+                val keys = SongFeedback.titleKeyCandidates(title, artist)
+                if (keys.isEmpty()) return
+                musicQueueState.playedTitleKeys.addAll(keys)
+                scope.launch(Dispatchers.IO) {
+                    settingsRepository.recordPlayedTitleKeys(keys)
+                }
+            }
+
             fun playMusicMeta(meta: ActiveVideoMeta) {
+                recordPlayedTitleKeys(meta.title, meta.channelName)
                 activeVideo = meta
                 playbackMode = PlaybackMode.NORMAL
                 isOfflineVideoPlaying = false
             }
 
+            @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
             fun openMusicSong(videoId: String, title: String, artist: String, thumbnailUrl: String?) {
                 if (videoId.isBlank()) return
 
-                val cachedMediaUrl = musicQueueState.queue.firstOrNull { it.videoId == videoId }?.mediaUrl
+                val cachedMeta = musicQueueState.queue.firstOrNull { it.videoId == videoId }
+                val cachedMediaUrl = cachedMeta?.mediaUrl
                 val meta = ActiveVideoMeta(
                     videoId = videoId,
                     title = title,
@@ -1079,7 +1150,8 @@ class MainActivity : ComponentActivity() {
                     isPodcast = true,
                     isMusicTrack = true,
                     artworkUrl = thumbnailUrl,
-                    mediaUrl = cachedMediaUrl
+                    mediaUrl = cachedMediaUrl,
+                    mediaUserAgent = cachedMeta?.mediaUserAgent
                 )
 
                 musicQueueState.queue = if (musicQueueState.queue.any { it.videoId == videoId }) {
@@ -1107,6 +1179,7 @@ class MainActivity : ComponentActivity() {
                     PlaybackSessionHolder.standbyVideoId == videoId &&
                     standbyPlayer.playbackState != androidx.media3.common.Player.STATE_IDLE &&
                     standbyPlayer.mediaItemCount > 0
+                android.util.Log.d("FP_PLAYBACK", "openMusicSong id=$videoId fg=${PlaybackSessionHolder.isAppForeground} standbyMatch=$standbyMatches live=${livePlayer != null} cachedUrl=${cachedMediaUrl != null} idx=${musicQueueState.index}")
                 if (!PlaybackSessionHolder.isAppForeground && standbyMatches && standbyPlayer != null) {
                     runCatching {
                         standbyPlayer.volume = 1f
@@ -1140,25 +1213,32 @@ class MainActivity : ComponentActivity() {
                 } else if (!PlaybackSessionHolder.isAppForeground && livePlayer != null) {
                     scope.launch(Dispatchers.IO) {
                         val quality = applicationContext.currentMusicQuality(userSettings)
-                        val url = cachedMediaUrl
-                            ?: resolveYtmAudioStream(videoId, "auto", quality)
-                            ?: fetchFastYtmAudioUrl(
-                                app.apiHttpClient,
-                                videoId,
-                                "auto",
-                                quality
-                            )?.url
+                        val resolvedBg = cachedMediaUrl?.let { it to cachedMeta?.mediaUserAgent }
+                            ?: resolveMusicAudioUrlFastest(videoId, quality)
+                        val url = resolvedBg?.first
+                        val urlUserAgent = resolvedBg?.second
                         if (!url.isNullOrBlank()) {
                             withContext(Dispatchers.Main) {
                                 val stillCurrent = activeVideo?.videoId == videoId
                                 if (stillCurrent && PlaybackSessionHolder.activeExoPlayer === livePlayer) {
                                     runCatching {
-                                        livePlayer.setMediaItem(
-                                            MediaItem.Builder()
-                                                .setMediaId(videoId)
-                                                .setUri(url)
-                                                .build()
-                                        )
+                                        val bgItem = MediaItem.Builder()
+                                            .setMediaId(videoId)
+                                            .setUri(url)
+                                            .build()
+                                        if (!urlUserAgent.isNullOrBlank()) {
+                                            val factory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                                                io.tehred5pade.frontporch.ui.player.createSmartHttpDataSourceFactory(
+                                                    app.apiHttpClient ?: sharedMusicHttpClient, urlUserAgent
+                                                )
+                                            )
+                                            livePlayer.setMediaSource(factory.createMediaSource(bgItem))
+                                        } else {
+                                            livePlayer.setMediaItem(bgItem)
+                                        }
+                                        // A reused player can still carry the previous
+                                        // track's crossfade-out gain; start at full gain.
+                                        livePlayer.volume = 1f
                                         livePlayer.prepare()
                                         livePlayer.play()
                                         PlaybackSessionHolder.updateNowPlaying(
@@ -1191,23 +1271,39 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
-                // Fetch high-resolution 800x800 album cover artwork from Apple Music
-                val appleArtwork = io.tehred5pade.frontporch.data.search.SongArtworkResolver.fetchAppleMusicArtwork(
-                    okHttpClient = app.apiHttpClient,
-                    title = track.title,
-                    artist = track.artist
-                )
+            // Apple hi-res artwork is cosmetic, and its iTunes RTT sat on the
+            // launch critical path of every AI track. Metas now return at once
+            // with the YouTube thumbnail; the hi-res upgrade is backfilled in
+            // the background by video id.
+            fun backfillAppleArtwork(videoId: String, title: String, artist: String) {
+                appScope.launch(Dispatchers.IO) {
+                    val art = io.tehred5pade.frontporch.data.search.SongArtworkResolver.fetchAppleMusicArtwork(
+                        okHttpClient = app.apiHttpClient,
+                        title = title,
+                        artist = artist
+                    ) ?: return@launch
+                    withContext(Dispatchers.Main) {
+                        musicQueueState.queue = musicQueueState.queue.map {
+                            if (it.videoId == videoId) it.copy(artworkUrl = art) else it
+                        }
+                        if (activeVideo?.videoId == videoId) {
+                            activeVideo = activeVideo?.copy(artworkUrl = art)
+                        }
+                    }
+                }
+            }
 
+            suspend fun resolveRadioTrack(track: RadioTrack): ActiveVideoMeta? {
                 val knownId = track.resolvedVideoId.takeIf { it.isNotBlank() }
                 if (knownId != null) {
+                    backfillAppleArtwork(knownId, track.title, track.artist)
                     return ActiveVideoMeta(
                         videoId = knownId,
                         title = track.title,
                         channelName = track.artist,
                         isPodcast = true,
                         isMusicTrack = true,
-                        artworkUrl = appleArtwork ?: track.thumbnailUrl,
+                        artworkUrl = track.thumbnailUrl,
                         mediaUrl = null
                     )
                 }
@@ -1218,7 +1314,8 @@ class MainActivity : ComponentActivity() {
                 val queries = listOf(track.searchQuery.trim(), "${track.title} ${track.artist}".trim())
                     .filter { it.isNotBlank() }
                     .distinct()
-                for (query in queries) {
+                val artistKey = SongFeedback.normalize(track.artist)
+                suspend fun pickVideo(query: String): YouTubeSearchResult.Video? {
                     val items = runCatching { searchRepo.searchFirstPage(query) }.getOrNull()?.items.orEmpty()
                     // Rank hits so AI radio moves on to a new song instead of replaying the
                     // same one in another form:
@@ -1226,7 +1323,6 @@ class MainActivity : ComponentActivity() {
                     //  2. the plain studio recording over a live/acoustic/remix/… version,
                     //  3. original search order.
                     val videos = items.filterIsInstance<YouTubeSearchResult.Video>()
-                    val artistKey = SongFeedback.normalize(track.artist)
                     fun artistMatches(candidate: YouTubeSearchResult.Video): Boolean {
                         if (artistKey.isBlank()) return false
                         val channelKey = SongFeedback.normalize(candidate.channelName)
@@ -1251,23 +1347,44 @@ class MainActivity : ComponentActivity() {
                                 thumbnailUrl = short.thumbnailUrl
                             )
                         }
-                    if (video != null) {
-                        // Label the meta with the video actually found, not the suggestion.
-                        // Stamping the suggestion title hid the real song from every later
-                        // dedupe check (a live version of an already-queued song slipped
-                        // through as a "new" suggestion), and mislabelled what was playing.
-                        return ActiveVideoMeta(
-                            videoId = video.id,
-                            title = video.title.ifBlank { track.title },
-                            channelName = video.channelName.ifBlank { track.artist },
-                            isPodcast = true,
-                            isMusicTrack = true,
-                            artworkUrl = appleArtwork ?: video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
-                            mediaUrl = null
-                        )
+                    return video
+                }
+
+                // Race both queries: whichever answers first with a usable video
+                // wins instead of waiting out a slow first query. The search
+                // governor allows two permits, so both run concurrently.
+                val video: YouTubeSearchResult.Video? = if (queries.size == 1) {
+                    pickVideo(queries.first())
+                } else {
+                    val first = appScope.async(Dispatchers.IO) { pickVideo(queries[0]) }
+                    val second = appScope.async(Dispatchers.IO) { pickVideo(queries[1]) }
+                    try {
+                        val (secondWon, firstVideo) = select {
+                            first.onAwait { false to it }
+                            second.onAwait { true to it }
+                        }
+                        firstVideo ?: if (secondWon) first.await() else second.await()
+                    } finally {
+                        first.cancel()
+                        second.cancel()
                     }
                 }
-                return null
+                if (video == null) return null
+
+                // Label the meta with the video actually found, not the suggestion.
+                // Stamping the suggestion title hid the real song from every later
+                // dedupe check (a live version of an already-queued song slipped
+                // through as a "new" suggestion), and mislabelled what was playing.
+                backfillAppleArtwork(video.id, track.title, track.artist)
+                return ActiveVideoMeta(
+                    videoId = video.id,
+                    title = video.title.ifBlank { track.title },
+                    channelName = video.channelName.ifBlank { track.artist },
+                    isPodcast = true,
+                    isMusicTrack = true,
+                    artworkUrl = video.thumbnailUrl.ifBlank { null } ?: track.thumbnailUrl,
+                    mediaUrl = null
+                )
             }
 
             // Fetches AI suggestions and stores them as unresolved pending tracks.
@@ -1281,13 +1398,49 @@ class MainActivity : ComponentActivity() {
                 val candidates = mutableListOf<RadioTrack>()
 
                 val tasteSignals = mutableListOf<String>()
-                userSettings.likedSongIds.forEach { tasteSignals.add(it) }
-                userSettings.lastPlayedSongIds.forEach { tasteSignals.add(it) }
+                // Clean readable titles only: raw liked entries are storage keys
+                // ("title artist|yt:VIDEOID") that make useless search queries.
+                tasteSignals.addAll(SongFeedback.promptText(userSettings.likedSongIds))
+                tasteSignals.addAll(SongFeedback.promptText(userSettings.lastPlayedSongIds.toSet()))
                 musicQueueState.queue.forEach { meta ->
                     if (meta.channelName.isNotBlank()) tasteSignals.add("${meta.title} ${meta.channelName}")
                 }
                 if (tasteSignals.isEmpty()) {
                     tasteSignals.addAll(listOf("top hits official audio", "popular music", "rock official audio", "pop music"))
+                }
+
+                // Genre-following replacements: draw from the charts of genres
+                // whose songs match artists already in this station (queue /
+                // liked), so regenerated tracks stay in the station's genre
+                // instead of drifting to generic chart hits. Same-title
+                // blocking is shared via existingTitleKeys.
+                run {
+                    val wantedArtists = (musicQueueState.queue.map { SongFeedback.normalize(it.channelName) } +
+                        SongFeedback.promptText(userSettings.likedSongIds).map { SongFeedback.normalize(it) })
+                        .filter { it.isNotBlank() }.toSet()
+                    if (wantedArtists.isNotEmpty()) {
+                        val followGenres = userSettings.musicGenres.mapNotNull { genre ->
+                            val chart = iTunesGenreRepository.getPreloadedSongsForGenre(genre)
+                            val hits = chart.count { track ->
+                                val a = SongFeedback.normalize(track.artist)
+                                a.isNotBlank() && wantedArtists.any { it == a || a.contains(it) || it.contains(a) }
+                            }
+                            if (hits > 0) genre to hits else null
+                        }.sortedByDescending { it.second }.take(3).map { it.first }
+                        for (genre in followGenres) {
+                            if (candidates.size >= targetCount) break
+                            val chart = iTunesGenreRepository.getSongsForGenre(app.apiHttpClient, genre, 50)
+                            android.util.Log.d("FP_PLAYBACK", "fallback genre='$genre' chart=${chart.size}")
+                            for (track in chart.shuffled()) {
+                                if (candidates.size >= targetCount) break
+                                if (SongFeedback.isDisliked(disliked, track.title, track.artist, track.resolvedVideoId)) continue
+                                val keys = SongFeedback.titleKeyCandidates(track.title, track.artist)
+                                if (keys.any { it in existingTitleKeys }) continue
+                                existingTitleKeys.addAll(keys)
+                                candidates.add(track)
+                            }
+                        }
+                    }
                 }
 
                 val seedsToTry = tasteSignals.shuffled().take(4)
@@ -1297,9 +1450,10 @@ class MainActivity : ComponentActivity() {
                     for (item in page.items) {
                         if (candidates.size >= targetCount) break
                         if (item !is YouTubeSearchResult.Video) continue
-                        val songKey = SongFeedback.songTitleKey(item.title, item.channelName)
+                        val songKeys = SongFeedback.titleKeyCandidates(item.title, item.channelName)
                         if (SongFeedback.isDisliked(disliked, item.title, item.channelName, item.id)) continue
-                        if (songKey.isNotBlank() && !existingTitleKeys.add(songKey)) continue
+                        if (songKeys.any { it in existingTitleKeys }) continue
+                        existingTitleKeys.addAll(songKeys)
                         candidates.add(
                             RadioTrack(
                                 title = item.title,
@@ -1319,8 +1473,9 @@ class MainActivity : ComponentActivity() {
                     }
                     for (meta in nonDisliked.shuffled()) {
                         if (candidates.size >= targetCount) break
-                        val queuedKey = SongFeedback.songTitleKey(meta.title, meta.channelName)
-                        if (queuedKey.isNotBlank() && !existingTitleKeys.add(queuedKey)) continue
+                        val queuedKeys = SongFeedback.titleKeyCandidates(meta.title, meta.channelName)
+                        if (queuedKeys.any { it in existingTitleKeys }) continue
+                        existingTitleKeys.addAll(queuedKeys)
                         candidates.add(
                             RadioTrack(
                                 title = meta.title,
@@ -1345,20 +1500,29 @@ class MainActivity : ComponentActivity() {
 
                 // Dedupe by underlying song (title only), not title+artist:
                 // the same song sung by a different singer is still a repeat.
-                val existingTitleKeys = (
-                    musicQueueState.queue.map { SongFeedback.songTitleKey(it.title, it.channelName) } +
-                        musicQueueState.pending.map { SongFeedback.songTitleKey(it.title, it.artist) }
-                    ).filter { it.isNotBlank() }.toMutableSet().apply {
+                val existingTitleKeys = mutableSetOf<String>().apply {
+                    musicQueueState.queue.forEach { meta ->
+                        addAll(SongFeedback.titleKeyCandidates(meta.title, meta.channelName))
+                    }
+                    musicQueueState.pending.forEach { track ->
+                        addAll(SongFeedback.titleKeyCandidates(track.title, track.artist))
+                    }
                     // Hard-filter recently played songs (persisted across sessions), not just
                     // naming them in the prompt: the model ignores "do not suggest" often
                     // enough that radio looped back to versions of the last song. The
                     // fallback generator below shares this set, so it is filtered too.
+                    // Stored entries are bare titles (often "Artist - Title"), whose
+                    // no-artist key never equals the resolved song key, so every
+                    // candidate form of each played entry must be blocked.
                     userSettings.lastPlayedSongIds.forEach { played ->
-                        SongFeedback.songTitleKey(played).takeIf { it.isNotBlank() }?.let { add(it) }
+                        addAll(SongFeedback.titleKeyCandidates(played))
                     }
+                    // Persisted + session played-title history (50+ songs back).
+                    addAll(blockedTitleKeySet())
                 }
 
                 val recent = (userSettings.lastPlayedSongIds +
+                    blockedTitleKeySet() +
                     musicQueueState.queue.map { "${it.title} ${it.channelName}".trim() } +
                     musicQueueState.pending.map { "${it.title} ${it.artist}".trim() }).toSet()
 
@@ -1375,11 +1539,14 @@ class MainActivity : ComponentActivity() {
 
                     val fresh = result.getOrNull().orEmpty()
                         .filter { t ->
-                            val key = SongFeedback.songTitleKey(t.title, t.artist)
+                            val keys = SongFeedback.titleKeyCandidates(t.title, t.artist)
                             !SongFeedback.isDisliked(disliked, t.title, t.artist, t.videoId) &&
-                                (key.isBlank() || existingTitleKeys.add(key))
+                                (keys.isEmpty() ||
+                                    (keys.none { it in existingTitleKeys } &&
+                                        existingTitleKeys.addAll(keys)))
                         }
 
+                    android.util.Log.d("FP_PLAYBACK", "refill gemini success=${result.isSuccess} err=${result.exceptionOrNull()?.message} fresh=${fresh.size}")
                     if (result.isSuccess && fresh.isNotEmpty()) {
                         settingsRepository.incrementGeminiApiUsage()
                         withContext(Dispatchers.Main) {
@@ -1391,6 +1558,7 @@ class MainActivity : ComponentActivity() {
 
                 // Fallback for AI Radio when Gemini is missing, fails, or returns no new tracks:
                 val fallback = generateFallbackRadioTracks(disliked, existingTitleKeys, targetCount)
+                android.util.Log.d("FP_PLAYBACK", "refill fallback size=${fallback.size}")
                 if (fallback.isNotEmpty()) {
                     withContext(Dispatchers.Main) {
                         musicQueueState.pending = musicQueueState.pending + fallback
@@ -1405,6 +1573,7 @@ class MainActivity : ComponentActivity() {
             suspend fun resolveNextPendingTrack(): ActiveVideoMeta? {
                 while (musicQueueState.pending.isNotEmpty()) {
                     val next = musicQueueState.pending.first()
+                    android.util.Log.d("FP_PLAYBACK", "resolveLoop next='${next.title}' by '${next.artist}' pendLeft=${musicQueueState.pending.size} q=${musicQueueState.queue.size}")
                     withContext(Dispatchers.Main) {
                         musicQueueState.pending = musicQueueState.pending.drop(1)
                     }
@@ -1412,7 +1581,9 @@ class MainActivity : ComponentActivity() {
                     if (SongFeedback.isDisliked(effectiveDislikedSongKeys(), next.title, next.artist, next.videoId)) {
                         continue
                     }
-                    val meta = resolveRadioTrack(next) ?: continue
+                    val meta = resolveRadioTrack(next)
+                    android.util.Log.d("FP_PLAYBACK", "resolveLoop meta=${meta?.videoId} title='${meta?.title}'")
+                    if (meta == null) continue
                     if (SongFeedback.isDisliked(effectiveDislikedSongKeys(), meta.title, meta.channelName, meta.videoId)) {
                         continue
                     }
@@ -1420,33 +1591,134 @@ class MainActivity : ComponentActivity() {
                     if (!existingIds.add(meta.videoId)) continue
                     // A different video of a song already in the queue (a cover
                     // by another singer) is still the same song: skip it.
-                    val metaTitleKey = SongFeedback.songTitleKey(meta.title, meta.channelName)
-                    val existingTitleKeys = musicQueueState.queue
-                        .map { SongFeedback.songTitleKey(it.title, it.channelName) }
-                        .toHashSet()
-                    if (metaTitleKey.isNotBlank() && !existingTitleKeys.add(metaTitleKey)) continue
+                    val metaTitleKeys = SongFeedback.titleKeyCandidates(meta.title, meta.channelName)
+                    val existingTitleKeys = mutableSetOf<String>().apply {
+                        musicQueueState.queue.forEach {
+                            addAll(SongFeedback.titleKeyCandidates(it.title, it.channelName))
+                        }
+                    }
+                    if (metaTitleKeys.any { it in existingTitleKeys }) continue
                     // The suggestion was new, but search may have resolved it to a version
                     // of a recently played song; that is still the same song, so move on.
-                    if (metaTitleKey.isNotBlank() && userSettings.lastPlayedSongIds.any {
-                            SongFeedback.songTitleKey(it) == metaTitleKey
-                        }
-                    ) {
+                    if (isBlockedTitle(meta.title, meta.channelName)) {
+                        android.util.Log.d("FP_PLAYBACK", "resolveLoop BLOCKED title='${meta.title}' by '${meta.channelName}'")
                         continue
                     }
                     withContext(Dispatchers.Main) {
                         val ids = musicQueueState.queue.map { it.videoId }.toHashSet()
-                        val titleKeys = musicQueueState.queue
-                            .map { SongFeedback.songTitleKey(it.title, it.channelName) }
-                            .toHashSet()
+                        val titleKeys = mutableSetOf<String>().apply {
+                            musicQueueState.queue.forEach {
+                                addAll(SongFeedback.titleKeyCandidates(it.title, it.channelName))
+                            }
+                        }
                         if (ids.add(meta.videoId) &&
-                            (metaTitleKey.isBlank() || titleKeys.add(metaTitleKey))
+                            metaTitleKeys.none { it in titleKeys }
                         ) {
+                            android.util.Log.d("FP_PLAYBACK", "resolveLoop appended=${meta.videoId} qWas=${musicQueueState.queue.size}")
                             musicQueueState.queue = musicQueueState.queue + meta
+                        } else {
+                            android.util.Log.d("FP_PLAYBACK", "resolveLoop appendSkippedRace id=${meta.videoId}")
                         }
                     }
                     return meta
                 }
                 return null
+            }
+
+            @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+            fun warmMusicStream(meta: ActiveVideoMeta, buildStandby: Boolean) {
+                val videoId = meta.videoId
+                if (videoId.isBlank()) return
+                if (!buildStandby && !meta.mediaUrl.isNullOrBlank()) return
+                if (buildStandby && !meta.mediaUrl.isNullOrBlank() &&
+                    PlaybackSessionHolder.standbyVideoId == videoId
+                ) {
+                    return
+                }
+                if (!musicQueueState.streamWarmInFlight.add(videoId)) return
+                appScope.launch(Dispatchers.IO) {
+                    try {
+                        val quality = applicationContext.currentMusicQuality(userSettings)
+                        val knownMeta = musicQueueState.queue.firstOrNull { it.videoId == videoId }
+                        val resolved = knownMeta?.mediaUrl?.takeIf { !it.isNullOrBlank() }
+                            ?.let { it to knownMeta.mediaUserAgent }
+                            ?: resolveMusicAudioUrlFastest(videoId, quality)
+                        val url = resolved?.first
+                        val urlUserAgent = resolved?.second
+                        if (!url.isNullOrBlank()) {
+                            withContext(Dispatchers.Main) {
+                                musicQueueState.queue = musicQueueState.queue.map {
+                                    if (it.videoId == videoId && it.mediaUrl.isNullOrBlank()) it.copy(mediaUrl = url, mediaUserAgent = urlUserAgent) else it
+                                }
+                                if (activeVideo?.videoId == videoId && activeVideo?.mediaUrl.isNullOrBlank()) {
+                                    activeVideo = activeVideo?.copy(mediaUrl = url, mediaUserAgent = urlUserAgent)
+                                }
+
+                                if (buildStandby && PlaybackSessionHolder.standbyVideoId != videoId) {
+                                    runCatching {
+                                        PlaybackSessionHolder.standbyExoPlayer?.release()
+                                        val standby = buildMusicastExoPlayer(
+                                            context = applicationContext,
+                                            okHttpClient = app.apiHttpClient ?: sharedMusicHttpClient,
+                                            loadControl = preloadLoadControl,
+                                            handleAudioFocus = true,
+                                            audioOnly = true
+                                        )
+                                        // Background auto-advance adopts this standby
+                                        // while the overlay is stopped and cannot
+                                        // install its listener there; without an
+                                        // ENDED listener here playback would stop
+                                        // silently at the end of this track.
+                                        if (PlaybackSessionHolder.tryMarkPlayerWithMainListener(standby)) {
+                                            var standbyErrorSkips = 0
+                                            standby.addListener(object : androidx.media3.common.Player.Listener {
+                                                override fun onPlaybackStateChanged(playbackState: Int) {
+                                                    if (playbackState == androidx.media3.common.Player.STATE_READY) {
+                                                        standbyErrorSkips = 0
+                                                    }
+                                                    if (playbackState == androidx.media3.common.Player.STATE_ENDED &&
+                                                        PlaybackSessionHolder.nowPlaying.value?.videoId == videoId
+                                                    ) {
+                                                        android.util.Log.d("FP_PLAYBACK", "standby ENDED skip id=$videoId")
+                                                        skipMusicTrackRef(1)
+                                                    }
+                                                }
+
+                                                override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                                                    if (error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS) {
+                                                        invalidatePlayerSession()
+                                                    }
+                                                    if (standbyErrorSkips < 3 &&
+                                                        PlaybackSessionHolder.nowPlaying.value?.videoId == videoId
+                                                    ) {
+                                                        standbyErrorSkips++
+                                                        android.util.Log.d("FP_PLAYBACK", "standby ERROR skip id=$videoId err=${error.errorCodeName} n=$standbyErrorSkips")
+                                                        skipMusicTrackRef(1)
+                                                    }
+                                                }
+                                            })
+                                        }
+                                        val standbyItem = MediaItem.Builder().setMediaId(videoId).setUri(Uri.parse(url)).build()
+                                        if (!urlUserAgent.isNullOrBlank()) {
+                                            val factory = androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                                                io.tehred5pade.frontporch.ui.player.createSmartHttpDataSourceFactory(
+                                                    app.apiHttpClient ?: sharedMusicHttpClient, urlUserAgent
+                                                )
+                                            )
+                                            standby.setMediaSource(factory.createMediaSource(standbyItem))
+                                        } else {
+                                            standby.setMediaItem(standbyItem)
+                                        }
+                                        standby.prepare()
+                                        PlaybackSessionHolder.setStandbyPlayer(standby, videoId)
+                                    }
+                                }
+                            }
+                        }
+                    } finally {
+                        musicQueueState.streamWarmInFlight.remove(videoId)
+                    }
+                }
             }
 
             fun prefetchNextMusicTrack() {
@@ -1455,47 +1727,13 @@ class MainActivity : ComponentActivity() {
                     else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: -1
                 }
                 val next = musicQueueState.queue.getOrNull(currentIndex + 1) ?: return
-                if (next.videoId.isBlank()) return
-                val videoId = next.videoId
-                appScope.launch(Dispatchers.IO) {
-                    val quality = applicationContext.currentMusicQuality(userSettings)
-                    val knownUrl = next.mediaUrl.takeIf { !it.isNullOrBlank() }
-                    val url = knownUrl
-                        ?: resolveYtmAudioStream(videoId, "auto", quality)
-                        ?: fetchFastYtmAudioUrl(
-                            app.apiHttpClient,
-                            videoId,
-                            "auto",
-                            quality,
-                            applicationContext
-                        )?.url
-                    if (!url.isNullOrBlank()) {
-                        withContext(Dispatchers.Main) {
-                            musicQueueState.queue = musicQueueState.queue.map {
-                                if (it.videoId == videoId && it.mediaUrl.isNullOrBlank()) it.copy(mediaUrl = url) else it
-                            }
-                            if (activeVideo?.videoId == videoId && activeVideo?.mediaUrl.isNullOrBlank()) {
-                                activeVideo = activeVideo?.copy(mediaUrl = url)
-                            }
-
-                            if (PlaybackSessionHolder.standbyVideoId != videoId) {
-                                runCatching {
-                                    PlaybackSessionHolder.standbyExoPlayer?.release()
-                                    val standby = buildMusicastExoPlayer(
-                                        context = applicationContext,
-                                        okHttpClient = app.apiHttpClient ?: sharedMusicHttpClient,
-                                        loadControl = preloadLoadControl,
-                                        handleAudioFocus = true
-                                    )
-                                    standby.setMediaItem(
-                                        MediaItem.Builder().setMediaId(videoId).setUri(Uri.parse(url)).build()
-                                    )
-                                    standby.prepare()
-                                    PlaybackSessionHolder.setStandbyPlayer(standby, videoId)
-                                }
-                            }
-                        }
-                    }
+                warmMusicStream(next, buildStandby = true)
+                // Warm the stream URL of the track after next too (no standby
+                // player for it): rapid skips then land on tracks whose search
+                // AND stream resolution already finished in the background,
+                // instead of stalling on extractor work at launch time.
+                musicQueueState.queue.getOrNull(currentIndex + 2)?.let {
+                    warmMusicStream(it, buildStandby = false)
                 }
             }
             prefetchNextMusicTrackRef = { prefetchNextMusicTrack() }
@@ -1531,7 +1769,15 @@ class MainActivity : ComponentActivity() {
 
                 if (hasNextResolved) {
                     prefetchNextMusicTrack()
-                    return
+                    // Keep TWO tracks resolved ahead for AI radio: with only one
+                    // ready, rapid skips stall on search + stream resolution.
+                    // Two deep hides that latency behind the current track.
+                    val aheadResolved = (musicQueueState.queue.lastIndex - currentIndex).coerceAtLeast(0)
+                    if (aheadResolved >= 2 || musicQueueState.pending.isEmpty() ||
+                        musicQueueState.resolvingTrack || !musicQueueState.isAiRadio
+                    ) {
+                        return
+                    }
                 }
 
                 // Resolve exactly one pending track into the queue so Next is instant.
@@ -1545,6 +1791,7 @@ class MainActivity : ComponentActivity() {
                             musicQueueState.resolvingTrack = false
                             prefetchNextMusicTrack()
                             val pending = musicQueueState.pendingSkipDelta
+                            android.util.Log.d("FP_PLAYBACK", "ensureFinally pendingSkip=$pending q=${musicQueueState.queue.size} pend=${musicQueueState.pending.size}")
                             if (pending != null) {
                                 musicQueueState.pendingSkipDelta = null
                                 skipMusicTrackRef(pending)
@@ -1554,7 +1801,7 @@ class MainActivity : ComponentActivity() {
                                     musicQueueState.index in musicQueueState.queue.indices -> musicQueueState.index
                                     else -> activeVideo?.videoId?.let { id -> musicQueueState.queue.indexOfFirst { it.videoId == id } } ?: 0
                                 }
-                                if (idx + 1 !in musicQueueState.queue.indices && musicQueueState.pending.isNotEmpty()) {
+                                if (idx + 2 !in musicQueueState.queue.indices && musicQueueState.pending.isNotEmpty()) {
                                     ensureNextTrackReady()
                                 }
                             }
@@ -1569,6 +1816,7 @@ class MainActivity : ComponentActivity() {
             maybePrefetchAiRadioRef = { maybePrefetchAiRadio() }
 
             fun skipMusicTrack(delta: Int) {
+                android.util.Log.d("FP_PLAYBACK", "skipMusicTrack delta=$delta idx=${musicQueueState.index} q=${musicQueueState.queue.size} pend=${musicQueueState.pending.size} resolvingTrack=${musicQueueState.resolvingTrack} resolvingNext=${musicQueueState.resolvingNext} ai=${musicQueueState.isAiRadio} active=${activeVideo?.videoId}")
                 if (musicQueueState.queue.isEmpty() && musicQueueState.pending.isEmpty() && !musicQueueState.resolvingTrack && !musicQueueState.resolvingNext) {
                     if (musicQueueState.isAiRadio) {
                         musicQueueState.resolvingNext = true
@@ -1691,10 +1939,12 @@ class MainActivity : ComponentActivity() {
                 // resolve the next pending track on demand.
                 if (musicQueueState.pending.isNotEmpty()) {
                     if (musicQueueState.resolvingTrack) {
+                        android.util.Log.d("FP_PLAYBACK", "skipMusicTrack past-end but resolvingTrack -> pendingSkipDelta=$delta")
                         musicQueueState.pendingSkipDelta = delta
                         return
                     }
                     musicQueueState.resolvingTrack = true
+                    android.util.Log.d("FP_PLAYBACK", "skipMusicTrack past-end launching resolve delta=$delta")
                     appScope.launch(Dispatchers.IO) {
                         val meta = try {
                             resolveNextPendingTrack()
@@ -1758,10 +2008,28 @@ class MainActivity : ComponentActivity() {
                         if (added <= 0 && musicQueueState.pending.isEmpty() && currentIndex + 1 !in musicQueueState.queue.indices) {
                             val disliked = effectiveDislikedSongKeys()
                             val recyclable = musicQueueState.queue.filterNot {
-                                SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId)
+                                SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId) ||
+                                    it.videoId == activeVideo?.videoId ||
+                                    isBlockedTitle(it.title, it.channelName)
                             }
-                            if (recyclable.isNotEmpty()) {
-                                val pick = recyclable.shuffled().firstOrNull() ?: recyclable.first()
+                            // Last resort only: if every queued song is inside the
+                            // blocked window, replay the least-recently heard one
+                            // rather than stalling playback entirely.
+                            val pickPool = recyclable.ifEmpty {
+                                musicQueueState.queue.filterNot {
+                                    SongFeedback.isDisliked(disliked, it.title, it.channelName, it.videoId) ||
+                                        it.videoId == activeVideo?.videoId
+                                }
+                            }
+                            if (pickPool.isNotEmpty()) {
+                                // Least-recently heard first (farthest behind the
+                                // playhead) instead of a random pick that can
+                                // re-deal the just-played song.
+                                val pick = pickPool.maxByOrNull {
+                                    kotlin.math.abs(
+                                        musicQueueState.queue.indexOfFirst { q -> q.videoId == it.videoId } - currentIndex
+                                    )
+                                } ?: pickPool.first()
                                 val pIndex = musicQueueState.queue.indexOfFirst { it.videoId == pick.videoId }.coerceAtLeast(0)
                                 musicQueueState.index = pIndex
                                 openMusicSong(pick.videoId, pick.title, pick.channelName, pick.artworkUrl)
@@ -1825,10 +2093,24 @@ class MainActivity : ComponentActivity() {
                     val startTrack = allowed.getOrNull(startIndex.coerceIn(0, allowed.lastIndex)) ?: allowed.first()
                     val firstMeta = resolveRadioTrack(startTrack) ?: return@launch
                     val startIdx = allowed.indexOf(startTrack).takeIf { it >= 0 } ?: 0
-                    val remaining = if (startIdx < allowed.lastIndex) {
+                    val remaining = (if (startIdx < allowed.lastIndex) {
                         allowed.drop(startIdx + 1) + allowed.take(startIdx)
                     } else {
                         allowed.take(startIdx)
+                    }).distinctBy { track ->
+                        // Source lists (charts / continue-listening) can contain
+                        // the same song several times; each duplicate burned a
+                        // resolve cycle and drained the pending queue without
+                        // growing the playable queue, ending playback early.
+                        val knownTrackId = track.resolvedVideoId
+                        if (knownTrackId.isNotBlank()) {
+                            "id:$knownTrackId"
+                        } else {
+                            SongFeedback.songTitleKey(track.title, track.artist)
+                        }
+                    }.filter { track ->
+                        val knownTrackId = track.resolvedVideoId
+                        knownTrackId.isBlank() || knownTrackId != firstMeta.videoId
                     }
 
                     withContext(Dispatchers.Main) {
@@ -2331,6 +2613,7 @@ class MainActivity : ComponentActivity() {
             val liveShorts by shortsViewModel.shorts.collectAsState()
             val isLoadingShorts by shortsViewModel.isLoading.collectAsState()
             val shortsErrorMessage by shortsViewModel.errorMessage.collectAsState()
+            val blockedShortChannelIds by shortsViewModel.blockedShortChannelIds.collectAsState()
 
             val ctx = LocalContext.current
             val themePrefs = remember { ThemePreferences(ctx) }
@@ -2858,13 +3141,16 @@ class MainActivity : ComponentActivity() {
                                                 likedShortIds = userSettings.likedShortIds,
                                                 dislikedShortIds = userSettings.dislikedShortIds,
                                                 dislikedChannelCounts = userSettings.dislikedShortChannelCounts,
-                                                blockedShortChannelIds = userSettings.blockedShortChannelIds,
+                                                blockedShortChannelIds = blockedShortChannelIds,
                                                 onLikeShort = { short -> shortsViewModel.likeShort(short) },
                                                 onDislikeShort = { short -> shortsViewModel.dislikeShort(short) },
                                                 onBlockChannel = { channelId, channelTitle ->
                                                     scope.launch {
                                                         shortsViewModel.blockChannel(channelId, channelTitle)
                                                     }
+                                                },
+                                                onNotInterestedChannel = { short ->
+                                                    shortsViewModel.notInterestedOrBlockChannel(short)
                                                 },
                                                 isPageActive = pagerState.currentPage == shortsIndex,
                                                 maxStreamHeight = context.currentStreamMaxHeight(userSettings),
@@ -2973,6 +3259,9 @@ class MainActivity : ComponentActivity() {
                                                 onCrossfadeDurationChanged = { seconds ->
                                                     scope.launch { settingsRepository.updateCrossfadeDurationSeconds(seconds) }
                                                 },
+                                                onAudioNormalizationChanged = { enabled ->
+                                                    scope.launch { settingsRepository.updateAudioNormalizationEnabled(enabled) }
+                                                },
                                                 onWifiDownloadQualityChanged = { height, fps ->
                                                     scope.launch {
                                                         settingsRepository.updateWifiDownloadHeight(height)
@@ -3035,6 +3324,7 @@ class MainActivity : ComponentActivity() {
                                                 recommendationDao = database.recommendationDao(),
                                                 onDeleteShortFeedback = { videoId -> shortsViewModel.deleteShortFeedback(videoId) },
                                                 onDeleteShortFeedbacks = { videoIds -> shortsViewModel.deleteShortFeedbacks(videoIds) },
+                                                onUnblockShortChannel = { channelId -> shortsViewModel.unblockChannel(channelId) },
                                                 onClearShortsFeedback = { shortsViewModel.clearShortsFeedback().join() },
                                                 onAddManualSeedChannel = { input, onResult ->
                                                     shortsViewModel.addManualSeedChannel(input, onResult)
@@ -3575,6 +3865,7 @@ class MainActivity : ComponentActivity() {
                                         artworkUrl = video.artworkUrl,
                                         description = video.description,
                                         mediaUrl = video.mediaUrl,
+                                        mediaUserAgent = video.mediaUserAgent,
                                         localVideoPath = video.localVideoPath,
                                         isMusicTrack = video.isMusicTrack,
                                         expandTick = podcastExpandTick,

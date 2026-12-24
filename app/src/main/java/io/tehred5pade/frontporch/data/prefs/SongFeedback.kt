@@ -17,6 +17,11 @@ object SongFeedback {
     private val channelTail = Regex("""(?i)(?<=\S)\s*[-–—]\s*(topic|vevo|official artist channel)\s*$""")
     private val nonAlphanumeric = Regex("""[^a-z0-9]+""")
     private val dashSplit = Regex("""\s+[-–—]\s+""")
+    // Broader title/artist separators used by real video titles
+    // ("Artist - Title", "Title | Artist", "Artist: Title", "Title by Artist").
+    // Only ever used to strip a side that actually matches the artist, so
+    // titles containing these words ("Stand By Me") are unaffected.
+    private val titlePartSplit = Regex("""\s+(?:[-–—|:]+|by)\s+|\s*:\s*""", RegexOption.IGNORE_CASE)
 
     fun normalize(raw: String): String {
         if (raw.isBlank()) return ""
@@ -75,7 +80,7 @@ object SongFeedback {
             .filter { it.isNotBlank() }
             .toSet()
         if (artistTokens.isNotEmpty()) {
-            val parts = core.split(dashSplit)
+            val parts = core.split(titlePartSplit)
             if (parts.size >= 2) {
                 fun matchesArtist(side: String): Boolean {
                     val sideTokens = normalize(side)
@@ -113,6 +118,35 @@ object SongFeedback {
             .split(" ")
             .filter { it.isNotBlank() }
             .toMutableList()
+        // Strip a glued or bare artist prefix/suffix with no separator at all
+        // ("Harry Styles Golden", "Golden HarryStylesVEVO"): compare joined
+        // token runs against the joined artist channel name (VEVO/Topic
+        // suffixes removed) and drop a matching run at either edge.
+        if (artistTokens.isNotEmpty()) {
+            val joinedArtist = artistTokens.joinToString("")
+            val artistVariants = listOf(
+                joinedArtist,
+                joinedArtist.removeSuffix("vevo"),
+                joinedArtist.removeSuffix("topic"),
+                joinedArtist.removeSuffix("officialartistchannel"),
+                joinedArtist + "vevo",
+                joinedArtist + "topic"
+            ).filter { it.isNotBlank() }.toSet()
+            fun edgeRunLength(fromStart: Boolean): Int {
+                val maxRun = minOf(3, tokens.size - 1)
+                for (run in maxRun downTo 1) {
+                    val joined = if (fromStart) tokens.take(run).joinToString("") else tokens.takeLast(run).joinToString("")
+                    if (joined in artistVariants) return run
+                }
+                return 0
+            }
+            repeat(edgeRunLength(fromStart = true)) {
+                if (tokens.size > 1) tokens.removeAt(0)
+            }
+            repeat(edgeRunLength(fromStart = false)) {
+                if (tokens.size > 1) tokens.removeAt(tokens.lastIndex)
+            }
+        }
         // Cut at the first version word ("Song - Live at Wembley", "Song Live in Concert",
         // "Song - Remastered 2009" all become "song"). Trailing-only stripping missed every
         // variant with words after the version word, letting radio replay the same song in
@@ -131,6 +165,44 @@ object SongFeedback {
             tokens.removeAt(tokens.lastIndex)
         }
         return tokens.joinToString(" ")
+    }
+
+    /**
+     * Every canonical title key [title] may produce, for cross-format dedupe.
+     *
+     * [songTitleKey] alone misses real-world pairs: a stored played title is a bare
+     * YouTube title ("Artist - Title (Official Video)") with no separate artist field,
+     * so its no-artist key is "artist title" while the same song resolved through
+     * search keys to just "title" — and radio re-queued different versions of songs
+     * already heard. Candidates therefore include the with-artist key, the no-artist
+     * key, and each dash-separated side (either side may be the song title).
+     * Two entries are the same song when their candidate sets intersect. Composite
+     * storage entries ("title artist|yt:VIDEOID") have the id suffix stripped first.
+     */
+    fun titleKeyCandidates(title: String, artist: String? = null): Set<String> {
+        if (title.isBlank()) return emptySet()
+        val cleanTitle = title.substringBefore('|').trim().ifBlank { title }
+        val result = mutableSetOf<String>()
+        fun add(key: String) {
+            if (key.isNotBlank()) result += key
+        }
+        add(songTitleKey(cleanTitle, artist))
+        add(songTitleKey(cleanTitle))
+        val artistNorm = normalize(artist.orEmpty())
+        cleanTitle.split(titlePartSplit).forEach { side ->
+            val trimmed = side.trim()
+            if (trimmed.isBlank()) return@forEach
+            // Never let the artist's own name become a blocking key: sharing
+            // only an artist side ("Title - Some Artist" vs another song by
+            // Some Artist) must not block a different title.
+            val sideNorm = normalize(trimmed)
+            if (artistNorm.isNotBlank() && (sideNorm == artistNorm || artistNorm.contains(sideNorm))) {
+                return@forEach
+            }
+            add(songTitleKey(trimmed, artist))
+            add(songTitleKey(trimmed))
+        }
+        return result
     }
 
     /**

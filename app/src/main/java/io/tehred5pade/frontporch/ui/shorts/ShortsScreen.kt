@@ -174,6 +174,9 @@ fun ShortsScreen(
     onLikeShort: (ShortItem) -> Unit = {},
     onDislikeShort: (ShortItem) -> Unit = {},
     onBlockChannel: (String, String) -> Unit = { _, _ -> },
+    onNotInterestedChannel: (ShortItem) -> Unit = { short ->
+        onBlockChannel(short.channelId, short.channelTitle)
+    },
     onOpenChannel: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onToggleSubscribe: (channelId: String, channelTitle: String) -> Unit = { _, _ -> },
     onOpenAudioSearch: (videoId: String, audioTitle: String, shortTitle: String) -> Unit = { _, _, _ -> },
@@ -458,6 +461,9 @@ fun ShortsScreen(
     // settle->first-frame latency logging.
     val slotSettledAt = remember { LongArray(3) }
     val slotLooped = remember { mutableStateMapOf<Int, Boolean>() }
+    val slotFirstFrameAtMs = remember { mutableStateListOf(0L, 0L, 0L) }
+    val onActiveShortLoopedRef = remember { mutableStateOf<((String, Long) -> Unit)?>(null) }
+    val suppressedImplicitVideoIds = remember { java.util.concurrent.ConcurrentHashMap.newKeySet<String>() }
 
     val defaultShortsUserAgent =
         "Mozilla/5.0 (Linux; Android 15; mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -534,14 +540,8 @@ fun ShortsScreen(
                                 pageActiveForPlayer && slotIndex == pagerState.currentPage % 3
                             ) {
                                 slotLooped[slotIndex] = true
-                                val activeIndex = pagerState.currentPage
-                                shorts.getOrNull(activeIndex)?.let { activeShort ->
-                                    viewModel.recordShortWatch(
-                                        activeShort,
-                                        completionPercent = 1.0,
-                                        watchedMs = duration.coerceAtLeast(0L),
-                                        looped = true
-                                    )
+                                preparedVideoIds[slotIndex]?.let { loopedId ->
+                                    onActiveShortLoopedRef.value?.invoke(loopedId, duration.coerceAtLeast(0L))
                                 }
                                 seekTo(0L)
                                 play()
@@ -550,6 +550,9 @@ fun ShortsScreen(
 
                         override fun onRenderedFirstFrame() {
                             renderedFirstFrame[slotIndex] = true
+                            if (slotFirstFrameAtMs[slotIndex] == 0L) {
+                                slotFirstFrameAtMs[slotIndex] = System.currentTimeMillis()
+                            }
                             val nowMs = android.os.SystemClock.uptimeMillis()
                             val settledAt = slotSettledAt[slotIndex]
                             val preparedAt = slotPreparedAt[slotIndex]
@@ -620,6 +623,7 @@ fun ShortsScreen(
     // re-resolves, advance past it if it's on screen, and only hide it after
     // repeated failures.
     fun failShort(id: String, reason: String) {
+        suppressedImplicitVideoIds.add(id)
         if (activeRequest?.videoId == id) {
             val fromSearch = activeRequest?.fromSearch == true
             activeRequest?.let { onRequestedShortHandled(it.token) }
@@ -1004,6 +1008,8 @@ fun ShortsScreen(
         renderedFirstFrame[playerIndex] = false
         slotReady[playerIndex] = false
         slotPreparedAt[playerIndex] = android.os.SystemClock.uptimeMillis()
+        slotFirstFrameAtMs[playerIndex] = 0L
+        slotLooped[playerIndex] = false
         player.playWhenReady = autoPlay
         player.prepare()
     }
@@ -1111,36 +1117,113 @@ fun ShortsScreen(
     }
 
     var lastActiveIndex by remember { mutableStateOf(-1) }
-    var lastActiveStartTime by remember { mutableStateOf(System.currentTimeMillis()) }
+    var lastActiveShort by remember { mutableStateOf<ShortItem?>(null) }
+    var reportedFullWatchForShortId by remember { mutableStateOf<String?>(null) }
+
+    onActiveShortLoopedRef.value = { loopedVideoId, durationMs ->
+        if (loopedVideoId !in suppressedImplicitVideoIds && reportedFullWatchForShortId != loopedVideoId) {
+            val activeIdx = pagerState.currentPage
+            val activeShort = shorts.getOrNull(activeIdx)?.takeIf { it.id == loopedVideoId }
+            if (activeShort != null) {
+                reportedFullWatchForShortId = loopedVideoId
+                viewModel.recordShortWatch(
+                    short = activeShort,
+                    completionPercent = 100.0,
+                    watchedMs = durationMs.coerceAtLeast(1L),
+                    looped = true,
+                    renderedFrame = true,
+                    currentPagerIndex = activeIdx,
+                    prevPagerIndex = activeIdx
+                )
+            }
+        }
+    }
 
     // Key ONLY on page index and current videoId so list appends never restart playback
     LaunchedEffect(pagerState.currentPage, currentShortId, isPageActive) {
         // All stream resolution and player preparation stop when the tab is off-screen.
         // Without this, background tabs keep resolving Shorts and the watchdog keeps
         // hiding them, which in turn triggers fresh feed loads in an endless loop.
-        if (!isPageActive) return@LaunchedEffect
+        if (!isPageActive) {
+            val prevShort = lastActiveShort
+            if (prevShort != null &&
+                prevShort.id !in suppressedImplicitVideoIds &&
+                reportedFullWatchForShortId != prevShort.id
+            ) {
+                val prevSlot = lastActiveIndex.coerceAtLeast(0) % 3
+                val prevPlayer = playerPool.getOrNull(prevSlot)
+                val slotMatches = preparedVideoIds.getOrNull(prevSlot) == prevShort.id
+                val durationMs = if (slotMatches) (prevPlayer?.duration ?: 0L) else 0L
+                val positionMs = if (slotMatches) (prevPlayer?.currentPosition ?: 0L) else 0L
+                val wasLooped = slotLooped[prevSlot] == true
+                val pct = when {
+                    wasLooped -> 100.0
+                    durationMs > 0L -> ((positionMs.toDouble() / durationMs.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+                    else -> 0.0
+                }
+                if (wasLooped || pct >= 85.0) {
+                    val firstFrameMs = slotFirstFrameAtMs.getOrNull(prevSlot) ?: 0L
+                    val watchedMs = if (firstFrameMs > 0L) {
+                        maxOf(positionMs, (System.currentTimeMillis() - firstFrameMs).coerceAtLeast(0L))
+                    } else {
+                        positionMs.coerceAtLeast(0L)
+                    }
+                    reportedFullWatchForShortId = prevShort.id
+                    viewModel.recordShortWatch(
+                        short = prevShort,
+                        completionPercent = pct,
+                        watchedMs = watchedMs,
+                        looped = wasLooped,
+                        renderedFrame = true,
+                        currentPagerIndex = pagerState.currentPage,
+                        prevPagerIndex = lastActiveIndex
+                    )
+                }
+            }
+            return@LaunchedEffect
+        }
         val currentIndex = pagerState.currentPage
         val currentShort = shorts.getOrNull(currentIndex) ?: return@LaunchedEffect
 
         viewModel.recordShortViewed(currentShort.id)
 
-        if (lastActiveIndex in shorts.indices && lastActiveIndex != currentIndex) {
-            val prevShort = shorts[lastActiveIndex]
-            val prevSlot = lastActiveIndex % 3
-            val prevPlayer = playerPool.getOrNull(prevSlot)
-            val durationMs = prevPlayer?.duration ?: 0L
-            val positionMs = prevPlayer?.currentPosition ?: 0L
-            val watchedMs = (System.currentTimeMillis() - lastActiveStartTime).coerceAtLeast(0L)
-            val completionPercent = if (durationMs > 0L) {
-                (positionMs.toDouble() / durationMs.toDouble()).coerceIn(0.0, 1.0)
-            } else 0.0
-            val wasLooped = slotLooped[prevSlot] == true
+        val prevShort = lastActiveShort
+        if (prevShort != null && prevShort.id != currentShort.id) {
+            if (prevShort.id !in suppressedImplicitVideoIds && reportedFullWatchForShortId != prevShort.id) {
+                val prevSlot = lastActiveIndex.coerceAtLeast(0) % 3
+                val prevPlayer = playerPool.getOrNull(prevSlot)
+                val slotMatches = preparedVideoIds.getOrNull(prevSlot) == prevShort.id
+                val durationMs = if (slotMatches) (prevPlayer?.duration ?: 0L) else 0L
+                val positionMs = if (slotMatches) (prevPlayer?.currentPosition ?: 0L) else 0L
+                val wasLooped = slotLooped[prevSlot] == true
+                val firstFrameMs = slotFirstFrameAtMs.getOrNull(prevSlot) ?: 0L
+                val rendered = firstFrameMs > 0L || wasLooped || positionMs > 0L
+                val watchedMs = if (firstFrameMs > 0L) {
+                    maxOf(positionMs, (System.currentTimeMillis() - firstFrameMs).coerceAtLeast(0L))
+                } else {
+                    positionMs.coerceAtLeast(0L)
+                }
+                val completionPercent = when {
+                    wasLooped -> 100.0
+                    durationMs > 0L -> ((positionMs.toDouble() / durationMs.toDouble()) * 100.0).coerceIn(0.0, 100.0)
+                    else -> 0.0
+                }
 
-            viewModel.recordShortWatch(prevShort, completionPercent, watchedMs, looped = wasLooped)
-            slotLooped[prevSlot] = false
+                viewModel.recordShortWatch(
+                    short = prevShort,
+                    completionPercent = completionPercent,
+                    watchedMs = watchedMs,
+                    looped = wasLooped,
+                    renderedFrame = rendered,
+                    currentPagerIndex = currentIndex,
+                    prevPagerIndex = lastActiveIndex
+                )
+                slotLooped[prevSlot] = false
+            }
         }
         lastActiveIndex = currentIndex
-        lastActiveStartTime = System.currentTimeMillis()
+        lastActiveShort = currentShort
+        reportedFullWatchForShortId = null
 
         val activeSlot = currentIndex % 3
         val activePlayer = playerPool[activeSlot]
@@ -1162,6 +1245,8 @@ fun ShortsScreen(
                 )
                 slotSettledAt[activeSlot] = 0L
                 slotPreparedAt[activeSlot] = 0L
+                slotFirstFrameAtMs[activeSlot] = System.currentTimeMillis()
+                slotLooped[activeSlot] = false
             }
             isResolvingCurrent = false
             if (isPageActive) {
@@ -1528,23 +1613,34 @@ fun ShortsScreen(
                                     style = MaterialTheme.typography.labelMedium
                                 )
                             }
+                        }
 
-                            val canBlockChannel = channelId.isNotBlank() && channelId !in blockedShortChannelIds
-                            if (canBlockChannel) {
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(50))
-                                        .background(Color.Red.copy(alpha = 0.85f))
-                                        .clickable { onBlockChannel(channelId, channelLabel) }
-                                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                                ) {
-                                    Text(
-                                        text = "Not Interested",
-                                        color = Color.White,
-                                        style = MaterialTheme.typography.labelMedium
-                                    )
-                                }
+                        val canBlockChannel = channelId.isBlank() || channelId !in blockedShortChannelIds
+                        if (canBlockChannel) {
+                            Spacer(Modifier.width(8.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(50))
+                                    .background(Color.Red.copy(alpha = 0.85f))
+                                    .clickable {
+                                        suppressedImplicitVideoIds.add(pageShort.id)
+                                        shortSkipBannerText = if (channelLabel.isNotBlank() &&
+                                            !channelLabel.equals("YouTube Creator", ignoreCase = true) &&
+                                            !channelLabel.equals("Creator", ignoreCase = true)
+                                        ) {
+                                            "Blocked @$channelLabel"
+                                        } else {
+                                            "Channel blocked"
+                                        }
+                                        onNotInterestedChannel(pageShort)
+                                    }
+                                    .padding(horizontal = 12.dp, vertical = 6.dp)
+                            ) {
+                                Text(
+                                    text = "Not Interested",
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelMedium
+                                )
                             }
                         }
                     }
@@ -1700,7 +1796,17 @@ fun ShortsScreen(
                                 },
                                 onClick = {
                                     moreOptionsExpanded = false
-                                    onBlockChannel(pageShort.channelId, pageShort.channelTitle)
+                                    suppressedImplicitVideoIds.add(pageShort.id)
+                                    val label = pageShort.channelTitle.ifBlank { "Creator" }
+                                    shortSkipBannerText = if (label.isNotBlank() &&
+                                        !label.equals("YouTube Creator", ignoreCase = true) &&
+                                        !label.equals("Creator", ignoreCase = true)
+                                    ) {
+                                        "Blocked @$label"
+                                    } else {
+                                        "Channel blocked"
+                                    }
+                                    onNotInterestedChannel(pageShort)
                                 }
                             )
                         }

@@ -122,6 +122,40 @@ class SongFeedbackTest {
     }
 
     @Test
+    fun titleKeyCandidatesMatchAcrossFormats() {
+        // A stored played entry is a bare YouTube title with no artist field; its
+        // no-artist key ("the weeknd blinding lights") never equalled the resolved
+        // song key ("blinding lights"), so radio re-queued versions of played songs.
+        val played = SongFeedback.titleKeyCandidates("The Weeknd - Blinding Lights (Official Music Video)")
+        assertTrue(played.intersect(SongFeedback.titleKeyCandidates("Blinding Lights", "The Weeknd")).isNotEmpty())
+        assertTrue(played.intersect(SongFeedback.titleKeyCandidates("Blinding Lights (Acoustic)", "Other Singer")).isNotEmpty())
+        assertTrue(played.intersect(SongFeedback.titleKeyCandidates("Save Your Tears", "The Weeknd")).isEmpty())
+        // Composite storage entries have the video-id suffix stripped.
+        val composite = SongFeedback.titleKeyCandidates("blinding lights the weeknd|yt:dQw4w9WgXcQ")
+        assertTrue(composite.contains("blinding lights the weeknd"))
+    }
+
+    @Test
+    fun songTitleKeyHandlesPipeColonByAndGluedArtistFormats() {
+        assertEquals("hallelujah", SongFeedback.songTitleKey("Hallelujah | Pentatonix", "Pentatonix"))
+        assertEquals("hallelujah", SongFeedback.songTitleKey("Pentatonix: Hallelujah", "Pentatonix"))
+        assertEquals("love story", SongFeedback.songTitleKey("Love Story by Taylor Swift", "Taylor Swift"))
+        assertEquals("golden", SongFeedback.songTitleKey("Harry Styles Golden", "Harry Styles"))
+        assertEquals("golden", SongFeedback.songTitleKey("Golden HarryStylesVEVO", "Harry Styles"))
+        assertEquals("stand by me", SongFeedback.songTitleKey("Stand By Me", "Ben E. King"))
+        assertEquals("live forever", SongFeedback.songTitleKey("Live Forever", "Oasis"))
+    }
+
+    @Test
+    fun titleKeyCandidatesMatchAcrossPipeFormats() {
+        val played = SongFeedback.titleKeyCandidates("Hallelujah | Pentatonix", "Pentatonix")
+        assertTrue(played.contains("hallelujah"))
+        assertTrue(
+            played.intersect(SongFeedback.titleKeyCandidates("Hallelujah", "Leonard Cohen")).isNotEmpty()
+        )
+    }
+
+    @Test
     fun compositeEntryStillBlocksSameVideoWithDifferentTitle() {
         val stored = SongFeedback.storageKeys("Official Audio", "Artist", "abc123")
         assertTrue(SongFeedback.isDisliked(stored, "A Remix Title", "Other", "abc123"))

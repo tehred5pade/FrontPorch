@@ -66,6 +66,20 @@ object PlaybackSessionHolder {
     var standbyExoPlayer: ExoPlayer? = null
     var standbyVideoId: String? = null
 
+    // Players that already carry the overlay's main listener. Standby
+    // players built outside the overlay (background prefetch) use this to
+    // tell whether they still need a listener installed before background
+    // auto-advance adopts them; without one, STATE_ENDED on a
+    // background-adopted standby silently stops playback at track end.
+    private val playersWithMainListener: MutableSet<ExoPlayer> =
+        java.util.Collections.synchronizedSet(
+            java.util.Collections.newSetFromMap(java.util.WeakHashMap<ExoPlayer, Boolean>())
+        )
+
+    /** Returns true only the first time [player] is marked. */
+    fun tryMarkPlayerWithMainListener(player: ExoPlayer): Boolean =
+        playersWithMainListener.add(player)
+
     fun setStandbyPlayer(player: ExoPlayer?, videoId: String?) {
         standbyExoPlayer = player
         standbyVideoId = videoId
@@ -185,8 +199,14 @@ object PlaybackSessionHolder {
             positionMs = positionMs.coerceAtLeast(0L),
             durationMs = durationMs.coerceAtLeast(0L),
             bufferedMs = bufferedMs.coerceAtLeast(0L),
-            hasPrevious = hasPrevious,
-            hasNext = hasNext
+            // Bounds only widen within one track. Player overlays feed these from
+            // composition-captured refs, which go stale while the activity is
+            // stopped (screen locked): the progress loop keeps publishing the
+            // previous track's values and stripped Next/Previous from the
+            // lock-screen player until recomposition on unlock. attach* /
+            // updateNowPlaying set the exact bounds for each new track.
+            hasPrevious = current.hasPrevious || hasPrevious,
+            hasNext = current.hasNext || hasNext
         )
     }
 

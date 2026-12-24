@@ -164,14 +164,18 @@ class ShortsFeedEngineTest {
     }
 
     private class FakeShortsSource : ShortsFeedSource {
-        val channelShorts = HashMap<String, List<ShortItem>>()
+        val channelShorts = java.util.concurrent.ConcurrentHashMap<String, List<ShortItem>>()
         /** Optional multi-page Shorts tabs keyed by channel, used by the pagination test. */
-        val channelPages = HashMap<String, List<List<ShortItem>>>()
-        val pageRequests = mutableListOf<Pair<String, String?>>()
-        val fetchedChannels = mutableListOf<String>()
-        val searchedQueries = mutableListOf<String>()
-        val followedChannels = HashMap<String, List<Pair<String, String>>>()
-        val followedChannelCalls = mutableListOf<String>()
+        val channelPages = java.util.concurrent.ConcurrentHashMap<String, List<List<ShortItem>>>()
+        val pageRequests: MutableList<Pair<String, String?>> =
+            java.util.Collections.synchronizedList(mutableListOf())
+        val fetchedChannels: MutableList<String> =
+            java.util.Collections.synchronizedList(mutableListOf())
+        val searchedQueries: MutableList<String> =
+            java.util.Collections.synchronizedList(mutableListOf())
+        val followedChannels = java.util.concurrent.ConcurrentHashMap<String, List<Pair<String, String>>>()
+        val followedChannelCalls: MutableList<String> =
+            java.util.Collections.synchronizedList(mutableListOf())
 
         override suspend fun fetchChannelShorts(
             channelId: String,
@@ -207,8 +211,11 @@ class ShortsFeedEngineTest {
         }
 
         var searchResults: List<ShortItem> = emptyList()
+        val searchResultsByQuery = java.util.concurrent.ConcurrentHashMap<String, List<ShortItem>>()
         var reelSequenceResult: Pair<List<ShortItem>, String?> = emptyList<ShortItem>() to null
-        val reelSequenceRequests = mutableListOf<Triple<String?, String?, String?>>()
+        val reelSequencesBySeed = java.util.concurrent.ConcurrentHashMap<String, Pair<List<ShortItem>, String?>>()
+        val reelSequenceRequests: MutableList<Triple<String?, String?, String?>> =
+            java.util.Collections.synchronizedList(mutableListOf())
 
         override suspend fun fetchReelSequence(
             seedVideoId: String?,
@@ -218,7 +225,7 @@ class ShortsFeedEngineTest {
             sequenceParams: String?
         ): Pair<List<ShortItem>, String?> {
             reelSequenceRequests.add(Triple(seedVideoId, continuation, sequenceParams))
-            return reelSequenceResult
+            return (seedVideoId?.let { reelSequencesBySeed[it] }) ?: reelSequenceResult
         }
 
         override suspend fun searchShortsByQuery(
@@ -228,7 +235,7 @@ class ShortsFeedEngineTest {
             preferredAudioLanguage: String
         ): Result<List<ShortItem>> {
             searchedQueries.add(query)
-            return Result.success(searchResults)
+            return Result.success(searchResultsByQuery[query] ?: searchResults)
         }
 
         override suspend fun fetchFollowedChannels(channelId: String): List<Pair<String, String>> {
@@ -701,5 +708,162 @@ class ShortsFeedEngineTest {
         val expanded = dao.getSeedExpansion(seed)
         assertTrue(expanded != null)
         assertTrue(expanded!!.expandedPhrasesJson.contains("exhaust sound check"))
+    }
+
+    @Test
+    fun fullWatchPromotesVideoAsNextReelSequenceAnchor() = runBlocking {
+        val watched = clip("promotedVid", "UCGOOD", "Great woodworking")
+            .copy(seedTopic = "woodworking", reelSequenceParams = "SEQ_PROMOTED")
+        val seqChild = clip("seqFromPromoted", "UCSEQ", "Related woodworking clip")
+            .copy(fromReelSequence = true)
+        source.reelSequencesBySeed["promotedVid"] = listOf(seqChild) to "promoted-cont-1"
+
+        val outcome = engine.recordWatch(
+            short = watched,
+            completionPercent = 92.0,
+            watchedMs = 18_000L,
+            looped = false,
+            renderedFrame = true
+        )
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch)
+
+        val feed = fetch(settings = UserSettings(selectedCategoryIds = setOf("woodworking")))
+
+        assertTrue(source.reelSequenceRequests.any { it.first == "promotedVid" && it.third == "SEQ_PROMOTED" })
+        assertTrue(feed.any { it.id == "seqFromPromoted" && it.reelAnchorId == "promotedVid" })
+    }
+
+    @Test
+    fun rewatchLoopTriggersFullWatchEvenAtLowPosition() = runBlocking {
+        val loopedClip = clip("loopVid", "UCLOOP", "Looping clip")
+            .copy(seedTopic = "cooking")
+
+        val outcome = engine.recordWatch(
+            short = loopedClip,
+            completionPercent = 10.0,
+            watchedMs = 1_500L,
+            looped = true,
+            renderedFrame = true
+        )
+
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch)
+        assertTrue((outcome as ShortsRecommendationEngine.WatchSignalOutcome.FullWatch).looped)
+        assertEquals(1.75, dao.getChannelWeight("UCLOOP")?.weight ?: 0.0, 0.001)
+        assertEquals(1.75, dao.getSeedTopicWeight("cooking")?.weight ?: 0.0, 0.001)
+    }
+
+    @Test
+    fun shortClipFullWatchTakesPriorityOverInstantSwipeAway() = runBlocking {
+        val shortClip = clip("microVid", "UCMICRO", "Quick 2s clip")
+            .copy(seedTopic = "comedy")
+
+        val outcome = engine.recordWatch(
+            short = shortClip,
+            completionPercent = 90.0,
+            watchedMs = 1_800L,
+            looped = false,
+            renderedFrame = true
+        )
+
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.FullWatch)
+        assertEquals(0, dao.getSeedTopicWeight("comedy")?.quickSwipeCount ?: 0)
+        assertEquals(1, dao.getSeedTopicWeight("comedy")?.fullWatchCount ?: 0)
+    }
+
+    @Test
+    fun instantSwipeAwayDiscardsQueuedChainAndPivotsToDifferentAnchor() = runBlocking {
+        val settings = UserSettings(
+            customCategories = setOf("t1::Topic A::topicA", "t2::Topic B::topicB")
+        )
+        val anchorA = clip("anchorA", "UCA", "Anchor A").copy(overlayViews = "500K views", reelSequenceParams = "SEQA")
+        val anchorB = clip("anchorB", "UCB", "Anchor B").copy(overlayViews = "500K views", reelSequenceParams = "SEQB")
+        source.searchResultsByQuery["topicA"] = listOf(anchorA)
+        source.searchResultsByQuery["topicB"] = listOf(anchorB)
+
+        val chainA1 = clip("chainA1", "UCA1", "Chain A one").copy(fromReelSequence = true)
+        val chainA2 = clip("chainA2", "UCA2", "Chain A two").copy(fromReelSequence = true)
+        val chainB1 = clip("chainB1", "UCB1", "Chain B one").copy(fromReelSequence = true)
+        source.reelSequencesBySeed["anchorA"] = listOf(chainA1, chainA2) to "contA"
+        source.reelSequencesBySeed["anchorB"] = listOf(chainB1) to "contB"
+
+        val firstBatch = fetch(settings = settings, count = 1)
+        assertEquals(listOf("chainA1"), firstBatch.map { it.id })
+
+        val swipeOutcome = engine.recordWatch(
+            short = firstBatch.first(),
+            completionPercent = 8.0,
+            watchedMs = 1_200L,
+            looped = false,
+            renderedFrame = true
+        )
+        assertTrue(swipeOutcome is ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway)
+        val swipe = swipeOutcome as ShortsRecommendationEngine.WatchSignalOutcome.InstantSwipeAway
+        assertEquals("anchorA", swipe.discardedAnchorId)
+        assertTrue((dao.getSeedTopicWeight("topica")?.weight ?: 1.0) < 1.0)
+
+        val pivoted = engine.fetchDifferentAnchorShorts(
+            existingIds = setOf("chainA1"),
+            excludeAnchorId = swipe.discardedAnchorId,
+            excludeTopic = swipe.seedTopic,
+            settings = settings,
+            visitorData = null,
+            count = 10
+        )
+        assertTrue(pivoted.any { it.id == "chainB1" && it.reelAnchorId == "anchorB" })
+        assertFalse(pivoted.any { it.id == "chainA2" || it.reelAnchorId == "anchorA" })
+    }
+
+    @Test
+    fun unrenderedSwipeAwayIsNeutral() = runBlocking {
+        val unrendered = clip("buf1", "UCBUF", "Buffering clip").copy(seedTopic = "science")
+
+        val outcome = engine.recordWatch(
+            short = unrendered,
+            completionPercent = 0.0,
+            watchedMs = 0L,
+            looped = false,
+            renderedFrame = false
+        )
+
+        assertTrue(outcome is ShortsRecommendationEngine.WatchSignalOutcome.Neutral)
+        assertEquals(null, dao.getSeedTopicWeight("science"))
+    }
+
+    @Test
+    fun permanentRoomBlocklistOverridesPreviousLikeAndUnblockRestores() = runBlocking {
+        subscriptionDao.subscriptions = listOf(SubscriptionEntity("UCX", "Creator X"))
+        val liked = clip("likedX", "UCX", "Liked clip")
+        val fresh = clip("freshX", "UCX", "Fresh clip")
+        source.channelShorts["UCX"] = listOf(liked, fresh)
+        engine.setLike(liked)
+
+        engine.blockChannel("UCX", "Creator X")
+        assertTrue("UCX" in dao.getBlockedChannelIds())
+
+        val blockedFeed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
+        assertFalse(blockedFeed.any { it.channelId == "UCX" })
+
+        engine.unblockChannel("UCX")
+        assertFalse("UCX" in dao.getBlockedChannelIds())
+
+        val restoredFeed = fetch(settings = UserSettings(likedShortIds = setOf(liked.id)))
+        assertTrue(restoredFeed.any { it.id == "freshX" })
+    }
+
+    @Test
+    fun channelWeightBoostPrioritizesCreatorInRoundRobin() = runBlocking {
+        subscriptionDao.subscriptions = listOf(
+            SubscriptionEntity("UC1", "Creator One"),
+            SubscriptionEntity("UC2", "Creator Two")
+        )
+        source.channelShorts["UC1"] = listOf(clip("a1", "UC1"), clip("a2", "UC1"), clip("a3", "UC1"))
+        source.channelShorts["UC2"] = listOf(clip("b1", "UC2"), clip("b2", "UC2"), clip("b3", "UC2"))
+
+        // Two full watches push UC2 weight to 2.0 (double-slot priority threshold)
+        engine.recordWatch(clip("w1", "UC2"), completionPercent = 95.0, watchedMs = 10_000L)
+        engine.recordWatch(clip("w2", "UC2"), completionPercent = 95.0, watchedMs = 10_000L)
+
+        val feed = fetch(count = 4)
+        assertEquals(listOf("b1", "b2", "a1", "b3"), feed.map { it.id })
     }
 }

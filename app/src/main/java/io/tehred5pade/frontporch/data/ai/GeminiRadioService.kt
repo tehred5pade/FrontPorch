@@ -59,7 +59,7 @@ object GeminiRadioService {
         }
         val liked = likedSongs.take(40)
         val disliked = dislikedSongs.take(40)
-        val recent = recentSongs.take(40)
+        val recent = recentSongs.take(90)
 
         val prompt = buildString {
             append("Recommend ${count.coerceIn(1, 40)} real songs I will probably like.\n\n")
@@ -252,8 +252,15 @@ object GeminiRadioService {
         // song, heard once).
         val seenSongTitles = mutableSetOf<String>()
         return tracks.filter { track ->
-            val key = SongFeedback.songTitleKey(track.title, track.artist)
-            key.isBlank() || seenSongTitles.add(key)
+            val keys = SongFeedback.titleKeyCandidates(track.title, track.artist)
+            if (keys.isEmpty()) {
+                true
+            } else if (keys.any { it in seenSongTitles }) {
+                false
+            } else {
+                seenSongTitles.addAll(keys)
+                true
+            }
         }
     }
 

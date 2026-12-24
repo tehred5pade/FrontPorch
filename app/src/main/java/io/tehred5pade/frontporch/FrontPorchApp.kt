@@ -341,6 +341,9 @@ private var cachedPlayerVisitorData: String? = null
 @Volatile
 private var cachedPlayerCookie: String? = null
 
+@Volatile
+private var playerSessionFetchedAtMs: Long = 0L
+
 // When the sw.js_data session fetch fails we used to retry it on EVERY Short
 // resolve, re-paying up to the 7s call timeout per Short for the whole
 // session. Remember the failure briefly instead: fall back to the static
@@ -348,6 +351,7 @@ private var cachedPlayerCookie: String? = null
 @Volatile
 private var playerSessionFailedAtMs: Long = 0L
 private const val PLAYER_SESSION_FAILURE_COOLDOWN_MS = 60_000L
+private const val PLAYER_SESSION_TTL_MS = 15 * 60_000L
 
 // Last-resort token if the sw.js_data fetch below fails. It was previously the
 // *initial* cached value, which meant the real session fetch never ran and every
@@ -367,10 +371,15 @@ internal fun cachedPlayerSession(): Pair<String?, String?> =
     cachedPlayerVisitorData to cachedPlayerCookie
 
 internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, String?> {
-    cachedPlayerVisitorData?.let { return it to cachedPlayerCookie }
+    val cachedVisitor = cachedPlayerVisitorData
+    if (cachedVisitor != null &&
+        System.currentTimeMillis() - playerSessionFetchedAtMs < PLAYER_SESSION_TTL_MS
+    ) {
+        return cachedVisitor to cachedPlayerCookie
+    }
     val failedAt = playerSessionFailedAtMs
     if (failedAt > 0L && System.currentTimeMillis() - failedAt < PLAYER_SESSION_FAILURE_COOLDOWN_MS) {
-        return FALLBACK_PLAYER_VISITOR to null
+        return (cachedPlayerVisitorData ?: FALLBACK_PLAYER_VISITOR) to cachedPlayerCookie
     }
     val result = runCatching {
         val request = okhttp3.Request.Builder()
@@ -392,18 +401,32 @@ internal fun fetchPlayerSession(okHttpClient: OkHttpClient): Pair<String?, Strin
             if (!visitor.isNullOrBlank()) {
                 cachedPlayerVisitorData = visitor
                 cachedPlayerCookie = cookie
+                playerSessionFetchedAtMs = System.currentTimeMillis()
                 visitor to cookie
             } else {
                 FALLBACK_PLAYER_VISITOR to cookie
             }
         }
     }.getOrDefault(FALLBACK_PLAYER_VISITOR to null)
-    if (cachedPlayerVisitorData == null) {
+    if (cachedPlayerVisitorData == null || playerSessionFetchedAtMs == 0L) {
         playerSessionFailedAtMs = System.currentTimeMillis()
     } else {
         playerSessionFailedAtMs = 0L
     }
     return result
+}
+
+/**
+ * Drops the cached player session so the next fetch refetches it. Called
+ * after googlevideo 403s, which usually mean the cached visitor/cookie pair
+ * has gone stale; without this every load in the process keeps failing
+ * with the same bad headers.
+ */
+internal fun invalidatePlayerSession() {
+    cachedPlayerVisitorData = null
+    cachedPlayerCookie = null
+    playerSessionFetchedAtMs = 0L
+    playerSessionFailedAtMs = 0L
 }
 
 /**
