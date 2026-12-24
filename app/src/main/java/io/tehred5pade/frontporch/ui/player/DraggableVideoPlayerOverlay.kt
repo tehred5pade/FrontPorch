@@ -589,18 +589,27 @@ fun DraggableVideoPlayerOverlay(
                         // Lay the player out once at the expanded size, report the current
                         // (smaller) size to the bar, and pin it to the top-left. The
                         // graphicsLayer then scales it down without ever reallocating the
-                        // video surface.
+                        // video surface. Once fully docked (p >= 0.99) switch to measuring
+                        // at the mini size with unit scale: a one-time realloc at dock
+                        // time, but the surface's hit area shrinks to the visible thumb
+                        // instead of keeping expanded-size bounds that swallow feed
+                        // drags (breaking pull-to-refresh) above the mini player.
                         .layout { measurable, constraints ->
+                            val docked = p >= 0.99f
+                            val measureW = if (docked) with(density) { currentVideoWidth.roundToPx() } else fixedVideoWidthPx
+                            val measureH = if (docked) with(density) { currentVideoHeight.roundToPx() } else fixedVideoHeightPx
                             val placeable = measurable.measure(
-                                Constraints.fixed(fixedVideoWidthPx, fixedVideoHeightPx)
+                                Constraints.fixed(measureW, measureH)
                             )
                             layout(constraints.maxWidth, constraints.maxHeight) {
                                 placeable.place(0, 0)
                             }
                         }
                         .graphicsLayer {
-                            scaleX = videoScale
-                            scaleY = videoScale
+                            val docked = p >= 0.99f
+                            val dockScale = if (docked) 1f else videoScale
+                            scaleX = dockScale
+                            scaleY = dockScale
                             transformOrigin = TransformOrigin(0f, 0f)
                         }
                 ) {

@@ -338,10 +338,11 @@ class SubscriptionFeedService(
             val durationMap = if (needsDuration) innerTubeEntries.associate { it.videoId to it.durationSeconds } else emptyMap()
             val enriched = xml.entries.map { entry ->
                 val existingDuration = feedDao?.getDurationForVideo(entry.videoId) ?: 0
+                val freshDuration = durationMap[entry.videoId] ?: 0
                 val duration = when {
                     entry.durationSeconds > 0 -> entry.durationSeconds
-                    existingDuration > 0 -> existingDuration
-                    else -> durationMap[entry.videoId] ?: 0
+                    freshDuration > 0 -> freshDuration
+                    else -> existingDuration
                 }
                 if (duration != entry.durationSeconds) entry.copy(durationSeconds = duration) else entry
             }
@@ -437,7 +438,14 @@ class SubscriptionFeedService(
                 ?: return@mapNotNull null
             val rawTitle = titleRegex.find(entry)?.groupValues?.getOrNull(1).orEmpty()
             val publishedIso = publishedRegex.find(entry)?.groupValues?.getOrNull(1).orEmpty()
-            val epochMs = runCatching { Instant.parse(publishedIso).toEpochMilli() }.getOrDefault(0L)
+            val epochMs = runCatching { Instant.parse(publishedIso).toEpochMilli() }.getOrElse {
+            runCatching {
+                java.time.ZonedDateTime.parse(
+                    publishedIso,
+                    java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME
+                ).toInstant().toEpochMilli()
+            }.getOrDefault(0L)
+        }
             val views = viewsRegex.find(entry)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: -1L
             val durationSeconds = durationRegex.find(entry)?.groupValues?.getOrNull(1)
                 ?.toIntOrNull() ?: 0
@@ -767,8 +775,14 @@ class SubscriptionFeedService(
                     if (text.contains("view", ignoreCase = true)) {
                         views = parseViewCountText(text)
                     }
-                    val ageCandidate = text.substringAfter("·", "").trim()
-                    if (ageCandidate.endsWith("ago")) ageText = ageCandidate
+                    val trimmedText = text.trim()
+                    val ageCandidate = when {
+                        trimmedText.endsWith("ago", ignoreCase = true) -> trimmedText
+                        trimmedText.contains("·") -> trimmedText.substringAfter("·").trim().substringAfter("•").trim()
+                        trimmedText.contains("•") -> trimmedText.substringAfter("•").trim()
+                        else -> ""
+                    }
+                    if (ageCandidate.endsWith("ago", ignoreCase = true)) ageText = ageCandidate
                 }
             }
         }
@@ -833,19 +847,34 @@ class SubscriptionFeedService(
         )
     }
 
-    /** Sums "1 hour 2 minutes 3 seconds"-style durations from lockup accessibility text. */
-    private fun parseAccessibilityDuration(accessibilityText: String): Int {
+    /**
+     * Parses "1 hour, 2 minutes, 3 seconds"-style durations from lockup
+     * accessibility text ("<title> - <duration> - <channel> - ..."). Only the
+     * duration segment is summed when one is identifiable: summing the whole
+     * string also counted numbers in the title itself ("10 Minutes of Prayer
+     * - 22 minutes, 48 seconds" incorrectly added the title's 10 minutes).
+     */
+    internal fun parseAccessibilityDuration(accessibilityText: String): Int {
         if (accessibilityText.isBlank()) return 0
-        var total = 0
-        for (match in Regex("""(\d+)\s*(hours?|minutes?|seconds?)""").findAll(accessibilityText)) {
-            val value = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
-            total += when (match.groupValues[2]) {
-                "hour", "hours" -> value * 3600
-                "minute", "minutes" -> value * 60
-                else -> value
+        fun sumMatches(text: String): Int {
+            var total = 0
+            for (match in Regex("""(\d+)\s*(hours?|minutes?|seconds?)""", RegexOption.IGNORE_CASE).findAll(text)) {
+                val value = match.groupValues.getOrNull(1)?.toIntOrNull() ?: continue
+                total += when (match.groupValues[2].lowercase()) {
+                    "hour", "hours" -> value * 3600
+                    "minute", "minutes" -> value * 60
+                    else -> value
+                }
             }
+            return total
         }
-        return total
+        val durationSegment = accessibilityText.split(" - ").firstOrNull { segment ->
+            segment
+                .replace(Regex("""\d+\s*(hours?|minutes?|seconds?)""", RegexOption.IGNORE_CASE), "")
+                .replace(Regex("""[\s,:]"""), "")
+                .isEmpty()
+        }
+        return if (durationSegment != null) sumMatches(durationSegment) else sumMatches(accessibilityText)
     }
 
     /**
@@ -1051,11 +1080,16 @@ fun formatDurationSeconds(totalSeconds: Int): String {
 fun formatRelativeTime(publishedEpochMs: Long): String {
     if (publishedEpochMs <= 0L) return ""
     val diff = Duration.between(Instant.ofEpochMilli(publishedEpochMs), Instant.now())
+    if (diff.isNegative) return ""
     val minutes = diff.toMinutes()
+    val hours = diff.toHours()
+    val days = diff.toDays()
     return when {
         minutes < 60 -> "${minutes.coerceAtLeast(1)}m ago"
-        minutes < 60 * 24 -> "${diff.toHours()}h ago"
-        minutes < 60 * 24 * 30 -> "${diff.toDays()}d ago"
-        else -> "${diff.toDays() / 30}mo ago"
+        hours < 24 -> "${hours}h ago"
+        days < 7 -> "${days}d ago"
+        days < 30 -> "${days / 7}w ago"
+        days < 365 -> "${days / 30}mo ago"
+        else -> "${days / 365}y ago"
     }
 }
