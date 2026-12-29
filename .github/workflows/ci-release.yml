@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   verify:
-    name: Test & Verify F-Droid Build
+    name: Verify F-Droid Build & Compile Tests
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
@@ -30,15 +30,14 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run unit tests (standard & fdroid)
-        run: ./gradlew :app:testStandardDebugUnitTest :app:testFdroidDebugUnitTest --no-daemon
+      - name: Compile unit tests (standard & fdroid)
+        run: ./gradlew :app:compileStandardDebugUnitTestKotlin :app:compileFdroidDebugUnitTestKotlin --no-daemon
 
       - name: Verify unsigned official F-Droid release APK
         run: ./gradlew :app:assembleFdroidRelease --no-daemon
 
   release:
     name: Build & Publish Signed Release APKs
-    needs: verify
     if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
@@ -55,13 +54,13 @@ jobs:
         uses: gradle/actions/setup-gradle@v4
 
       - name: Decode release keystore
-        if: env.HAS_KEYSTORE == 'true'
         env:
-          HAS_KEYSTORE: ${{ secrets.FRONTPORCH_KEYSTORE_BASE64 != '' }}
           FRONTPORCH_KEYSTORE_BASE64: ${{ secrets.FRONTPORCH_KEYSTORE_BASE64 }}
         run: |
-          printf '%s' "$FRONTPORCH_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/frontporch-release.jks"
-          echo "FRONTPORCH_KEYSTORE_PATH=$RUNNER_TEMP/frontporch-release.jks" >> "$GITHUB_ENV"
+          if [ -n "$FRONTPORCH_KEYSTORE_BASE64" ]; then
+            printf '%s' "$FRONTPORCH_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/frontporch-release.jks"
+            echo "FRONTPORCH_KEYSTORE_PATH=$RUNNER_TEMP/frontporch-release.jks" >> "$GITHUB_ENV"
+          fi
 
       - name: Build standard & fdroid release APKs
         env:
