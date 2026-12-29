@@ -41,6 +41,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -3529,18 +3530,67 @@ class MainActivity : ComponentActivity() {
                             }
                     }
 
-                // Frosted status bar overlay in portrait mode
+                val newVideos = feedNewVideos
+                val hasNewVideos = newVideos?.visible == true
+                val showNewVideosNotch = (feedIsRefreshing || hasNewVideos) &&
+                    showStatusBar &&
+                    !isWatchRoute &&
+                    feedSelectionBar == null &&
+                    tabs.getOrNull(pagerState.currentPage) == AppTab.SUBSCRIPTIONS
+
+                val notchReveal by animateFloatAsState(
+                    targetValue = if (showNewVideosNotch) 1f else 0f,
+                    animationSpec = tween(durationMillis = 320, easing = FastOutSlowInEasing),
+                    label = "newVideosNotchReveal"
+                )
+                val notchExpand by animateFloatAsState(
+                    targetValue = if (hasNewVideos && showNewVideosNotch) 1f else 0f,
+                    animationSpec = tween(durationMillis = 360, easing = FastOutSlowInEasing),
+                    label = "newVideosNotchExpand"
+                )
+
+                val notchTabHeight = 36.dp * notchReveal
+                val notchTabWidth = lerp(56.dp, 160.dp, notchExpand)
+                val notchShoulderWidth = lerp(26.dp, 34.dp, notchExpand)
+                val notchBottomRadius = lerp(16.dp, 14.dp, notchExpand)
+
+                // Frosted status bar overlay in portrait mode. When refreshing or showing
+                // New Videos on the Subscriptions tab, its bottom edge morphs seamlessly
+                // downward into a flared tab with a flat bottom — no double tint or seam.
                 if (showStatusBar) {
+                    val density = LocalDensity.current
+                    val notchShape = remember(
+                        statusBarTop,
+                        notchTabWidth,
+                        notchTabHeight,
+                        notchShoulderWidth,
+                        notchBottomRadius,
+                        notchReveal
+                    ) {
+                        if (notchReveal <= 0.001f) {
+                            androidx.compose.ui.graphics.RectangleShape
+                        } else {
+                            with(density) {
+                                statusBarNotchShape(
+                                    statusBarHeightPx = statusBarTop.toPx(),
+                                    tabWidthPx = notchTabWidth.toPx(),
+                                    tabHeightPx = notchTabHeight.toPx(),
+                                    shoulderWidthPx = notchShoulderWidth.toPx(),
+                                    bottomCornerRadiusPx = notchBottomRadius.toPx()
+                                )
+                            }
+                        }
+                    }
                     Box(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
                             .fillMaxWidth()
-                            .height(statusBarTop)
+                            .height(statusBarTop + notchTabHeight)
                             .zIndex(2f)
                             .frostedGlass(
                                 hazeState = if (isTvByConfig) null else hazeState,
                                 glassStyle = if (isTvByConfig) null else sharedGlassStyle,
-                                shape = androidx.compose.ui.graphics.RectangleShape,
+                                shape = notchShape,
                                 elevation = 10.dp
                             )
                     )
@@ -3645,22 +3695,16 @@ class MainActivity : ComponentActivity() {
                     )
                 }
 
-                // New-videos / refresh progress indicator under the status bar.
-                val newVideos = feedNewVideos
-                val hasNewVideos = newVideos?.visible == true
-                if (
-                    (feedIsRefreshing || hasNewVideos) &&
-                    showStatusBar &&
-                    !isWatchRoute &&
-                    feedSelectionBar == null &&
-                    tabs.getOrNull(pagerState.currentPage) == AppTab.SUBSCRIPTIONS
-                ) {
+                // New-videos / refresh progress content positioned inside the morphed status bar notch.
+                if (notchReveal > 0.001f && showStatusBar) {
                     NewVideosStatusBarOverlay(
                         isRefreshing = feedIsRefreshing,
                         hasNewVideos = hasNewVideos,
-                        statusBarHeight = statusBarTop + 4.dp,
-                        hazeState = hazeState,
-                        glassStyle = sharedGlassStyle,
+                        statusBarHeight = statusBarTop,
+                        tabWidth = notchTabWidth,
+                        tabHeight = notchTabHeight,
+                        revealProgress = notchReveal,
+                        expandProgress = notchExpand,
                         onReveal = { newVideos?.onReveal() },
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -4123,85 +4167,42 @@ class MainActivity : ComponentActivity() {
 }
 
 /**
- * A "New" pill that rises from under the status bar and morphs into it. Its sides slope
- * outward as it merges, so the join flows toward the display edges instead of pinching back
- * into the pill. The temporary glass fades out at the end, leaving the real status bar with
- * "New" on top — no double tint or visible seam. Tapping reveals the new videos.
- */
-/**
- * A frosted glass indicator that stays tucked just under the status bar.
- * When refreshing, it shows a progress circle. When new videos are available,
- * it expands into a pill with bottom corners curving down (matching the status bar arch).
+ * Interactive content (refresh spinner or "New Videos" button) seated directly inside the
+ * status bar's morphed notch. The frosted glass background itself is rendered by the status
+ * bar overlay via [statusBarNotchShape] so there is no double tint or seam.
  */
 @Composable
 private fun NewVideosStatusBarOverlay(
     isRefreshing: Boolean,
     hasNewVideos: Boolean,
     statusBarHeight: Dp,
-    hazeState: HazeState,
-    glassStyle: HazeStyle,
+    tabWidth: Dp,
+    tabHeight: Dp,
+    revealProgress: Float,
+    expandProgress: Float,
     onReveal: (() -> Unit)?,
     modifier: Modifier = Modifier
 ) {
-    val morph = remember { Animatable(0f) }
-    LaunchedEffect(hasNewVideos) {
-        if (hasNewVideos) {
-            morph.animateTo(1f, animationSpec = tween(durationMillis = 420, easing = FastOutSlowInEasing))
-        } else {
-            morph.snapTo(0f)
-        }
-    }
-    val progress by morph.asState()
-
-    val topPadding = statusBarHeight + 6.dp
-
-    BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
-        val expandedWidth = minOf(maxWidth - 32.dp, 200.dp)
-        val width = lerp(40.dp, expandedWidth, progress)
-        val height = 40.dp
-        
-        val topRadiusPx = with(LocalDensity.current) { 24.dp.toPx() } * progress
-        val archDepth = with(LocalDensity.current) { 10.dp.toPx() } * progress
-        val shape = if (progress == 0f) {
-            CircleShape
-        } else {
-            archedBarShape(archDepth, topRadiusPx, flipArch = true)
-        }
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = topPadding)
-                .width(width)
-                .height(height)
-                .shadow(
-                    elevation = 6.dp,
-                    shape = shape,
-                    ambientColor = Color.Black.copy(alpha = 0.25f),
-                    spotColor = Color.Black.copy(alpha = 0.25f)
-                )
-                .clip(shape)
-                .hazeEffect(state = hazeState, style = glassStyle)
-                .background(MaterialTheme.colorScheme.surfaceContainer.copy(alpha = 0.62f))
-        )
-
-        Box(
-            modifier = Modifier
-                .align(Alignment.TopCenter)
-                .padding(top = topPadding)
-                .width(width)
-                .height(height)
-                .clickable(
-                    enabled = hasNewVideos,
-                    indication = null,
-                    interactionSource = remember { MutableInteractionSource() }
-                ) { onReveal?.invoke() },
-            contentAlignment = Alignment.Center
-        ) {
+    Box(
+        modifier = modifier
+            .padding(top = statusBarHeight)
+            .width(tabWidth)
+            .height(tabHeight)
+            .clickable(
+                enabled = hasNewVideos,
+                indication = null,
+                interactionSource = remember { MutableInteractionSource() }
+            ) { onReveal?.invoke() },
+        contentAlignment = Alignment.Center
+    ) {
+        if (revealProgress > 0.35f) {
+            val contentAlpha = ((revealProgress - 0.35f) / 0.65f).coerceIn(0f, 1f)
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
-                modifier = Modifier.padding(horizontal = 12.dp)
+                modifier = Modifier
+                    .graphicsLayer { alpha = contentAlpha }
+                    .padding(horizontal = 12.dp)
             ) {
                 if (isRefreshing && !hasNewVideos) {
                     CircularProgressIndicator(
@@ -4209,11 +4210,11 @@ private fun NewVideosStatusBarOverlay(
                         strokeWidth = 2.dp,
                         color = MaterialTheme.colorScheme.onSurface
                     )
-                } else if (hasNewVideos) {
+                } else if (hasNewVideos || expandProgress > 0.2f) {
                     Icon(
                         imageVector = Icons.Default.ArrowUpward,
                         contentDescription = "New videos available",
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(15.dp),
                         tint = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
@@ -4295,24 +4296,59 @@ private fun StartupUpdateDialog(
     )
 }
 
-private fun archedBarShape(
-    archDepth: Float,
-    topCornerRadius: Float,
-    flipArch: Boolean = false
+/**
+ * Single continuous shape for the status bar plus a centered hanging notch. The left and
+ * right shoulders flare smoothly (horizontally tangent) into the bottom edge of the status
+ * bar, and the bottom edge of the notch is strictly flat with rounded bottom corners.
+ */
+private fun statusBarNotchShape(
+    statusBarHeightPx: Float,
+    tabWidthPx: Float,
+    tabHeightPx: Float,
+    shoulderWidthPx: Float,
+    bottomCornerRadiusPx: Float
 ): Shape = GenericShape { size, _ ->
     val w = size.width
     val h = size.height
-    val r = minOf(topCornerRadius, w / 2f, h)
+    val barY = statusBarHeightPx.coerceIn(0f, h)
+    val effectiveTabH = (h - barY).coerceAtMost(tabHeightPx.coerceAtLeast(0f))
 
-    moveTo(0f, r)
-    quadraticTo(0f, 0f, r, 0f)
-    lineTo(w - r, 0f)
-    quadraticTo(w, 0f, w, r)
-    lineTo(w, h)
-    // Default: bottom edge bulges downward (status-bar arch). Flipped: the
-    // bottom edge scoops upward so the New Videos pill flows up into the
-    // status bar instead of bulging away from it.
-    quadraticTo(w / 2f, if (flipArch) h - archDepth else h + archDepth, 0f, h)
+    moveTo(0f, 0f)
+    lineTo(w, 0f)
+    lineTo(w, barY)
+
+    if (effectiveTabH <= 0.5f || tabWidthPx <= 0.5f) {
+        lineTo(0f, barY)
+        close()
+        return@GenericShape
+    }
+
+    val cx = w / 2f
+    val halfTabW = (tabWidthPx / 2f).coerceAtMost(cx)
+    val shoulderW = shoulderWidthPx.coerceIn(0f, (cx - halfTabW).coerceAtLeast(0f))
+    val rightShoulderEnd = cx + halfTabW + shoulderW
+    val leftShoulderStart = cx - halfTabW - shoulderW
+    val rightTabX = cx + halfTabW
+    val leftTabX = cx - halfTabW
+    val bottomY = barY + effectiveTabH
+    val br = bottomCornerRadiusPx.coerceIn(0f, minOf(halfTabW, effectiveTabH * 0.6f))
+
+    lineTo(rightShoulderEnd, barY)
+    // Right shoulder: leaves the status bar horizontally and sweeps down into the flat bottom.
+    cubicTo(
+        rightShoulderEnd - shoulderW * 0.52f, barY,
+        rightTabX + shoulderW * 0.08f, bottomY,
+        rightTabX - br, bottomY
+    )
+    // Flat horizontal bottom edge.
+    lineTo(leftTabX + br, bottomY)
+    // Left shoulder: leaves the flat bottom horizontally and sweeps up into the status bar.
+    cubicTo(
+        leftTabX - shoulderW * 0.08f, bottomY,
+        leftShoulderStart + shoulderW * 0.52f, barY,
+        leftShoulderStart, barY
+    )
+    lineTo(0f, barY)
     close()
 }
 
