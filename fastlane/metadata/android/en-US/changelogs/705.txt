@@ -1,0 +1,4 @@
+- Fixed auto-delete bug where finishing a downloaded video also deleted the next downloaded video in the playlist
+- Respected the Auto-Delete Video Downloads toggle in Settings when videos finish playing
+- Added an official F-Droid build flavor without the GitHub self-updater permission
+- Updated release signing configuration and Fastlane metadata for F-Droid

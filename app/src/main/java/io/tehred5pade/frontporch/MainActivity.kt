@@ -183,6 +183,7 @@ import io.tehred5pade.frontporch.data.video.VideoMetadataRepository
 import okhttp3.Request
 import java.io.File
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import io.tehred5pade.frontporch.service.PlaybackQueueController
 import io.tehred5pade.frontporch.service.PlaybackSessionHolder
 import io.tehred5pade.frontporch.service.QueueVideoItem
@@ -487,7 +488,12 @@ class MainActivity : ComponentActivity() {
         val downloadedDao = database.downloadedVideoDao()
         val feedService = SubscriptionFeedService(app.apiHttpClient, cachedFeedDao, downloadedDao)
         val feedCacheStore = FeedCacheStore(applicationContext)
-        val watchProgressRepository = WatchProgressRepository(database.watchHistoryDao(), database.downloadedVideoDao())
+        val watchProgressRepository = WatchProgressRepository(
+            dao = database.watchHistoryDao(),
+            downloadedVideoDao = database.downloadedVideoDao(),
+            shouldAutoDelete = { settingsRepository.settingsFlow.first().autoDeleteUnavailableDownloads },
+            context = applicationContext
+        )
 
         enableEdgeToEdge()
         setContent {
@@ -766,10 +772,11 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
-            // Automatic update check on launch. Only a newer GitHub release is surfaced;
-            // being up to date stays silent so startup isn't interrupted every time.
+            // Automatic update check on launch (disabled in F-Droid builds). Only a newer GitHub
+            // release is surfaced; being up to date stays silent so startup isn't interrupted.
             var startupUpdate by remember { mutableStateOf<ReleaseInfo?>(null) }
             LaunchedEffect(Unit) {
+                if (!BuildConfig.ENABLE_SELF_UPDATER) return@LaunchedEffect
                 if (!AppUpdater.isAutoCheckEnabled(context)) return@LaunchedEffect
                 when (val result = AppUpdater.checkForUpdates(context)) {
                     is UpdateCheckResult.UpdateAvailable -> startupUpdate = result.release

@@ -1,5 +1,8 @@
 package io.tehred5pade.frontporch.data.local
 
+import android.content.Context
+import android.net.Uri
+import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -7,6 +10,8 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
+import java.io.File
+import java.net.URI
 
 /**
  * Stores how far the user has watched each video and restores that position when the video
@@ -15,9 +20,11 @@ import kotlinx.coroutines.launch
  */
 class WatchProgressRepository(
     private val dao: WatchHistoryDao,
-    private val downloadedVideoDao: DownloadedVideoDao? = null
+    private val downloadedVideoDao: DownloadedVideoDao? = null,
+    private val shouldAutoDelete: suspend () -> Boolean = { true },
+    private val context: Context? = null,
+    private val scope: CoroutineScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 ) {
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     /**
      * Watched fraction (0..1) per video, keyed by videoId. Drives the progress bar drawn on
@@ -63,14 +70,15 @@ class WatchProgressRepository(
         durationMs: Long,
         positionMs: Long,
         thumbnailUrl: String = if (videoId.length == 11) "https://img.youtube.com/vi/$videoId/0.jpg" else "",
-        isPlaybackEnding: Boolean = false
+        isPlaybackEnding: Boolean = false,
+        isCompleted: Boolean = false
     ) {
         if (videoId.isBlank()) return
 
         val safeDuration = durationMs.coerceAtLeast(0L)
         val safePosition = positionMs.coerceAtLeast(0L)
         val positionToStore = if (
-            safeDuration > 0L && safePosition >= safeDuration - COMPLETION_SLACK_MS
+            isCompleted || (safeDuration > 0L && safePosition >= safeDuration - COMPLETION_SLACK_MS)
         ) {
             0L
         } else {
@@ -91,25 +99,59 @@ class WatchProgressRepository(
             )
             // Auto-delete the downloaded file ONLY when playback is stopping/exiting
             // AND watch progress reached >= 90% or completed. Never delete while actively watching!
-            if (isPlaybackEnding && safeDuration > 0L && (safePosition.toFloat() / safeDuration.toFloat() >= 0.90f || positionToStore == 0L)) {
+            if (shouldAutoDeleteDownload(isPlaybackEnding, isCompleted, safeDuration, safePosition)) {
                 downloadedVideoDao?.setWatched(videoId, true)
-                downloadedVideoDao?.getDownloadedVideo(videoId)?.let { entity ->
-                    runCatching {
-                        val path = entity.localVideoPath
-                        if (path.isNotBlank()) {
-                            val uri = android.net.Uri.parse(path)
-                            if (uri.scheme == "file" || path.startsWith("/")) {
-                                java.io.File(uri.path ?: path).delete()
-                            }
-                        }
+                if (shouldAutoDelete()) {
+                    downloadedVideoDao?.getDownloadedVideo(videoId)?.let { entity ->
+                        deleteLocalMediaFile(entity.localVideoPath, context)
+                        entity.localThumbnailPath?.let { deleteLocalMediaFile(it, context) }
+                        downloadedVideoDao.deleteById(videoId)
                     }
-                    downloadedVideoDao.deleteById(videoId)
                 }
             }
         }
     }
 
-    private companion object {
+    internal companion object {
         const val COMPLETION_SLACK_MS = 5_000L
+        const val AUTO_DELETE_THRESHOLD = 0.90f
+
+        internal fun shouldAutoDeleteDownload(
+            isPlaybackEnding: Boolean,
+            isCompleted: Boolean,
+            durationMs: Long,
+            positionMs: Long
+        ): Boolean {
+            if (!isPlaybackEnding) return false
+            if (isCompleted) return true
+            if (durationMs <= 0L || positionMs <= 0L) return false
+            val reachedThreshold = positionMs.toFloat() / durationMs.toFloat() >= AUTO_DELETE_THRESHOLD
+            val withinCompletionSlack = positionMs >= durationMs - COMPLETION_SLACK_MS
+            return reachedThreshold || withinCompletionSlack
+        }
+
+        internal fun deleteLocalMediaFile(rawPath: String, context: Context? = null) {
+            if (rawPath.isBlank()) return
+            runCatching {
+                when {
+                    rawPath.startsWith("content://") -> {
+                        if (context != null) {
+                            val uri = Uri.parse(rawPath)
+                            runCatching { context.contentResolver.delete(uri, null, null) }
+                            runCatching { DocumentFile.fromSingleUri(context, uri)?.delete() }
+                        }
+                    }
+                    rawPath.startsWith("file://") -> {
+                        val path = runCatching { URI(rawPath).path }.getOrNull()
+                            ?: rawPath.removePrefix("file://")
+                        if (path.isNotBlank()) File(path).delete()
+                    }
+                    rawPath.startsWith("/") -> {
+                        File(rawPath).delete()
+                    }
+                }
+            }
+        }
     }
 }
+

@@ -1062,7 +1062,6 @@ fun OfflineVideoPlayer(
     // Horizontal swipe-to-seek comes from PlayerGestureOverlay.
     var isGestureScrubbing by remember { mutableStateOf(false) }
     var playbackError by remember(currentVideo.videoId) { mutableStateOf<String?>(null) }
-    val latestVideo by rememberUpdatedState(currentVideo)
 
     val view = LocalView.current
     DisposableEffect(view) {
@@ -1184,8 +1183,13 @@ fun OfflineVideoPlayer(
         }
     }
 
-    // When the current downloaded video ends, mark watched and close back to downloads tab
+    // When the current downloaded video ends, mark watched and advance to the next video (or close)
     DisposableEffect(exoPlayer) {
+        // Bind to the specific video this exoPlayer instance was created for; never read a
+        // rememberUpdatedState of currentVideo here, because recomposition updates that state to
+        // the next video before this old player's onDispose runs.
+        val boundVideo = currentVideo
+        var completionSaved = false
         val listener = object : Player.Listener {
             override fun onIsPlayingChanged(playing: Boolean) {
                 isPlaying = playing
@@ -1200,21 +1204,26 @@ fun OfflineVideoPlayer(
 
             override fun onPlaybackStateChanged(playbackState: Int) {
                 if (playbackState == Player.STATE_ENDED) {
+                    if (completionSaved) return
+                    completionSaved = true
                     // Freeze at the end so a late recomposition cannot restart the file.
                     exoPlayer.playWhenReady = false
                     exoPlayer.pause()
-                    val endedVideo = latestVideo
-                    if (endedVideo.videoId !in markedWatchedIds) {
-                        markedWatchedIds.add(endedVideo.videoId)
-                        onMarkVideoWatched(endedVideo.videoId)
+                    if (boundVideo.videoId !in markedWatchedIds) {
+                        markedWatchedIds.add(boundVideo.videoId)
+                        onMarkVideoWatched(boundVideo.videoId)
                     }
+                    val endedDurationMs = exoPlayer.duration
+                        .takeIf { it > 0L }
+                        ?: (boundVideo.durationSeconds.toLong() * 1000L).coerceAtLeast(0L)
                     watchProgressRepository.save(
-                        videoId = endedVideo.videoId,
-                        title = endedVideo.title,
-                        channelTitle = endedVideo.channelName,
-                        durationMs = exoPlayer.duration.coerceAtLeast(0L),
+                        videoId = boundVideo.videoId,
+                        title = boundVideo.title,
+                        channelTitle = boundVideo.channelName,
+                        durationMs = endedDurationMs,
                         positionMs = 0L,
-                        isPlaybackEnding = true
+                        isPlaybackEnding = true,
+                        isCompleted = true
                     )
                     if (currentIndex < playlist.lastIndex) {
                         currentIndex++
@@ -1226,17 +1235,19 @@ fun OfflineVideoPlayer(
         }
         exoPlayer.addListener(listener)
         onDispose {
-            val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
-            val dur = exoPlayer.duration.coerceAtLeast(0L)
-            if (pos > 0L && dur > 0L) {
-                watchProgressRepository.save(
-                    videoId = latestVideo.videoId,
-                    title = latestVideo.title,
-                    channelTitle = latestVideo.channelName,
-                    durationMs = dur,
-                    positionMs = pos,
-                    isPlaybackEnding = true
-                )
+            if (!completionSaved) {
+                val pos = exoPlayer.currentPosition.coerceAtLeast(0L)
+                val dur = exoPlayer.duration.coerceAtLeast(0L)
+                if (pos > 0L && dur > 0L) {
+                    watchProgressRepository.save(
+                        videoId = boundVideo.videoId,
+                        title = boundVideo.title,
+                        channelTitle = boundVideo.channelName,
+                        durationMs = dur,
+                        positionMs = pos,
+                        isPlaybackEnding = true
+                    )
+                }
             }
             exoPlayer.removeListener(listener)
             // Only stop the holder session if it still points at this player; a
