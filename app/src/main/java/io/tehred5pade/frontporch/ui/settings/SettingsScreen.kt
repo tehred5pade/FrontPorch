@@ -117,6 +117,7 @@ import io.tehred5pade.frontporch.ui.common.InlineMenu
 import io.tehred5pade.frontporch.ui.theme.AppBackgroundTheme
 import io.tehred5pade.frontporch.ui.theme.AppHighlightColor
 import io.tehred5pade.frontporch.ui.theme.AppProgressBarTheme
+import io.tehred5pade.frontporch.BuildConfig
 import io.tehred5pade.frontporch.update.UpdateSettingsSection
 import kotlinx.coroutines.launch
 
@@ -729,9 +730,11 @@ fun SettingsScreen(
         item {
             PlaybackFallbackSettingsCard()
         }
-        item {
-            Spacer(modifier = Modifier.height(8.dp))
-            UpdateSettingsSection()
+        if (BuildConfig.ENABLE_SELF_UPDATER) {
+            item {
+                Spacer(modifier = Modifier.height(8.dp))
+                UpdateSettingsSection()
+            }
         }
     }
 

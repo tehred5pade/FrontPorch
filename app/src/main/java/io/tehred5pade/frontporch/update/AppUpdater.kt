@@ -6,6 +6,7 @@ import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import androidx.core.content.FileProvider
+import io.tehred5pade.frontporch.BuildConfig
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -35,8 +36,9 @@ object AppUpdater {
     private const val KEY_LAST_CHECK_MS = "last_check_ms"
 
     fun isAutoCheckEnabled(context: Context): Boolean =
-        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-            .getBoolean(KEY_AUTO_CHECK_ON_LAUNCH, true)
+        BuildConfig.ENABLE_SELF_UPDATER &&
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .getBoolean(KEY_AUTO_CHECK_ON_LAUNCH, true)
 
     fun setAutoCheckEnabled(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -59,6 +61,9 @@ object AppUpdater {
     }
 
     suspend fun checkForUpdates(context: Context): UpdateCheckResult = withContext(Dispatchers.IO) {
+        if (!BuildConfig.ENABLE_SELF_UPDATER) {
+            return@withContext UpdateCheckResult.UpToDate(getInstalledVersionName(context))
+        }
         try {
             val url = URL(LATEST_RELEASE_API)
             val connection = (url.openConnection() as HttpURLConnection).apply {
@@ -95,7 +100,7 @@ object AppUpdater {
                 for (i in 0 until assets.length()) {
                     val asset = assets.getJSONObject(i)
                     val name = asset.optString("name", "")
-                    if (name.endsWith(".apk", ignoreCase = true)) {
+                    if (name.endsWith(".apk", ignoreCase = true) && !name.contains("fdroid", ignoreCase = true)) {
                         apkUrl = asset.optString("browser_download_url", "")
                         break
                     }

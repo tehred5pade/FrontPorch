@@ -11,3 +11,9 @@
 *.aab
 /app/release/
 /.kotlin/
+/keystore.properties
+*.jks
+*.keystore
+*.p12
+*.bks
+

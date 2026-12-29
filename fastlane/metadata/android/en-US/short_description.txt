@@ -1,1 +1,1 @@
-FrontPorch is an open-source Android application.
+Open-source YouTube, Shorts, Music & Podcasts client with SponsorBlock

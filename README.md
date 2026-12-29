@@ -13,5 +13,4 @@ i used apple podcast for podcast support. apple has a huge library and they dont
 import your newpipe or youtube takeout. imports only support subscribed channels and playlist. system exports will keep channels, playlists, shorts likes and dislikes, subscribed podcasts, and system settings
 
 app has literally 0 permissions and even has measures to block websites from being able to look at phones storage. i dont think youtube will do that but its like 2 lines of code so its there. downloaded videos are stored on the apps own folder so it doesnt need to request permission for downloads. this helps keep the app secured.
-
-i do not know how to upload to izzy yet. will figure that out eventually. 
+ 

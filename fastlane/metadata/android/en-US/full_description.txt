@@ -1,1 +1,12 @@
-FrontPorch is an open-source Android application published via FOSS Deployer.
+FrontPorch is a free, open-source Android client for YouTube, Shorts, Music, PeerTube, and Podcasts with built-in SponsorBlock support.
+
+Features:
+- Ad-free YouTube playback powered by NewPipeExtractor with automatic stream recovery
+- Built-in SponsorBlock skipping for both online streams and downloaded offline videos
+- Fast subscription feeds via RSS with background Innertube fallback
+- Return YouTube Dislike counts, video chapters, and Picture-in-Picture (PiP)
+- Offline video and music downloads with optional auto-delete after watching
+- YouTube Music playback with gapless playback, crossfade, and synced lyrics
+- Podcast discovery, subscriptions, and offline episode downloads
+- Import subscriptions and playlists from NewPipe or Google Takeout, plus full local backup and restore
+- Material 3 interface supporting phones, tablets, Android TV, and Android Auto
