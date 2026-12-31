@@ -1,0 +1,3 @@
+- Fixed subscription feed thumbnails getting stuck blank with the play icon after scrolling, feed refreshes, or brief network hiccups
+- Fixed thumbnail retry logic so cooldown waits no longer exhaust retries and cancelled loads no longer trigger a 30-second ban
+- Aligned thumbnail disk-cache prefetch URLs with feed cards, moved feed/channel thumbnails onto the dedicated image HTTP pool, and wired proxy support into thumbnail and stream HTTP clients

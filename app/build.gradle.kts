@@ -43,8 +43,8 @@ android {
         applicationId = "io.tehred5pade.frontporch"
         minSdk = 26
         targetSdk = 34
-        versionCode = 706
-        versionName = "0.7.6"
+        versionCode = 707
+        versionName = "0.7.7"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }
