@@ -1,0 +1,3 @@
+- Redesigned the New Videos banner to morph seamlessly out of the frosted status bar with a flat bottom edge
+- Fixed Google TV video playback stalling/pausing by enforcing hardware-safe codecs, using SurfaceView on TV, tuning TV buffers & pooled HTTP, and adding automatic stall recovery
+- Cleaned up Google TV Settings: removed download folders, auto-delete downloads, mobile data/download music quality options, speed limit overlay, and non-TV tab toggles
