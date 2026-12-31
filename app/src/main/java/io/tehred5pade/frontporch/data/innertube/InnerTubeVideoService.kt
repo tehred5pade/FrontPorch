@@ -134,7 +134,9 @@ class InnerTubeVideoService(
         fallbackVisitorData: String? = null,
         preferredAudioLanguage: String = "en",
         maxVideoHeight: Int = 2160,
-        targetVideoFps: Int = 0
+        targetVideoFps: Int = 0,
+        allowAv1: Boolean = true,
+        preferHardwareSafeCodecs: Boolean = false
     ): Result<FullVideoDetails> = withContext(Dispatchers.IO) {
         val (scrapedVisitor, sessionCookie) = getSessionVisitorData()
         val activeVisitor = scrapedVisitor ?: fallbackVisitorData
@@ -147,6 +149,8 @@ class InnerTubeVideoService(
         var captions: List<CaptionTrack> = emptyList()
         val candidates = mutableListOf<PlayableCandidate>()
         val errors = mutableListOf<String>()
+        val embeddedUserAgent =
+            "com.google.android.apps.youtube.embeddedplayer.service.jar.app/19.34.35 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004)"
 
         // 1. ANDROID_EMBEDDED_PLAYER client (unauthenticated YouTube embed client)
         queryPlayerClient(
@@ -156,7 +160,7 @@ class InnerTubeVideoService(
             clientName = "ANDROID_EMBEDDED_PLAYER",
             clientVersion = "19.34.35",
             clientId = "56",
-            userAgent = "com.google.android.apps.youtube.embeddedplayer.service.jar.app/19.34.35 (Linux; U; Android 14; en_US; Pixel 8 Build/UQ1A.240205.004)"
+            userAgent = embeddedUserAgent
         ).onSuccess { root ->
             extractMetadata(root)?.let { meta ->
                 title = meta.title
@@ -167,11 +171,18 @@ class InnerTubeVideoService(
             }
             captions = parseCaptionTracks(root)
             root.optJSONObject("streamingData")?.let { sd ->
-                parseAdaptiveStream(sd, preferredAudioLanguage, maxVideoHeight, targetVideoFps)?.let {
-                    candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-adaptive"))
+                parseAdaptiveStream(
+                    streamingData = sd,
+                    preferredAudioLanguage = preferredAudioLanguage,
+                    maxVideoHeight = maxVideoHeight,
+                    targetFps = targetVideoFps,
+                    allowAv1 = allowAv1,
+                    preferHardwareSafeCodecs = preferHardwareSafeCodecs
+                )?.let {
+                    candidates.add(PlayableCandidate(it, embeddedUserAgent, "EMBEDDED-adaptive"))
                 }
                 parseMuxedStream(sd, maxVideoHeight, targetVideoFps)?.let {
-                    candidates.add(PlayableCandidate(it, iosUserAgent, "EMBEDDED-muxed"))
+                    candidates.add(PlayableCandidate(it, embeddedUserAgent, "EMBEDDED-muxed"))
                 }
             }
         }.onFailure { errors.add("EMBEDDED: ${it.message}") }
@@ -259,7 +270,14 @@ class InnerTubeVideoService(
                 }
                 if (captions.isEmpty()) captions = parseCaptionTracks(root)
                 root.optJSONObject("streamingData")?.let { sd ->
-                    parseAdaptiveStream(sd, preferredAudioLanguage, maxVideoHeight, targetVideoFps)?.let {
+                    parseAdaptiveStream(
+                        streamingData = sd,
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        maxVideoHeight = maxVideoHeight,
+                        targetFps = targetVideoFps,
+                        allowAv1 = allowAv1,
+                        preferHardwareSafeCodecs = preferHardwareSafeCodecs
+                    )?.let {
                         candidates.add(PlayableCandidate(it, vrUserAgent, "ANDROID_VR-adaptive"))
                     }
                     parseMuxedStream(sd, maxVideoHeight, targetVideoFps)?.let {
@@ -529,19 +547,23 @@ class InnerTubeVideoService(
         val url: String,
         val height: Int,
         val fps: Int,
-        val bitrate: Int
+        val bitrate: Int,
+        val codecRank: Int = 0
     )
 
     private fun parseAdaptiveStream(
         streamingData: JSONObject,
         preferredAudioLanguage: String = "en",
         maxVideoHeight: Int = 2160,
-        targetFps: Int = 0
+        targetFps: Int = 0,
+        allowAv1: Boolean = true,
+        preferHardwareSafeCodecs: Boolean = false
     ): ResolvedStream.Adaptive? {
         val adaptive = streamingData.optJSONArray("adaptiveFormats") ?: return null
         val cap = if (maxVideoHeight > 0) maxVideoHeight else 2160
         var bestVideo: AdaptiveVideo? = null
         var lowestVideo: AdaptiveVideo? = null
+        var fallbackAv1Video: AdaptiveVideo? = null
         var bestAudioUrl: String? = null
         var bestAudioScore = -1
         var bestAudioBitrate = -1
@@ -559,28 +581,49 @@ class InnerTubeVideoService(
             )
         }
 
+        fun codecRank(mime: String, height: Int): Int = when {
+            !preferHardwareSafeCodecs -> 0
+            // On Google TV, H.264 (avc1) at <= 1080p is universally hardware-decoded without stalls;
+            // VP9 handles 1440p/2160p hardware decode; software AV1 is avoided when !allowAv1.
+            mime.contains("avc1") && height <= 1080 -> 3
+            mime.contains("vp09") || mime.contains("vp9") -> 2
+            mime.contains("avc1") -> 2
+            mime.contains("av01") -> if (allowAv1) 1 else 0
+            else -> 0
+        }
+
         for (i in 0 until adaptive.length()) {
             val item = adaptive.optJSONObject(i) ?: continue
             val url = item.optString("url")
             if (url.isEmpty()) continue
-            val mime = item.optString("mimeType")
+            val mime = item.optString("mimeType").lowercase()
 
             if (mime.startsWith("video/") &&
-                (mime.contains("avc1") || mime.contains("vp09") || mime.contains("av01"))
+                (mime.contains("avc1") || mime.contains("vp09") || mime.contains("vp9") || mime.contains("av01"))
             ) {
                 val height = item.optInt("height", 0)
                 if (height <= 0) continue
+                val isAv1 = mime.contains("av01")
                 val candidate = AdaptiveVideo(
                     url = url,
                     height = height,
                     fps = item.optInt("fps", 0),
-                    bitrate = item.optInt("bitrate", 0)
+                    bitrate = item.optInt("bitrate", 0),
+                    codecRank = codecRank(mime, height)
                 )
+                if (isAv1 && !allowAv1) {
+                    if (height <= cap && (fallbackAv1Video == null || candidate.height > fallbackAv1Video!!.height)) {
+                        fallbackAv1Video = candidate
+                    }
+                    continue
+                }
                 if (lowestVideo == null || height < lowestVideo!!.height) lowestVideo = candidate
                 if (height > cap) continue
                 val current = bestVideo
                 val better = current == null || when {
                     height != current.height -> height > current.height
+                    preferHardwareSafeCodecs && candidate.codecRank != current.codecRank ->
+                        candidate.codecRank > current.codecRank
                     targetFps > 0 && (candidate.fps >= targetFps) != (current.fps >= targetFps) ->
                         candidate.fps >= targetFps
                     else -> candidate.bitrate > current.bitrate
@@ -599,7 +642,7 @@ class InnerTubeVideoService(
         }
         // If every format is above the chosen cap, still play the smallest one rather
         // than leaving the screen black while the fallback resolver runs.
-        val video = bestVideo ?: lowestVideo
+        val video = bestVideo ?: lowestVideo ?: fallbackAv1Video
         return if (video != null && bestAudioUrl != null) {
             ResolvedStream.Adaptive(video.url, bestAudioUrl)
         } else null

@@ -46,6 +46,7 @@ import io.tehred5pade.frontporch.data.prefs.UserSettingsRepository
 import io.tehred5pade.frontporch.ui.theme.AppBackgroundTheme
 import io.tehred5pade.frontporch.ui.theme.AppHighlightColor
 import io.tehred5pade.frontporch.ui.theme.ThemePreferences
+import io.tehred5pade.frontporch.util.isTvDevice
 import kotlin.math.roundToInt
 import okhttp3.Request
 
@@ -112,10 +113,15 @@ class BackgroundPlaybackService : Service() {
 
     private var lastSessionActions: Long = -1L
 
+    private val isTvDevice by lazy { applicationContext.isTvDevice() }
+
     private fun snapshotOf(meta: PlaybackSessionHolder.NowPlayingMeta, artwork: Bitmap?) =
         PostedSnapshot(
             meta.videoId, meta.title, meta.channelName, meta.isPlaying,
-            meta.positionMs / 1_000L, meta.durationMs / 1_000L,
+            // Android TV does not display the notification progress bar; skipping 1 Hz
+            // RemoteViews/bitmap rebuilds avoids unnecessary main-thread allocations during playback.
+            if (isTvDevice) 0L else meta.positionMs / 1_000L,
+            meta.durationMs / 1_000L,
             meta.hasPrevious, meta.hasNext, artwork,
             meta.kind, meta.isLiked, meta.isDisliked,
             themePrefs.getHighlightColor()
