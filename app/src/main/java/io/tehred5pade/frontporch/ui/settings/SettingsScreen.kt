@@ -306,17 +306,19 @@ fun SettingsScreen(
                 onAllowHighResContentChanged = onAllowHighResContentChanged
             )
         }
-        item {
-            AutoDeleteDownloadsSettingsCard(
-                autoDeleteEnabled = userSettings.autoDeleteUnavailableDownloads,
-                onAutoDeleteChanged = onAutoDeleteUnavailableDownloadsChanged
-            )
-        }
-        item {
-            VideoFolderSelectionCard(
-                currentUri = userSettings.videoDownloadTreeUri,
-                onUriSelected = onVideoDownloadUriChanged
-            )
+        if (!isTv) {
+            item {
+                AutoDeleteDownloadsSettingsCard(
+                    autoDeleteEnabled = userSettings.autoDeleteUnavailableDownloads,
+                    onAutoDeleteChanged = onAutoDeleteUnavailableDownloadsChanged
+                )
+            }
+            item {
+                VideoFolderSelectionCard(
+                    currentUri = userSettings.videoDownloadTreeUri,
+                    onUriSelected = onVideoDownloadUriChanged
+                )
+            }
         }
 
         // --- 2. Music Settings ---
@@ -341,11 +343,13 @@ fun SettingsScreen(
                 onAudioNormalizationEnabledChange = onAudioNormalizationChanged
             )
         }
-        item {
-            MusicFolderSelectionCard(
-                currentUri = userSettings.audioDownloadTreeUri,
-                onUriSelected = onAudioDownloadUriChanged
-            )
+        if (!isTv) {
+            item {
+                MusicFolderSelectionCard(
+                    currentUri = userSettings.audioDownloadTreeUri,
+                    onUriSelected = onAudioDownloadUriChanged
+                )
+            }
         }
         item {
             GeminiSettingsCard(
@@ -388,8 +392,8 @@ fun SettingsScreen(
         }
 
         // --- 3. YouTube Shorts settings ---
-        item { SettingsSectionHeader("YouTube Shorts settings") }
         if (!isTv) {
+            item { SettingsSectionHeader("YouTube Shorts settings") }
             item {
                 Surface(
                     color = MaterialTheme.colorScheme.surfaceVariant,
@@ -661,41 +665,43 @@ fun SettingsScreen(
                 }
             }
         }
-        item {
-            Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant,
-                shape = RoundedCornerShape(14.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                Column(modifier = Modifier.padding(16.dp)) {
-                    SettingsText(
-                        text = "Speed & Speed Limit Overlay",
-                        style = MaterialTheme.typography.titleMedium
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    SettingsText(
-                        text = "Show your current speed and the road's speed limit on the Android Auto car display. Uses GPS/vehicle speed and requires location permission; speed limits come from OpenStreetMap.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    Spacer(modifier = Modifier.height(8.dp))
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { setSpeedOverlayEnabled(!userSettings.speedOverlayEnabled) }
-                            .padding(vertical = 4.dp, horizontal = 4.dp)
-                    ) {
+        if (!isTv) {
+            item {
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(modifier = Modifier.padding(16.dp)) {
                         SettingsText(
-                            text = "Show Speed Overlay",
-                            style = MaterialTheme.typography.bodyMedium,
-                            modifier = Modifier.weight(1f)
+                            text = "Speed & Speed Limit Overlay",
+                            style = MaterialTheme.typography.titleMedium
                         )
-                        Switch(
-                            checked = userSettings.speedOverlayEnabled,
-                            onCheckedChange = null
+                        Spacer(modifier = Modifier.height(4.dp))
+                        SettingsText(
+                            text = "Show your current speed and the road's speed limit on the Android Auto car display. Uses GPS/vehicle speed and requires location permission; speed limits come from OpenStreetMap.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable { setSpeedOverlayEnabled(!userSettings.speedOverlayEnabled) }
+                                .padding(vertical = 4.dp, horizontal = 4.dp)
+                        ) {
+                            SettingsText(
+                                text = "Show Speed Overlay",
+                                style = MaterialTheme.typography.bodyMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Switch(
+                                checked = userSettings.speedOverlayEnabled,
+                                onCheckedChange = null
+                            )
+                        }
                     }
                 }
             }
@@ -1157,6 +1163,9 @@ private fun MusicQualitySelector(
     onDismiss: () -> Unit,
     onSelected: (MusicQuality) -> Unit
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         SettingsText(
             text = title,
@@ -1166,7 +1175,9 @@ private fun MusicQualitySelector(
         Box(modifier = Modifier.fillMaxWidth()) {
             OutlinedButton(
                 onClick = onExpand,
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(8.dp)) else Modifier),
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
             ) {
                 Row(
@@ -1196,6 +1207,7 @@ private fun MusicQualitySelector(
                                 onSelected(quality)
                                 onDismiss()
                             },
+                            modifier = if (isTv) Modifier.tvFocusHighlight(shape = RoundedCornerShape(4.dp)) else Modifier,
                             trailingIcon = {
                                 if (quality == selected) {
                                     Icon(Icons.Default.Check, contentDescription = null)
@@ -1228,6 +1240,9 @@ fun MusicQualityCard(
     audioNormalizationEnabled: Boolean = false,
     onAudioNormalizationEnabledChange: (Boolean) -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val isTv = remember(context) { context.isTvDevice() }
+
     var wifiStreamExpanded by remember { mutableStateOf(false) }
     var wifiDownloadExpanded by remember { mutableStateOf(false) }
     var mobileStreamExpanded by remember { mutableStateOf(false) }
@@ -1243,72 +1258,87 @@ fun MusicQualityCard(
             modifier = Modifier.padding(16.dp)
         ) {
             SettingsText(
-                text = "Music Stream & Download Quality",
+                text = if (isTv) "Music Stream Quality" else "Music Stream & Download Quality",
                 style = MaterialTheme.typography.titleMedium
             )
             SettingsText(
-                text = "Audio quality for YouTube Music. Configure streaming and downloading preferences separately for Wi-Fi and mobile data; podcasts and video are unaffected.",
+                text = if (isTv) {
+                    "Audio quality for YouTube Music streaming; podcasts and video are unaffected."
+                } else {
+                    "Audio quality for YouTube Music. Configure streaming and downloading preferences separately for Wi-Fi and mobile data; podcasts and video are unaffected."
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
-            Row(
-                horizontalArrangement = Arrangement.spacedBy(16.dp),
-                modifier = Modifier.fillMaxWidth()
-            ) {
-                // Column 1: Wi-Fi
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
+            if (isTv) {
+                MusicQualitySelector(
+                    title = "Stream",
+                    selected = wifiStreamQuality,
+                    expanded = wifiStreamExpanded,
+                    onExpand = { wifiStreamExpanded = true },
+                    onDismiss = { wifiStreamExpanded = false },
+                    onSelected = onWifiStreamQualitySelected
+                )
+            } else {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    SettingsText(
-                        text = "Wi-Fi",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    MusicQualitySelector(
-                        title = "Stream",
-                        selected = wifiStreamQuality,
-                        expanded = wifiStreamExpanded,
-                        onExpand = { wifiStreamExpanded = true },
-                        onDismiss = { wifiStreamExpanded = false },
-                        onSelected = onWifiStreamQualitySelected
-                    )
-                    MusicQualitySelector(
-                        title = "Download",
-                        selected = wifiDownloadQuality,
-                        expanded = wifiDownloadExpanded,
-                        onExpand = { wifiDownloadExpanded = true },
-                        onDismiss = { wifiDownloadExpanded = false },
-                        onSelected = onWifiDownloadQualitySelected
-                    )
-                }
+                    // Column 1: Wi-Fi
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Wi-Fi",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        MusicQualitySelector(
+                            title = "Stream",
+                            selected = wifiStreamQuality,
+                            expanded = wifiStreamExpanded,
+                            onExpand = { wifiStreamExpanded = true },
+                            onDismiss = { wifiStreamExpanded = false },
+                            onSelected = onWifiStreamQualitySelected
+                        )
+                        MusicQualitySelector(
+                            title = "Download",
+                            selected = wifiDownloadQuality,
+                            expanded = wifiDownloadExpanded,
+                            onExpand = { wifiDownloadExpanded = true },
+                            onDismiss = { wifiDownloadExpanded = false },
+                            onSelected = onWifiDownloadQualitySelected
+                        )
+                    }
 
-                // Column 2: Mobile Data
-                Column(
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
-                    modifier = Modifier.weight(1f)
-                ) {
-                    SettingsText(
-                        text = "Mobile Data",
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-                    MusicQualitySelector(
-                        title = "Stream",
-                        selected = mobileStreamQuality,
-                        expanded = mobileStreamExpanded,
-                        onExpand = { mobileStreamExpanded = true },
-                        onDismiss = { mobileStreamExpanded = false },
-                        onSelected = onMobileStreamQualitySelected
-                    )
-                    MusicQualitySelector(
-                        title = "Download",
-                        selected = mobileDownloadQuality,
-                        expanded = mobileDownloadExpanded,
-                        onExpand = { mobileDownloadExpanded = true },
-                        onDismiss = { mobileDownloadExpanded = false },
-                        onSelected = onMobileDownloadQualitySelected
-                    )
+                    // Column 2: Mobile Data
+                    Column(
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        SettingsText(
+                            text = "Mobile Data",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        MusicQualitySelector(
+                            title = "Stream",
+                            selected = mobileStreamQuality,
+                            expanded = mobileStreamExpanded,
+                            onExpand = { mobileStreamExpanded = true },
+                            onDismiss = { mobileStreamExpanded = false },
+                            onSelected = onMobileStreamQualitySelected
+                        )
+                        MusicQualitySelector(
+                            title = "Download",
+                            selected = mobileDownloadQuality,
+                            expanded = mobileDownloadExpanded,
+                            onExpand = { mobileDownloadExpanded = true },
+                            onDismiss = { mobileDownloadExpanded = false },
+                            onSelected = onMobileDownloadQualitySelected
+                        )
+                    }
                 }
             }
 
@@ -2826,16 +2856,16 @@ fun TabBarSettingsCard(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
-            val configurableTabs = listOf(
-                AppTab.SUBSCRIPTIONS to "Subscriptions",
-                AppTab.TRENDING to "Trending",
-                AppTab.DOWNLOADS to "Video Downloads",
-                AppTab.SHORTS to "Shorts",
-                AppTab.SEARCH to "Search",
-                AppTab.MUSIC to "Music",
-                AppTab.MUSIC_DOWNLOADS to "Music Downloads",
-                AppTab.PODCASTS to "Podcasts"
-            )
+            val configurableTabs = buildList {
+                add(AppTab.SUBSCRIPTIONS to "Subscriptions")
+                add(AppTab.TRENDING to "Trending")
+                if (!isTv) add(AppTab.DOWNLOADS to "Video Downloads")
+                if (!isTv) add(AppTab.SHORTS to "Shorts")
+                add(AppTab.SEARCH to "Search")
+                add(AppTab.MUSIC to "Music")
+                if (!isTv) add(AppTab.MUSIC_DOWNLOADS to "Music Downloads")
+                add(AppTab.PODCASTS to "Podcasts")
+            }
 
             configurableTabs.forEach { (tab, label) ->
                 val isEnabled = enabledTabs.contains(tab.name)

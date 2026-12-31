@@ -100,6 +100,7 @@ import io.tehred5pade.frontporch.player.StreamAutoResolver
 import io.tehred5pade.frontporch.shortsResolveDispatcher
 import kotlinx.coroutines.async
 import kotlinx.coroutines.withTimeoutOrNull
+import io.tehred5pade.frontporch.util.getTvHardwareCapabilities
 import io.tehred5pade.frontporch.util.isTvDevice
 import io.tehred5pade.frontporch.util.isDownloadedMediaAvailable
 import io.tehred5pade.frontporch.util.repairDownloadedMediaFile
@@ -188,10 +189,22 @@ fun VideoPlayerScreen(
         }
     }
 
+    val isTv = remember(context) { context.isTvDevice() }
+    val tvCapabilities = remember(context, isTv) {
+        if (isTv) getTvHardwareCapabilities(context) else (2160 to true)
+    }
+    val effectiveMaxVideoHeight = remember(maxVideoHeight, isTv, tvCapabilities) {
+        val base = if (maxVideoHeight > 0) maxVideoHeight else 2160
+        if (isTv) minOf(base, tvCapabilities.first) else maxVideoHeight
+    }
+    val allowAv1 = !isTv || tvCapabilities.second
+
     var details by remember { mutableStateOf<FullVideoDetails?>(null) }
     var comments by remember { mutableStateOf<List<VideoComment>>(emptyList()) }
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isLoading by remember { mutableStateOf(true) }
+    var isBuffering by remember(videoId) { mutableStateOf(false) }
+    var stallRecoveryAttempts by remember(videoId) { mutableIntStateOf(0) }
     var candidateIndex by remember(videoId) { mutableIntStateOf(0) }
     var useFallbackPlayer by remember(videoId) { mutableStateOf(false) }
     var fallbackTitle by remember(videoId) { mutableStateOf<String?>(null) }
@@ -288,14 +301,112 @@ fun VideoPlayerScreen(
         }
     }
 
+    fun recoverWithNextCandidateOrFallback(
+        playerRef: ExoPlayer,
+        resumePosMs: Long,
+        sourceError: PlaybackException? = null,
+        startTier: Int = 2
+    ) {
+        val list = details?.candidates.orEmpty()
+        val nextIdx = candidateIndex + 1
+        if (nextIdx < list.size) {
+            candidateIndex = nextIdx
+            list.getOrNull(nextIdx)?.let { candidate ->
+                val activeToken = details?.resolvedVisitorData ?: visitorData
+                val headers = buildMap {
+                    if (!activeToken.isNullOrBlank()) put("X-Goog-Visitor-Id", activeToken)
+                }
+                val httpFactory = SmartTubeExoPlayerFactory.createStreamDataSourceFactory(
+                    userAgent = candidate.userAgent,
+                    headers = headers
+                )
+                val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+                runCatching {
+                    playerRef.setMediaSource(
+                        buildStreamMediaSource(
+                            sourceFactory = sourceFactory,
+                            stream = candidate.stream,
+                            captions = details?.captions.orEmpty()
+                        )
+                    )
+                    if (resumePosMs > 0L) {
+                        playerRef.seekTo(resumePosMs)
+                    }
+                    playerRef.prepare()
+                    playerRef.play()
+                    errorMessage = null
+                }
+            }
+        } else {
+            // Try higher-tier StreamAutoResolver (Innertube → raced
+            // Piped/Invidious hosts) before surfacing error
+            resolverScope.launch {
+                val resolution = runCatching {
+                    StreamAutoResolver(
+                        context,
+                        okHttpClient.newBuilder().dispatcher(shortsResolveDispatcher).build()
+                    ).resolve(
+                        videoId,
+                        startTier = startTier.coerceIn(1, 4),
+                        preferredAudioLanguage = preferredAudioLanguage,
+                        maxHeight = effectiveMaxVideoHeight
+                    )
+                }.getOrNull()
+                val candidate = when (resolution) {
+                    is ResolveResult.Success -> when (val source = resolution.source) {
+                        is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
+                            stream = ResolvedStream.Single(source.url),
+                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
+                        )
+                        is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
+                            stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
+                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
+                        )
+                    }
+                    else -> null
+                }
+                if (candidate != null) {
+                    val httpFactory = SmartTubeExoPlayerFactory.createStreamDataSourceFactory(
+                        userAgent = candidate.userAgent
+                    )
+                    val sourceFactory = DefaultMediaSourceFactory(httpFactory)
+                    runCatching {
+                        playerRef.setMediaSource(
+                            buildStreamMediaSource(
+                                sourceFactory = sourceFactory,
+                                stream = candidate.stream,
+                                captions = details?.captions.orEmpty()
+                            )
+                        )
+                        if (resumePosMs > 0L) {
+                            playerRef.seekTo(resumePosMs)
+                        }
+                        playerRef.prepare()
+                        playerRef.play()
+                        errorMessage = null
+                    }
+                } else if (sourceError != null) {
+                    val httpCode = (sourceError.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
+                    errorMessage = if (httpCode != null) {
+                        "Playback HTTP $httpCode (${sourceError.errorCodeName})"
+                    } else {
+                        "Playback error: ${sourceError.errorCodeName}"
+                    }
+                }
+            }
+        }
+    }
+
     // Kept fresh so the long-lived ExoPlayer listener never calls a stale callback.
     val onPlaybackEndedUpdated = rememberUpdatedState(onPlaybackEnded)
 
     val exoPlayer = remember(videoId) {
         SmartTubeExoPlayerFactory.create(
             context = context,
-            isTvDongle = context.isTvDevice(),
-            maxHeight = maxVideoHeight,
+            isTvDongle = isTv,
+            maxHeight = effectiveMaxVideoHeight,
             preferredAudioLanguage = preferredAudioLanguage
         ).apply {
             // Keep the CPU and network awake in the background; otherwise the decoder
@@ -316,6 +427,7 @@ fun VideoPlayerScreen(
                 .build()
                 addListener(object : Player.Listener {
                     override fun onPlaybackStateChanged(playbackState: Int) {
+                        isBuffering = playbackState == Player.STATE_BUFFERING
                         if (playbackState == Player.STATE_ENDED) {
                             // Never replay the same stream while the end handler runs.
                             playWhenReady = false
@@ -339,86 +451,15 @@ fun VideoPlayerScreen(
 
                     override fun onPlayerError(error: PlaybackException) {
                         val playerRef = this@apply
-                        val list = details?.candidates.orEmpty()
-                        val nextIdx = candidateIndex + 1
-                        if (nextIdx < list.size) {
-                            candidateIndex = nextIdx
-                            list.getOrNull(nextIdx)?.let { candidate ->
-                                val activeToken = details?.resolvedVisitorData ?: visitorData
-                                val headers = buildMap {
-                                    if (!activeToken.isNullOrBlank()) put("X-Goog-Visitor-Id", activeToken)
-                                }
-                                val httpFactory = DefaultHttpDataSource.Factory()
-                                    .setUserAgent(candidate.userAgent)
-                                    .setDefaultRequestProperties(headers)
-                                    .setAllowCrossProtocolRedirects(true)
-                                val sourceFactory = DefaultMediaSourceFactory(httpFactory)
-
-                                playerRef.setMediaSource(
-                                    buildStreamMediaSource(
-                                        sourceFactory = sourceFactory,
-                                        stream = candidate.stream,
-                                        captions = details?.captions.orEmpty()
-                                    )
-                                )
-                                playerRef.prepare()
-                                playerRef.play()
-                            }
-                        } else {
-                            // Try higher-tier StreamAutoResolver (Innertube → raced
-                            // Piped/Invidious hosts) before surfacing error
-                            resolverScope.launch {
-                                val resolution = runCatching {
-                                    StreamAutoResolver(
-                                        context,
-                                        okHttpClient.newBuilder().dispatcher(shortsResolveDispatcher).build()
-                                    ).resolve(
-                                        videoId,
-                                        startTier = 2,
-                                        preferredAudioLanguage = preferredAudioLanguage,
-                                        maxHeight = maxVideoHeight
-                                    )
-                                }.getOrNull()
-                                val candidate = when (resolution) {
-                                    is ResolveResult.Success -> when (val source = resolution.source) {
-                                        is ResolvedPlaybackSource.SingleStream -> PlayableCandidate(
-                                            stream = ResolvedStream.Single(source.url),
-                                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
-                                        )
-                                        is ResolvedPlaybackSource.AdaptivePair -> PlayableCandidate(
-                                            stream = ResolvedStream.Adaptive(source.videoUrl, source.audioUrl),
-                                            userAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                                            clientLabel = "Fallback stream (tier ${resolution.tierUsed})"
-                                        )
-                                    }
-                                    else -> null
-                                }
-                                if (candidate != null) {
-                                    val httpFactory = DefaultHttpDataSource.Factory()
-                                        .setUserAgent(candidate.userAgent)
-                                        .setAllowCrossProtocolRedirects(true)
-                                    val sourceFactory = DefaultMediaSourceFactory(httpFactory)
-                                    playerRef.setMediaSource(
-                                        buildStreamMediaSource(
-                                            sourceFactory = sourceFactory,
-                                            stream = candidate.stream,
-                                            captions = details?.captions.orEmpty()
-                                        )
-                                    )
-                                    playerRef.prepare()
-                                    playerRef.play()
-                                    errorMessage = null
-                                } else {
-                                    val httpCode = (error.cause as? HttpDataSource.InvalidResponseCodeException)?.responseCode
-                                    errorMessage = if (httpCode != null) {
-                                        "Playback HTTP $httpCode (${error.errorCodeName})"
-                                    } else {
-                                        "Playback error: ${error.errorCodeName}"
-                                    }
-                                }
-                            }
-                        }
+                        val resumePosMs = playerRef.currentPosition
+                            .coerceAtLeast(snapshot.posMs)
+                            .coerceAtLeast(0L)
+                        recoverWithNextCandidateOrFallback(
+                            playerRef = playerRef,
+                            resumePosMs = resumePosMs,
+                            sourceError = error,
+                            startTier = 2
+                        )
                     }
                 })
             }
@@ -441,8 +482,8 @@ fun VideoPlayerScreen(
 
     // Settings can change while a video is open. Update the cap in place instead of
     // recreating the player (which would drop the current media source and surface).
-    LaunchedEffect(exoPlayer, maxVideoHeight) {
-        val height = if (maxVideoHeight > 0) maxVideoHeight else 2160
+    LaunchedEffect(exoPlayer, effectiveMaxVideoHeight) {
+        val height = if (effectiveMaxVideoHeight > 0) effectiveMaxVideoHeight else 2160
         exoPlayer.trackSelectionParameters = exoPlayer.trackSelectionParameters.buildUpon()
             .setMaxVideoSize(((height * 16f / 9f).toInt()).coerceAtLeast(2), height)
             .build()
@@ -453,10 +494,10 @@ fun VideoPlayerScreen(
         val headers = buildMap {
             if (!activeToken.isNullOrBlank()) put("X-Goog-Visitor-Id", activeToken)
         }
-        val httpFactory = DefaultHttpDataSource.Factory()
-            .setUserAgent(candidate.userAgent)
-            .setDefaultRequestProperties(headers)
-            .setAllowCrossProtocolRedirects(true)
+        val httpFactory = SmartTubeExoPlayerFactory.createStreamDataSourceFactory(
+            userAgent = candidate.userAgent,
+            headers = headers
+        )
         val sourceFactory = DefaultMediaSourceFactory(httpFactory)
 
         exoPlayer.setMediaSource(
@@ -479,6 +520,79 @@ fun VideoPlayerScreen(
             title = details?.title ?: fallbackTitle.orEmpty(),
             channelName = details?.channelName ?: fallbackChannel.orEmpty()
         )
+    }
+
+    // Stall & rebuffer recovery watchdog: on Google TV (or throttled streams), ExoPlayer can
+    // start playing and then get stuck in STATE_BUFFERING or frozen at a timestamp without
+    // throwing PlaybackException. Detect stalls and recover cleanly at the current position.
+    LaunchedEffect(exoPlayer, videoId, useFallbackPlayer) {
+        if (useFallbackPlayer) return@LaunchedEffect
+        var lastObservedPosMs = -1L
+        var stalledSeconds = 0
+        var healthySeconds = 0
+        while (true) {
+            delay(1_000L)
+            if (isLoading || errorMessage != null || isScrubbing || isGestureScrubbing) {
+                stalledSeconds = 0
+                continue
+            }
+            val state = exoPlayer.playbackState
+            val wantsPlay = exoPlayer.playWhenReady
+            val posMs = exoPlayer.currentPosition.coerceAtLeast(0L)
+            val durMs = exoPlayer.duration.coerceAtLeast(0L)
+            val nearEnd = durMs > 0L && posMs >= durMs - 1_500L
+
+            if (!wantsPlay || state == Player.STATE_ENDED || exoPlayer.mediaItemCount == 0) {
+                stalledSeconds = 0
+                lastObservedPosMs = posMs
+                continue
+            }
+
+            val isStuckBuffering = state == Player.STATE_BUFFERING
+            val isStuckReady = state == Player.STATE_READY && !nearEnd && lastObservedPosMs >= 0L && posMs == lastObservedPosMs
+            val isUnexpectedIdle = state == Player.STATE_IDLE
+
+            if (isStuckBuffering || isStuckReady || isUnexpectedIdle) {
+                healthySeconds = 0
+                stalledSeconds++
+                val thresholdSeconds = if (isUnexpectedIdle) 2 else 8
+                if (stalledSeconds >= thresholdSeconds && stallRecoveryAttempts < 3) {
+                    val resumePosMs = posMs.coerceAtLeast(snapshot.posMs)
+                    val attempt = stallRecoveryAttempts
+                    stallRecoveryAttempts = attempt + 1
+                    stalledSeconds = 0
+                    Log.w(
+                        "FRONTPORCH_PERF",
+                        "Playback stall detected on $videoId (state=$state pos=${resumePosMs}ms attempt=${attempt + 1}); recovering"
+                    )
+                    if (attempt == 0 && !isUnexpectedIdle) {
+                        // First attempt: re-kick the active media source from the current position.
+                        runCatching {
+                            if (resumePosMs > 0L) exoPlayer.seekTo(resumePosMs)
+                            exoPlayer.prepare()
+                            exoPlayer.play()
+                        }
+                    } else {
+                        // Subsequent attempts: switch to the next candidate or higher-tier fallback.
+                        recoverWithNextCandidateOrFallback(
+                            playerRef = exoPlayer,
+                            resumePosMs = resumePosMs,
+                            sourceError = null,
+                            startTier = (attempt + 1).coerceIn(2, 4)
+                        )
+                    }
+                }
+            } else {
+                stalledSeconds = 0
+                if (posMs > lastObservedPosMs) {
+                    healthySeconds++
+                    if (healthySeconds >= 5 && stallRecoveryAttempts > 0) {
+                        stallRecoveryAttempts = 0
+                    }
+                }
+            }
+            lastObservedPosMs = posMs
+        }
     }
 
     // 1. Load SponsorBlock segments for the active video
@@ -973,7 +1087,7 @@ fun VideoPlayerScreen(
                 ).resolve(
                     videoId,
                     preferredAudioLanguage = preferredAudioLanguage,
-                    maxHeight = maxVideoHeight
+                    maxHeight = effectiveMaxVideoHeight
                 )
             }.getOrNull()
             Log.d(
@@ -1010,8 +1124,10 @@ fun VideoPlayerScreen(
                     videoId = videoId,
                     fallbackVisitorData = visitorData,
                     preferredAudioLanguage = preferredAudioLanguage,
-                    maxVideoHeight = maxVideoHeight,
-                    targetVideoFps = targetVideoFps
+                    maxVideoHeight = effectiveMaxVideoHeight,
+                    targetVideoFps = targetVideoFps,
+                    allowAv1 = allowAv1,
+                    preferHardwareSafeCodecs = isTv
                 )
             }
         }.getOrNull() ?: Result.failure(java.io.IOException("loadFullVideo timed out"))
@@ -1285,7 +1401,12 @@ fun VideoPlayerScreen(
                     ) {
                         AndroidView(
                             factory = { ctx ->
-                                (LayoutInflater.from(ctx).inflate(R.layout.view_video_player, null) as PlayerView).apply {
+                                val layoutRes = if (ctx.isTvDevice()) {
+                                    R.layout.view_video_player_tv
+                                } else {
+                                    R.layout.view_video_player
+                                }
+                                (LayoutInflater.from(ctx).inflate(layoutRes, null) as PlayerView).apply {
                                     layoutParams = ViewGroup.LayoutParams(
                                         ViewGroup.LayoutParams.MATCH_PARENT,
                                         ViewGroup.LayoutParams.MATCH_PARENT
@@ -1326,7 +1447,7 @@ fun VideoPlayerScreen(
                 }
             }
 
-            if (isLoading) {
+            if (isLoading || (isBuffering && !useFallbackPlayer && errorMessage == null)) {
                 CircularProgressIndicator(
                     color = Color.White,
                     modifier = Modifier.align(Alignment.Center)

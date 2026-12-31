@@ -285,34 +285,48 @@ class StreamAutoResolver(
         maxHeight: Int = 2160,
         maxAudioBitrateKbps: Int = 0
     ): ResolvedPlaybackSource.AdaptivePair? {
-        val (tvMaxHeight, hasHardwareAv1) = if (context != null && context.isTvDevice()) {
-            getTvHardwareCapabilities(context)
+        val isTv = context != null && context.isTvDevice()
+        val (tvMaxHeight, hasHardwareAv1) = if (isTv) {
+            getTvHardwareCapabilities(context!!)
         } else {
             2160 to true
         }
 
-        val is1080pTvDongle = context != null && context.isTvDevice() && tvMaxHeight <= 1080
-        val maxCap = minOf(maxHeight, if (is1080pTvDongle) 1080 else 2160)
+        val maxCap = minOf(maxHeight, if (isTv) tvMaxHeight else 2160)
 
         val videoStreams = info.videoOnlyStreams
-        val selectedVideoStream = videoStreams
+        val codecSafeStreams = if (isTv && !hasHardwareAv1) {
+            videoStreams.filterNot { stream ->
+                val mime = stream.format?.mimeType.orEmpty().lowercase()
+                val codec = stream.codec.orEmpty().lowercase()
+                mime.contains("av01") || codec.contains("av01")
+            }.ifEmpty { videoStreams }
+        } else {
+            videoStreams
+        }
+        val selectedVideoStream = codecSafeStreams
             .filter { it.height in 144..maxCap }
             .sortedWith(
                 compareByDescending<VideoStream> { it.height }
                     .thenByDescending { stream ->
                         val mime = stream.format?.mimeType.orEmpty().lowercase()
+                        val codec = stream.codec.orEmpty().lowercase()
+                        val isAv1 = mime.contains("av01") || codec.contains("av01")
+                        val isVp9 = mime.contains("vp9") || codec.contains("vp9") || codec.contains("vp09")
+                        val isAvc = mime.contains("avc") || codec.contains("avc") || mime.contains("mp4")
                         when {
-                            is1080pTvDongle && mime.contains("av01") -> 0
-                            mime.contains("vp9") -> 3   // Required for YouTube 1440p/2160p streams
-                            mime.contains("av01") -> 2
-                            mime.contains("avc1") || mime.contains("avc") || mime.contains("mp4") -> 1
+                            isTv && !hasHardwareAv1 && isAv1 -> 0
+                            isTv && isAvc && stream.height <= 1080 -> 4
+                            isVp9 -> 3   // Required for YouTube 1440p/2160p streams
+                            isAv1 -> 2
+                            isAvc -> 1
                             else -> 0
                         }
                     }
             )
             // If every variant is above the cap, take the smallest one rather than
             // silently playing the largest available stream.
-            .firstOrNull() ?: videoStreams.minByOrNull { it.height }
+            .firstOrNull() ?: codecSafeStreams.minByOrNull { it.height }
 
         val audio = selectBestAudioStream(info.audioStreams, preferredAudioLanguage, maxAudioBitrateKbps)
 

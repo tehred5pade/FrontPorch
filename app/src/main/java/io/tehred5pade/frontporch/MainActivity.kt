@@ -685,7 +685,7 @@ class MainActivity : ComponentActivity() {
 
             val tabs = remember(userSettings.enabledTabs, isTvByConfig) {
                 AppTab.entries.filter { tab ->
-                    if (isTvByConfig && (tab == AppTab.SHORTS || tab == AppTab.DOWNLOADS)) {
+                    if (isTvByConfig && (tab == AppTab.SHORTS || tab == AppTab.DOWNLOADS || tab == AppTab.MUSIC_DOWNLOADS)) {
                         false
                     } else {
                         tab == AppTab.SETTINGS || userSettings.enabledTabs.contains(tab.name)

@@ -12,6 +12,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
+import io.tehred5pade.frontporch.util.getTvHardwareCapabilities
 import okhttp3.ConnectionPool
 import okhttp3.OkHttpClient
 import java.util.concurrent.TimeUnit
@@ -26,7 +27,8 @@ enum class PreferredResolution(val maxWidth: Int, val maxHeight: Int) {
 fun buildTrackSelector(
     context: Context,
     preferredResolution: PreferredResolution,
-    lockResolutionMidStream: Boolean = true
+    lockResolutionMidStream: Boolean = true,
+    forceHighestBitrate: Boolean = true
 ): DefaultTrackSelector {
     return DefaultTrackSelector(
         context,
@@ -39,21 +41,36 @@ fun buildTrackSelector(
     ).apply {
         parameters = buildUponParameters()
             .setMaxVideoSize(preferredResolution.maxWidth, preferredResolution.maxHeight)
-            .setForceHighestSupportedBitrate(true)
+            .setForceHighestSupportedBitrate(forceHighestBitrate)
             .build()
     }
 }
 
 object SmartTubeExoPlayerFactory {
 
-    // Shared HTTP client with connection pooling to eliminate per-segment TLS handshakes
+    // Shared HTTP client with connection pooling and HTTP/2 to avoid per-segment TLS
+    // handshakes and premature read timeouts on throttled YouTube streams.
     private val streamHttpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
             .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(12, TimeUnit.SECONDS)
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(20, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
+    }
+
+    @OptIn(UnstableApi::class)
+    fun createStreamDataSourceFactory(
+        userAgent: String,
+        headers: Map<String, String> = emptyMap()
+    ): OkHttpDataSource.Factory {
+        return OkHttpDataSource.Factory(streamHttpClient)
+            .setUserAgent(userAgent)
+            .apply {
+                if (headers.isNotEmpty()) {
+                    setDefaultRequestProperties(headers)
+                }
+            }
     }
 
     @OptIn(UnstableApi::class)
@@ -64,57 +81,78 @@ object SmartTubeExoPlayerFactory {
         preferredResolution: PreferredResolution? = null,
         preferredAudioLanguage: String = "en"
     ): ExoPlayer {
-        val resolvedMaxHeight = when (preferredResolution) {
+        val tvMaxDisplayHeight = if (isTvDongle) {
+            getTvHardwareCapabilities(context).first
+        } else {
+            2160
+        }
+        val configuredHeight = when (preferredResolution) {
             PreferredResolution.UHD_4K -> 2160
             PreferredResolution.QHD_2K -> 1440
             PreferredResolution.FHD_1080P -> 1080
-            null -> maxHeight
+            null -> if (maxHeight > 0) maxHeight else tvMaxDisplayHeight
+        }
+        val resolvedMaxHeight = if (isTvDongle) {
+            minOf(configuredHeight, tvMaxDisplayHeight)
+        } else {
+            configuredHeight
         }
         val preferredRes = when {
-            isTvDongle -> PreferredResolution.UHD_4K
             resolvedMaxHeight >= 2160 -> PreferredResolution.UHD_4K
             resolvedMaxHeight >= 1440 -> PreferredResolution.QHD_2K
             else -> PreferredResolution.FHD_1080P
         }
 
-        // 1. Instant-start LoadControl (0.5s buffer before playback)
+        // 1. LoadControl: phones start fast (0.5s); Google TV uses a deeper buffer
+        //    so Wi-Fi jitter / YouTube stream throttling does not cause permanent stalls.
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                /* minBufferMs = */ if (isTvDongle) 15_000 else 15_000,
-                /* maxBufferMs = */ if (isTvDongle) 35_000 else 45_000,
-                /* bufferForPlaybackMs = */ 500,              // Start playing after 0.5s buffer
-                /* bufferForPlaybackAfterRebufferMs = */ 1_000  // Recover fast after seek/stall
+                /* minBufferMs = */ if (isTvDongle) 25_000 else 15_000,
+                /* maxBufferMs = */ if (isTvDongle) 50_000 else 45_000,
+                /* bufferForPlaybackMs = */ if (isTvDongle) 1_500 else 500,
+                /* bufferForPlaybackAfterRebufferMs = */ if (isTvDongle) 3_000 else 1_000
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
 
         val targetAudioLang = if (preferredAudioLanguage.isBlank() || preferredAudioLanguage.equals("auto", ignoreCase = true)) null else preferredAudioLanguage
 
-        // 2. TrackSelector tuned for TV hardware capabilities & locked mid-stream resolution
+        // 2. TrackSelector: on TV, allow ABR to adapt bitrate instead of locking to the
+        //    highest bitrate which can starve slow dongles/Wi-Fi links.
         val trackSelector = buildTrackSelector(
             context = context,
             preferredResolution = preferredRes,
-            lockResolutionMidStream = true
+            lockResolutionMidStream = !isTvDongle,
+            forceHighestBitrate = !isTvDongle
         ).apply {
             parameters = buildUponParameters()
                 .setPreferredAudioLanguage(targetAudioLang)
                 .build()
         }
 
-        // 3. RenderersFactory with automatic decoder fallback (prevents 60fps codec hangs on dongles)
+        // 3. RenderersFactory with automatic decoder fallback (prevents codec hangs on TV dongles)
         val renderersFactory = DefaultRenderersFactory(context)
             .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_OFF)
             .setEnableDecoderFallback(true)
 
-        // 4. Pooled OkHttp DataSource for DASH/progressive chunks
-        val dataSourceFactory = OkHttpDataSource.Factory(streamHttpClient)
-            .setUserAgent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36")
+        // 4. Pooled OkHttp DataSource for DASH/HLS/progressive chunks
+        val dataSourceFactory = createStreamDataSourceFactory(
+            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/134.0.0.0 Safari/537.36"
+        )
+
+        // On Google TV HDMI devices, mid-stream display refresh-rate switches can trigger
+        // surface resets and permanent stalls; keep frame-rate switching off on TV.
+        val frameRateStrategy = if (isTvDongle) {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF
+        } else {
+            C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
+        }
 
         return ExoPlayer.Builder(context, renderersFactory)
             .setTrackSelector(trackSelector)
             .setLoadControl(loadControl)
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
-            .setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS)
+            .setVideoChangeFrameRateStrategy(frameRateStrategy)
             .setAudioAttributes(
                 AudioAttributes.Builder()
                     .setUsage(C.USAGE_MEDIA)
