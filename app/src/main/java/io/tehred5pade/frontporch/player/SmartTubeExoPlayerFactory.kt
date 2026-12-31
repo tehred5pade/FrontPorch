@@ -48,23 +48,43 @@ fun buildTrackSelector(
 
 object SmartTubeExoPlayerFactory {
 
-    // Shared HTTP client with connection pooling and HTTP/2 to avoid per-segment TLS
-    // handshakes and premature read timeouts on throttled YouTube streams.
-    private val streamHttpClient: OkHttpClient by lazy {
-        OkHttpClient.Builder()
-            .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
-            .connectTimeout(15, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .retryOnConnectionFailure(true)
-            .build()
+    @Volatile
+    private var boundProxySelector: java.net.ProxySelector? = null
+
+    @Volatile
+    private var cachedStreamHttpClient: OkHttpClient? = null
+
+    private fun getStreamHttpClient(context: Context? = null): OkHttpClient {
+        val appSelector = (context?.applicationContext as? io.tehred5pade.frontporch.FrontPorchApp)?.globalProxySelector
+        if (appSelector != null && boundProxySelector == null) {
+            synchronized(this) {
+                if (boundProxySelector == null) {
+                    boundProxySelector = appSelector
+                    cachedStreamHttpClient = null
+                }
+            }
+        }
+        return cachedStreamHttpClient ?: synchronized(this) {
+            cachedStreamHttpClient ?: OkHttpClient.Builder()
+                .connectionPool(ConnectionPool(8, 2, TimeUnit.MINUTES))
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(20, TimeUnit.SECONDS)
+                .retryOnConnectionFailure(true)
+                .apply {
+                    boundProxySelector?.let { proxySelector(it) }
+                }
+                .build()
+                .also { cachedStreamHttpClient = it }
+        }
     }
 
     @OptIn(UnstableApi::class)
     fun createStreamDataSourceFactory(
         userAgent: String,
-        headers: Map<String, String> = emptyMap()
+        headers: Map<String, String> = emptyMap(),
+        context: Context? = null
     ): OkHttpDataSource.Factory {
-        return OkHttpDataSource.Factory(streamHttpClient)
+        return OkHttpDataSource.Factory(getStreamHttpClient(context))
             .setUserAgent(userAgent)
             .apply {
                 if (headers.isNotEmpty()) {
@@ -81,6 +101,8 @@ object SmartTubeExoPlayerFactory {
         preferredResolution: PreferredResolution? = null,
         preferredAudioLanguage: String = "en"
     ): ExoPlayer {
+        // Ensure the shared stream client picks up the app's proxy selector before any playback.
+        getStreamHttpClient(context)
         val tvMaxDisplayHeight = if (isTvDongle) {
             getTvHardwareCapabilities(context).first
         } else {
