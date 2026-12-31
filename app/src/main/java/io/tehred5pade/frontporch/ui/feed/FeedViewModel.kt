@@ -90,7 +90,7 @@ class FeedViewModel(
         // first visible rows paint from disk instead of waiting on the network.
         viewModelScope.launch {
             videos.distinctUntilChangedBy { list -> list.map { it.videoId } }.collect { items ->
-                val urls = items.take(12).map { it.thumbnailUrl }.filter { it.isNotBlank() }
+                val urls = items.take(12).mapNotNull { ThumbnailUrlCandidates.primaryUrl(it.videoId) }
                 if (urls.isNotEmpty()) ThumbnailDiskCache.prefetch(context, urls)
             }
         }

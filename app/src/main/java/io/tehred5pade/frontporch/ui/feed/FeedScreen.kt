@@ -228,6 +228,7 @@ fun FeedScreen(
     val context = LocalContext.current
     val app = context.applicationContext as FrontPorchApp
     val okHttpClient = app.apiHttpClient
+    val imageHttpClient = app.imageHttpClient
     val isTv = remember(context) { context.isTvDevice() }
 
     val subscriptionsState by viewModel.subscriptions.collectAsState()
@@ -582,7 +583,7 @@ fun FeedScreen(
                                         val isSelected = selectedVideoIds.contains(video.videoId)
                                         SubscriptionVideoCard(
                                             video = video,
-                                            okHttpClient = okHttpClient,
+                                            okHttpClient = imageHttpClient,
                                             hazeState = hazeState,
                                             glassStyle = glassStyle,
                                             watchedFraction = progressById[video.videoId] ?: 0f,
@@ -646,7 +647,7 @@ fun FeedScreen(
                                         val isSelected = selectedVideoIds.contains(video.videoId)
                                         SubscriptionVideoCard(
                                             video = video,
-                                            okHttpClient = okHttpClient,
+                                            okHttpClient = imageHttpClient,
                                             hazeState = hazeState,
                                             glassStyle = glassStyle,
                                             watchedFraction = progressById[video.videoId] ?: 0f,
